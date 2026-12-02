@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Gemini Bridge">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0e1520"/>
+      <stop offset="1" stop-color="#06090e"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="154" fill="none" stroke="#22d3ee" stroke-width="26"/>
+  <path d="M128 256h215" stroke="#f0abfc" stroke-width="14" stroke-linecap="round"/>
+  <path d="M310 211l66 45-66 45z" fill="#f0abfc"/>
+</svg>

@@ -23,6 +23,92 @@
 
   const platform = getPlatform();
 
+  // 1b. Session detection: the tab runs inside the real Chrome profile, so it
+  // answers with whatever account is signed in there. We only report the
+  // signed-in state and a masked account label, never cookies or tokens.
+  function getSessionState() {
+    try {
+      const host = window.location.hostname;
+
+      if (host.includes('gemini.google.com')) {
+        // Signed out pages render a ServiceLogin anchor in the header.
+        if (document.querySelector('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"]')) {
+          return { signedIn: false, account: null };
+        }
+
+        // Signed in pages: the account menu link points to SignOutOptions
+        // (language-independent href); its aria-label is localized.
+        const accountEl = document.querySelector('a[href*="SignOutOptions"]');
+        if (accountEl) {
+          const raw = accountEl.getAttribute('aria-label') || '';
+          return { signedIn: true, account: raw ? maskAccount(raw) : null };
+        }
+
+        return { signedIn: null, account: null };
+      }
+
+      if (host.includes('chatgpt.com') || host.includes('chat.openai.com')) {
+        const signIn = document.querySelector('a[href*="/auth/login"], button[data-testid="login-button"]');
+        const profile = document.querySelector('[data-testid="profile-button"], button[aria-label*="account" i]');
+        if (signIn) return { signedIn: false, account: null };
+        return { signedIn: profile ? true : null, account: null };
+      }
+
+      if (host.includes('claude.ai')) {
+        const signIn = document.querySelector('a[href*="/login"], button[data-testid="login-with-google"]');
+        const userMenu = document.querySelector('[data-testid="user-menu"], button[aria-label*="settings" i], [data-testid="avatar"]');
+        if (signIn) return { signedIn: false, account: null };
+        return { signedIn: userMenu ? true : null, account: null };
+      }
+    } catch (err) {
+      /* DOM changed: report unknown rather than a wrong state */
+    }
+    return { signedIn: null, account: null };
+  }
+
+  function maskAccount(label) {
+    const text = String(label).trim();
+    const match = text.match(/[\w.+-]+@[\w.-]+/);
+    const email = match ? match[0] : '';
+    const at = email.indexOf('@');
+    if (at < 1) return text.slice(0, 24);
+    const name = email.slice(0, at);
+    const domain = email.slice(at + 1);
+    return `${name.slice(0, 2)}***@${domain}`;
+  }
+
+
+  // Reply text as markdown with code fences restored (see markdown.js); innerText as a fallback.
+  function readReply(el) {
+    if (!el) return '';
+    const md = globalThis.__geminiBridgeMarkdown;
+    if (md && typeof md.domToMarkdown === 'function') {
+      try {
+        const out = md.domToMarkdown(el);
+        if (out) return out;
+      } catch (err) {
+        console.warn('[Agent Bridge] markdown extraction failed, using innerText', err);
+      }
+    }
+    return (el.innerText || el.textContent || '').trim();
+  }
+
+  function isVisible(el) {
+    if (!el) return false;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function firstVisible(selectors) {
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (isVisible(el)) return el;
+      }
+    }
+    return null;
+  }
+
   // 2. Modular Platform DOM Adapters
   const Adapters = {
     Gemini: {
@@ -67,15 +153,16 @@
           const el = document.querySelector(selector);
           if (el) {
             const rawText = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
-            if (/hydrogen/i.test(rawText)) {
+            if (/hydrogen|ไฮโดรเจน/i.test(rawText)) {
               return 'Gemini 4 Hydrogen';
             }
-            if (/argon/i.test(rawText)) {
+            if (/argon|อาร์กอน/i.test(rawText)) {
               return 'Gemini 4 Argon';
             }
             if (rawText) {
               const firstLine = rawText.split('\n')[0].trim();
-              if (firstLine && !/^(switch|select|choose|menu)/i.test(firstLine)) {
+              const notAModel = /^(switch|select|choose|menu|settings|การตั้งค่า|sign in|get app|images|library|new chat|help|feedback|upgrade|account)/i;
+              if (firstLine && !notAModel.test(firstLine)) {
                 return firstLine;
               }
             }
@@ -88,10 +175,10 @@
         );
         for (const container of headerElements) {
           const text = (container.innerText || container.textContent || '').trim();
-          if (/gemini\s*4\s*hydrogen|hydrogen/i.test(text)) {
+          if (/gemini\s*4\s*hydrogen|hydrogen|ไฮโดรเจน/i.test(text)) {
             return 'Gemini 4 Hydrogen';
           }
-          if (/gemini\s*4\s*argon|argon/i.test(text)) {
+          if (/gemini\s*4\s*argon|argon|อาร์กอน/i.test(text)) {
             return 'Gemini 4 Argon';
           }
         }
@@ -100,10 +187,10 @@
         const topButtons = document.querySelectorAll('header button, nav button, [role="banner"] button, div[role="button"]');
         for (const btn of topButtons) {
           const label = (btn.getAttribute('aria-label') || btn.innerText || '').trim();
-          if (/hydrogen/i.test(label)) {
+          if (/hydrogen|ไฮโดรเจน/i.test(label)) {
             return 'Gemini 4 Hydrogen';
           }
-          if (/argon/i.test(label)) {
+          if (/argon|อาร์กอน/i.test(label)) {
             return 'Gemini 4 Argon';
           }
         }
@@ -120,15 +207,16 @@
       },
       findSendButton() {
         return (
-          document.querySelector('button[aria-label*="Send" i]') ||
-          document.querySelector('button[aria-label*="ส่ง" i]') ||
-          document.querySelector('button[data-test-id*="send"]') ||
-          document.querySelector('button.send-button') ||
           document.querySelector('.send-button-container button') ||
+          document.querySelector('button.send-button') ||
+          document.querySelector('button[data-test-id*="send"]') ||
           document.querySelector('button:has(mat-icon[fonticon="send"])') ||
+          document.querySelector('button:has(mat-icon[data-mat-icon-name="send"])') ||
           document.querySelector('button:has(span[data-test-id*="send"])') ||
-          document.querySelector('div[role="button"][aria-label*="Send" i]') ||
-          document.querySelector('div[role="button"][aria-label*="ส่ง" i]')
+          document.querySelector('button[aria-label*="Send" i]:not([aria-label*="feedback" i])') ||
+          document.querySelector('button[aria-label*="ส่ง" i]:not([aria-label*="ความคิดเห็น" i])') ||
+          document.querySelector('div[role="button"][aria-label*="Send" i]:not([aria-label*="feedback" i])') ||
+          document.querySelector('div[role="button"][aria-label*="ส่ง" i]:not([aria-label*="ความคิดเห็น" i])')
         );
       },
       findStopButton() {
@@ -140,20 +228,48 @@
           document.querySelector('button:has(mat-icon[fonticon="stop"])')
         );
       },
+      getResponseNodes() {
+        const responses = document.querySelectorAll('model-response');
+        if (responses.length > 0) return responses;
+        return document.querySelectorAll('.model-response-text, message-content, [data-message-id], model-turn');
+      },
       getLatestResponseText() {
-        const responses = document.querySelectorAll(
-          'model-response, .model-response-text, message-content, [data-message-id], model-turn'
-        );
+        const responses = this.getResponseNodes();
         if (responses.length > 0) {
           const last = responses[responses.length - 1];
-          const markdownBody = last.querySelector('.markdown') || last;
-          return (markdownBody.innerText || markdownBody.textContent || '').trim();
+          // The answer, not the "show thinking" panel that also renders markdown.
+          const body =
+            last.querySelector('message-content .markdown') ||
+            last.querySelector('.markdown:not(model-thoughts .markdown)') ||
+            last.querySelector('message-content') ||
+            last;
+          return readReply(body);
         }
         const markdowns = document.querySelectorAll('.markdown');
-        if (markdowns.length > 0) {
-          return (markdowns[markdowns.length - 1].innerText || '').trim();
-        }
-        return '';
+        return markdowns.length > 0 ? readReply(markdowns[markdowns.length - 1]) : '';
+      },
+      getResponseCount() {
+        return this.getResponseNodes().length;
+      },
+      findNewChatButton() {
+        return firstVisible([
+          'side-nav-action-button[data-test-id="new-chat-button"] button',
+          '[data-test-id="new-chat-button"] button',
+          'button[data-test-id="new-chat-button"]',
+          'a[data-test-id="new-chat-button"]',
+          'button[aria-label="New chat"]',
+          'a[aria-label="New chat"]',
+          'button[aria-label="แชทใหม่"]',
+          'a[aria-label="แชทใหม่"]'
+        ]);
+      },
+      newChatUrl() {
+        const account = (location.pathname.match(/^\/u\/\d+/) || [''])[0];
+        const gem = location.pathname.match(/^(?:\/u\/\d+)?\/gem\/([^/]+)/);
+        return `${location.origin}${account}${gem ? `/gem/${gem[1]}` : '/app'}`;
+      },
+      isConversationPath(path) {
+        return /^(?:\/u\/\d+)?\/(?:app|gem\/[^/]+)\/[\w-]+/.test(path);
       }
     },
 
@@ -192,14 +308,34 @@
           document.querySelector('button[aria-label*="Stop"]')
         );
       },
+      getResponseNodes() {
+        const assistants = document.querySelectorAll('[data-message-author-role="assistant"]');
+        return assistants.length > 0 ? assistants : document.querySelectorAll('.agent-turn');
+      },
       getLatestResponseText() {
-        const assistants = document.querySelectorAll('[data-message-author-role="assistant"], .agent-turn');
+        const assistants = this.getResponseNodes();
         if (assistants.length > 0) {
           const last = assistants[assistants.length - 1];
-          const markdown = last.querySelector('.markdown') || last;
-          return (markdown.innerText || markdown.textContent || '').trim();
+          return readReply(last.querySelector('.markdown') || last);
         }
         return '';
+      },
+      getResponseCount() {
+        return this.getResponseNodes().length;
+      },
+      findNewChatButton() {
+        return firstVisible([
+          'a[data-testid="create-new-chat-button"]',
+          'button[data-testid="create-new-chat-button"]',
+          'a[aria-label="New chat"]',
+          'button[aria-label="New chat"]'
+        ]);
+      },
+      newChatUrl() {
+        return `${location.origin}/`;
+      },
+      isConversationPath(path) {
+        return /\/c\/[\w-]+/.test(path);
       }
     },
 
@@ -238,15 +374,26 @@
           document.querySelector('button[aria-label*="Stop"]')
         );
       },
+      getResponseNodes() {
+        return document.querySelectorAll('.font-claude-message, .font-claude-response, [data-testid="chat-message-assistant"]');
+      },
       getLatestResponseText() {
-        const messages = document.querySelectorAll(
-          '.font-claude-message, [data-testid="chat-message-assistant"], .prose'
-        );
-        if (messages.length > 0) {
-          const last = messages[messages.length - 1];
-          return (last.innerText || last.textContent || '').trim();
-        }
-        return '';
+        const messages = this.getResponseNodes();
+        if (messages.length > 0) return readReply(messages[messages.length - 1]);
+        const prose = document.querySelectorAll('.prose');
+        return prose.length > 0 ? readReply(prose[prose.length - 1]) : '';
+      },
+      getResponseCount() {
+        return this.getResponseNodes().length;
+      },
+      findNewChatButton() {
+        return firstVisible(['a[href="/new"]', 'button[aria-label="New chat"]', 'a[aria-label="New chat"]']);
+      },
+      newChatUrl() {
+        return `${location.origin}/new`;
+      },
+      isConversationPath(path) {
+        return /^\/chat\/[\w-]+/.test(path);
       }
     }
   };
@@ -472,14 +619,20 @@
   }
 
   function isUploadInProgress() {
+    const scope =
+      document.querySelector('input-container') ||
+      document.querySelector('.input-area-container') ||
+      document.querySelector('main') ||
+      document;
     return !!(
-      document.querySelector('.gem-attachment-loading-container') ||
-      document.querySelector('.gem-attachment-content.loading') ||
-      document.querySelector('mat-progress-bar') ||
-      document.querySelector('[role="progressbar"]') ||
-      document.querySelector('.upload-progress') ||
-      document.querySelector('svg.spinner') ||
-      document.querySelector('[data-testid*="uploading"]')
+      scope.querySelector('.gem-attachment-loading-container') ||
+      scope.querySelector('.gem-attachment-content.loading') ||
+      scope.querySelector('uploader-file-preview mat-progress-bar') ||
+      scope.querySelector('uploader-file-preview [role="progressbar"]') ||
+      scope.querySelector('.attachment-preview-wrapper mat-progress-bar') ||
+      scope.querySelector('.attachment-preview-wrapper [role="progressbar"]') ||
+      scope.querySelector('.upload-progress') ||
+      scope.querySelector('[data-testid*="uploading"]')
     );
   }
 
@@ -748,85 +901,523 @@
     return true;
   }
 
-  function submitPrompt() {
+  function sendRuntimeMessage(payload) {
+    return new Promise((resolve) => {
+      try {
+        if (!chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
+          resolve({ ok: false, error: 'runtime unavailable' });
+          return;
+        }
+        chrome.runtime.sendMessage(payload, (res) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            resolve(res || { ok: false, error: 'empty response' });
+          }
+        });
+      } catch (err) {
+        resolve({ ok: false, error: String(err && err.message ? err.message : err) });
+      }
+    });
+  }
+
+  function collectDiagnostics() {
+    const input = currentAdapter.findInputBox();
     const sendBtn = currentAdapter.findSendButton();
+    const stopBtn = currentAdapter.findStopButton();
+    const allSendMatches = Array.from(
+      document.querySelectorAll(
+        '.send-button-container button, button.send-button, button[data-test-id*="send"], button:has(mat-icon[fonticon="send"]), button:has(mat-icon[data-mat-icon-name="send"]), button[aria-label*="Send" i], button[aria-label*="ส่ง" i]'
+      )
+    ).map((b) => {
+      const r = b.getBoundingClientRect();
+      const cx = Math.round(r.left + r.width / 2);
+      const cy = Math.round(r.top + r.height / 2);
+      const topEl = r.width > 0 && r.height > 0 ? document.elementFromPoint(cx, cy) : null;
+      return {
+        tag: b.tagName,
+        ariaLabel: b.getAttribute('aria-label'),
+        disabled: b.disabled,
+        ariaDisabled: b.getAttribute('aria-disabled'),
+        type: b.type,
+        hasForm: !!b.form,
+        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+        elementAtCenter: topEl ? `${topEl.tagName}.${String(topEl.className || '').slice(0, 60)}` : null,
+        centerInsideBtn: topEl ? b.contains(topEl) : false,
+        outerHTML: b.outerHTML.slice(0, 350)
+      };
+    });
+    const fileInputs = Array.from(document.querySelectorAll('input[type="file"]')).map((i) => ({
+      accept: i.accept,
+      multiple: i.multiple,
+      id: i.id,
+      className: i.className
+    }));
+    const attachBtn = findAttachButton();
+    const overlays = Array.from(document.querySelectorAll('.cdk-overlay-pane, .cdk-overlay-backdrop, [role="menu"], .mat-mdc-menu-panel')).map((o) => ({
+      tag: o.tagName,
+      className: o.className,
+      visible: o.offsetParent !== null
+    }));
+    return {
+      platform,
+      url: location.href,
+      visibilityState: document.visibilityState,
+      hasFocus: document.hasFocus(),
+      input: input
+        ? {
+            tag: input.tagName,
+            className: input.className,
+            contentEditable: input.isContentEditable,
+            html: input.innerHTML.slice(0, 200)
+          }
+        : null,
+      selectedSendBtn: sendBtn
+        ? {
+            ariaLabel: sendBtn.getAttribute('aria-label'),
+            disabled: sendBtn.disabled,
+            ariaDisabled: sendBtn.getAttribute('aria-disabled'),
+            outerHTML: sendBtn.outerHTML.slice(0, 350)
+          }
+        : null,
+      allSendMatches,
+      stopBtn: stopBtn ? stopBtn.outerHTML.slice(0, 200) : null,
+      attachBtn: attachBtn ? { ariaLabel: attachBtn.getAttribute('aria-label'), outerHTML: attachBtn.outerHTML.slice(0, 250) } : null,
+      fileInputs,
+      overlays,
+      hasAttachmentInDOM: hasAttachmentInDOM(),
+      isUploadInProgress: isUploadInProgress()
+    };
+  }
+
+  async function submitPrompt(baselineText) {
+    const logStatus = (msg) => {
+      if (socket && socket.readyState === 1) {
+        socket.send(JSON.stringify({ type: 'STATUS', log: msg }));
+      }
+    };
+
+    const didSubmissionStart = () => {
+      if (currentAdapter.findStopButton()) return true;
+      const curInput = currentAdapter.findInputBox();
+      const curText = curInput
+        ? (curInput.tagName.toLowerCase() === 'textarea' ? curInput.value : curInput.innerText || curInput.textContent || '').trim()
+        : '';
+      if (curText === '') return true;
+      if (typeof baselineText === 'string') {
+        const latest = currentAdapter.getLatestResponseText();
+        if (latest !== baselineText && latest.length > 0) return true;
+      }
+      return false;
+    };
+
+    logStatus('submitPrompt: waiting for send button...');
+    const waitForSendButton = async (timeoutMs) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const btn = currentAdapter.findSendButton();
+        if (btn) {
+          logStatus(`submitPrompt: sendBtn found (${btn.getAttribute('aria-label') || btn.className}), disabled=${btn.disabled}, aria-disabled=${btn.getAttribute('aria-disabled')}`);
+          if (btn.getAttribute('aria-disabled') !== 'true' && !btn.disabled) {
+            return btn;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const btn = currentAdapter.findSendButton();
+      logStatus(`submitPrompt: timeout. sendBtn=${!!btn}, disabled=${btn && btn.disabled}, aria=${btn && btn.getAttribute('aria-disabled')}`);
+      return btn;
+    };
+
+    const sendBtn = await waitForSendButton(12000);
     if (sendBtn) {
       if (sendBtn.getAttribute('aria-disabled') === 'true') {
         sendBtn.setAttribute('aria-disabled', 'false');
       }
       sendBtn.disabled = false;
+      logStatus(`submitPrompt: sendBtn type=${sendBtn.type} form=${!!sendBtn.form} tag=${sendBtn.tagName}`);
+      const input = currentAdapter.findInputBox();
+      if (input) input.focus();
+
+      // 1. Simulated human pointer click
+      logStatus('submitPrompt: clicking send button');
       simulateHumanClick(sendBtn);
+      await new Promise((r) => setTimeout(r, 1200));
+      if (didSubmissionStart()) {
+        logStatus('submitPrompt: started after simulateHumanClick');
+        return true;
+      }
+
+      // 2. Native .click() / form.requestSubmit
       try {
         sendBtn.click();
-      } catch {}
-      return true;
+      } catch (e) {
+        logStatus('submitPrompt: click threw ' + (e && e.message));
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+      if (didSubmissionStart()) {
+        logStatus('submitPrompt: started after sendBtn.click()');
+        return true;
+      }
+
+      if (sendBtn.form && typeof sendBtn.form.requestSubmit === 'function') {
+        try {
+          sendBtn.form.requestSubmit(sendBtn);
+          await new Promise((r) => setTimeout(r, 1000));
+          if (didSubmissionStart()) {
+            logStatus('submitPrompt: started after form.requestSubmit');
+            return true;
+          }
+        } catch {}
+      }
+
+      // 3. Trusted debugger click (real Blink Input.dispatchMouseEvent)
+      try {
+        sendBtn.scrollIntoView({ block: 'center', inline: 'center' });
+        await new Promise((r) => setTimeout(r, 80));
+        const rect = sendBtn.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const x = Math.round(rect.left + rect.width / 2);
+          const y = Math.round(rect.top + rect.height / 2);
+          logStatus(`submitPrompt: trying trusted click at (${x}, ${y})`);
+          const clickRes = await sendRuntimeMessage({ type: 'TRUSTED_CLICK', x, y });
+          logStatus(`submitPrompt: trusted click result=${JSON.stringify(clickRes)}`);
+          await new Promise((r) => setTimeout(r, 1200));
+          if (didSubmissionStart()) {
+            logStatus('submitPrompt: started after trusted click');
+            return true;
+          }
+        }
+      } catch (e) {
+        logStatus('submitPrompt: trusted click error ' + (e && e.message));
+      }
     }
 
+    // 4. Trusted Enter key via debugger, then synthetic Enter fallback
     const input = currentAdapter.findInputBox();
     if (input) {
       input.focus();
-      const enterDown = new KeyboardEvent('keydown', {
-        key: 'Enter',
-        code: 'Enter',
-        keyCode: 13,
-        which: 13,
-        bubbles: true,
-        cancelable: true,
-        composed: true
-      });
-      input.dispatchEvent(enterDown);
+      logStatus('submitPrompt: trying trusted Enter key');
+      const keyRes = await sendRuntimeMessage({ type: 'TRUSTED_KEY' });
+      logStatus(`submitPrompt: trusted Enter result=${JSON.stringify(keyRes)}`);
+      await new Promise((r) => setTimeout(r, 1200));
+      if (didSubmissionStart()) {
+        logStatus('submitPrompt: started after trusted Enter');
+        return true;
+      }
+
+      logStatus('submitPrompt: trying synthetic Enter');
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true })
+      );
+      input.dispatchEvent(
+        new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true })
+      );
+      input.dispatchEvent(
+        new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true })
+      );
       return true;
     }
 
+    logStatus('submitPrompt: no input found, giving up');
     return false;
   }
 
   // 6. Response Monitor
-  function monitorResponse(initialText) {
+  // Resolves { ok: true, text } once a new reply has stopped changing, or
+  // { ok: false, error } — never the previous reply, never a half-written one.
+  function monitorResponse(initialText, initialCount, opts = {}) {
+    const startTimeoutMs = opts.startTimeoutMs || 60000;
+    const maxWaitMs = opts.maxWaitMs || 600000;
+    const settleMs = 2000;
+
     return new Promise((resolve) => {
-      let settledTimer = null;
-      let hasStarted = false;
-      const startTime = Date.now();
+      const t0 = Date.now();
+      let started = false;
+      let lastText = null;
+      let lastChange = Date.now();
 
-      const checkInterval = setInterval(() => {
+      const finish = (result) => {
+        clearInterval(timer);
+        resolve(result);
+      };
+
+      const timer = setInterval(() => {
+        const now = Date.now();
         const stopBtn = currentAdapter.findStopButton();
-        const currentText = currentAdapter.getLatestResponseText();
+        const text = currentAdapter.getLatestResponseText();
+        const count = currentAdapter.getResponseCount();
+        const isNew = count > initialCount || (text.length > 0 && text !== initialText);
 
-        if (stopBtn) {
-          hasStarted = true;
-          setStatus('busy');
+        if (now - t0 > maxWaitMs) {
+          finish({
+            ok: false,
+            error: started
+              ? `${platform} was still answering after ${Math.round(maxWaitMs / 1000)}s; the partial reply was not used.`
+              : `${platform} did not answer within ${Math.round(maxWaitMs / 1000)}s.`
+          });
+          return;
         }
 
-        if (!hasStarted && currentText !== initialText && currentText.length > 0) {
-          hasStarted = true;
-          setStatus('busy');
-        }
-
-        if (hasStarted && !stopBtn) {
-          if (!settledTimer) {
-            settledTimer = setTimeout(() => {
-              clearInterval(checkInterval);
-              const finalText = currentAdapter.getLatestResponseText();
-              resolve(finalText);
-            }, 1200);
+        if (!started) {
+          if (stopBtn || isNew) {
+            started = true;
+            lastText = text;
+            lastChange = now;
+            setStatus('busy');
+          } else if (now - t0 > startTimeoutMs) {
+            finish({
+              ok: false,
+              error: `${platform} did not start answering within ${Math.round(startTimeoutMs / 1000)}s (the prompt may not have been sent).`
+            });
           }
-        } else if (stopBtn && settledTimer) {
-          clearTimeout(settledTimer);
-          settledTimer = null;
+          return;
         }
 
-        // Safety timeout: 3 minutes max
-        if (Date.now() - startTime > 180000) {
-          clearInterval(checkInterval);
-          if (settledTimer) clearTimeout(settledTimer);
-          resolve(currentAdapter.getLatestResponseText());
+        if (stopBtn || text !== lastText) {
+          lastText = text;
+          lastChange = now;
+          return;
+        }
+
+        if (now - lastChange < settleMs) return;
+        if (isNew) {
+          finish({ ok: true, text });
+        } else if (now - lastChange >= settleMs * 5) {
+          finish({ ok: false, error: `${platform} stopped without a new reply (the page may be showing an error).` });
         }
       }, 400);
     });
   }
 
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function waitFor(check, timeoutMs, intervalMs = 250) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      try {
+        const value = check();
+        if (value) return value;
+      } catch {}
+      await sleep(intervalMs);
+    }
+    return null;
+  }
+
+  /** Waits until value() stops changing for quietMs (lazy-loaded chat history). */
+  async function waitStable(value, quietMs, timeoutMs) {
+    const t0 = Date.now();
+    let last = value();
+    let since = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      await sleep(250);
+      const v = value();
+      if (v !== last) {
+        last = v;
+        since = Date.now();
+      } else if (Date.now() - since >= quietMs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 6b. Conversation selection: the bridge maps each harness conversation to
+  // one webchat conversation and tells us to open a new one or go back to it.
+  const PENDING_KEY = 'geminiBridge.pendingPrompt';
+  const NAVIGATING = 'navigating';
+
+  function samePath(a, b) {
+    try {
+      const ua = new URL(a, location.origin);
+      const ub = new URL(b, location.origin);
+      return ua.origin === ub.origin && ua.pathname.replace(/\/+$/, '') === ub.pathname.replace(/\/+$/, '');
+    } catch {
+      return false;
+    }
+  }
+
+  function isBlankChat() {
+    return currentAdapter.getResponseCount() === 0 && !currentAdapter.isConversationPath(location.pathname);
+  }
+
+  function findConversationLink(url) {
+    let path;
+    try {
+      path = new URL(url, location.origin).pathname.replace(/\/+$/, '');
+    } catch {
+      return null;
+    }
+    for (const a of document.querySelectorAll('a[href]')) {
+      try {
+        if (new URL(a.getAttribute('href'), location.origin).pathname.replace(/\/+$/, '') === path) return a;
+      } catch {}
+    }
+    return null;
+  }
+
+  // Full page loads end this script, so the prompt rides along in sessionStorage
+  // (same tab, same origin) and resumes when the new page connects.
+  function navigateFor(msg, url) {
+    const hops = (msg.__hops || 0) + 1;
+    if (hops > 2) throw new Error(`Gave up after navigating twice to ${url}`);
+    const target = msg.thread && msg.thread.mode === 'resume' ? msg.thread.target : msg.thread;
+    try {
+      sessionStorage.setItem(PENDING_KEY, JSON.stringify({ at: Date.now(), msg: { ...msg, thread: { mode: 'resume', target }, __hops: hops } }));
+    } catch (err) {
+      throw new Error(`Could not keep the prompt across page navigation: ${err.message}`);
+    }
+    sendToServer({ type: 'STATUS', log: `navigating to ${url} for prompt ${msg.id || ''}` });
+    location.href = url;
+    return NAVIGATING;
+  }
+
+  async function ensureConversation(msg) {
+    const thread = msg.thread || { mode: 'current' };
+
+    if (thread.mode === 'resume') {
+      const target = thread.target || {};
+      await waitFor(() => currentAdapter.findInputBox(), 20000);
+      if (target.mode === 'new') {
+        await sleep(800);
+        if (!isBlankChat()) throw new Error(`Could not open a new ${platform} chat.`);
+      } else if (target.mode === 'continue' && target.url) {
+        if (!samePath(location.href, target.url)) throw new Error(`Could not reopen the ${platform} conversation ${target.url}`);
+        await waitFor(() => currentAdapter.getResponseCount() > 0, 15000);
+        await waitStable(() => currentAdapter.getResponseCount(), 1200, 8000);
+      }
+      return 'ok';
+    }
+
+    if (thread.mode === 'new') {
+      if (isBlankChat()) return 'ok';
+      const btn = currentAdapter.findNewChatButton();
+      if (btn) {
+        btn.click();
+        if (await waitFor(() => isBlankChat() && currentAdapter.findInputBox(), 6000)) {
+          await sleep(600);
+          return 'ok';
+        }
+      }
+      return navigateFor(msg, currentAdapter.newChatUrl());
+    }
+
+    if (thread.mode === 'continue' && thread.url) {
+      if (samePath(location.href, thread.url)) return 'ok';
+      const link = findConversationLink(thread.url);
+      if (link) {
+        link.click();
+        if (await waitFor(() => samePath(location.href, thread.url) && currentAdapter.getResponseCount() > 0, 8000)) {
+          await waitStable(() => currentAdapter.getResponseCount(), 1200, 8000);
+          return 'ok';
+        }
+      }
+      return navigateFor(msg, thread.url);
+    }
+
+    return 'ok';
+  }
+
+  async function handlePrompt(msg) {
+    const id = msg.id || null;
+    if (msg.safeMode !== undefined) safeModeActive = Boolean(msg.safeMode);
+
+    if (isGenerating) {
+      sendToServer({ type: 'ERROR', id, message: `${platform} is currently busy processing another turn.` });
+      return;
+    }
+
+    isGenerating = true;
+    setStatus('busy');
+    try {
+      if ((await ensureConversation(msg)) === NAVIGATING) return;
+      if (!(await waitFor(() => currentAdapter.findInputBox(), 20000))) {
+        throw new Error(`The ${platform} input box did not appear.`);
+      }
+
+      // 1. Attach any binary files, documents, or media first
+      const filesToAttach = msg.files || msg.images;
+      const hasFiles = Array.isArray(filesToAttach) && filesToAttach.length > 0;
+      if (hasFiles) await attachFiles(filesToAttach);
+
+      const baselineText = currentAdapter.getLatestResponseText();
+      const baselineCount = currentAdapter.getResponseCount();
+      const promptText = msg.text && msg.text.trim() ? msg.text : hasFiles ? 'Please inspect and analyze the attached file.' : '';
+      if (!injectPrompt(promptText)) throw new Error(`Failed to inject prompt into ${platform} input element.`);
+
+      // Humanized jitter delay: longer when an attachment is still settling
+      const delayMs = safeModeActive
+        ? Math.floor((hasFiles ? 2500 : 1200) + Math.random() * 1200)
+        : hasFiles
+        ? 1200
+        : 300;
+      await sleep(delayMs);
+
+      if (!(await submitPrompt(baselineText))) {
+        throw new Error(`Could not submit the prompt on ${platform}.`);
+      }
+      const result = await monitorResponse(baselineText, baselineCount, {
+        startTimeoutMs: msg.startTimeoutMs,
+        maxWaitMs: msg.maxWaitMs
+      });
+      if (!result.ok) throw new Error(result.error);
+      sendToServer({ type: 'RESPONSE', id, text: result.text, url: location.href });
+    } catch (err) {
+      sendToServer({ type: 'ERROR', id, message: String(err && err.message ? err.message : err), url: location.href });
+    } finally {
+      isGenerating = false;
+      setStatus('ready');
+    }
+  }
+
+  let resumeChecked = false;
+  function resumePendingPrompt() {
+    if (resumeChecked) return;
+    resumeChecked = true;
+    let raw = null;
+    try {
+      raw = sessionStorage.getItem(PENDING_KEY);
+      sessionStorage.removeItem(PENDING_KEY);
+    } catch {}
+    if (!raw) return;
+    try {
+      const { at, msg } = JSON.parse(raw);
+      if (msg && Date.now() - at < 3 * 60 * 1000) handlePrompt(msg);
+    } catch {}
+  }
+
   // 7. WebSocket Lifecycle
+  // Replies wait here if the socket drops mid-answer and go out on reconnect.
+  const outbox = [];
+  function sendToServer(payload) {
+    const data = JSON.stringify(payload);
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(data);
+      return;
+    }
+    if (payload.type === 'RESPONSE' || payload.type === 'ERROR') {
+      outbox.push(data);
+      if (outbox.length > 10) outbox.shift();
+    }
+  }
+
+  function flushOutbox() {
+    while (outbox.length && socket && socket.readyState === WebSocket.OPEN) socket.send(outbox.shift());
+  }
+
+  function isExtensionAlive() {
+    try {
+      return !!(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
   function connect() {
+    if (!isExtensionAlive()) {
+      setStatus('disconnected');
+      return;
+    }
     try {
       socket = new WebSocket(WS_URL);
     } catch {
@@ -839,18 +1430,22 @@
       const activeModel = currentAdapter.getModelName();
       lastReportedModel = activeModel;
       console.log(`[Agent Bridge] Connected to CLI orchestrator on ${platform} (${activeModel}) [Safe Mode: ${safeModeActive}]`);
-      setStatus('ready');
+      setStatus(isGenerating ? 'busy' : 'ready');
 
       socket.send(
         JSON.stringify({
           type: 'HELLO',
-          version: '2.0.0-attach-files',
+          version: '2.1.0-threads',
+          capabilities: ['threads', 'prompt-ids'],
           platform,
           model: activeModel,
           safeMode: safeModeActive,
-          url: window.location.href
+          url: window.location.href,
+          ...getSessionState()
         })
       );
+      flushOutbox();
+      resumePendingPrompt();
     };
 
     socket.onclose = () => {
@@ -868,6 +1463,11 @@
       try {
         const msg = JSON.parse(event.data);
 
+        if (msg.type === 'DIAG') {
+          socket.send(JSON.stringify({ type: 'DIAG_RESULT', id: msg.id || null, data: collectDiagnostics() }));
+          return;
+        }
+
         if (msg.type === 'CONFIG') {
           if (msg.safeMode !== undefined) {
             safeModeActive = Boolean(msg.safeMode);
@@ -877,68 +1477,7 @@
         }
 
         if (msg.type === 'PROMPT') {
-          if (msg.safeMode !== undefined) {
-            safeModeActive = Boolean(msg.safeMode);
-          }
-
-          if (isGenerating) {
-            socket.send(
-              JSON.stringify({
-                type: 'ERROR',
-                message: `${platform} is currently busy processing another turn.`
-              })
-            );
-            return;
-          }
-
-          isGenerating = true;
-          setStatus('busy');
-
-          // 1. Attach any binary files, documents, or media first
-          const filesToAttach = msg.files || msg.images;
-          if (Array.isArray(filesToAttach) && filesToAttach.length > 0) {
-            await attachFiles(filesToAttach);
-          }
-
-          const baselineText = currentAdapter.getLatestResponseText();
-          const promptText =
-            msg.text && msg.text.trim()
-              ? msg.text
-              : Array.isArray(filesToAttach) && filesToAttach.length > 0
-              ? 'Please inspect and analyze the attached file.'
-              : '';
-          const injected = injectPrompt(promptText);
-
-          if (!injected) {
-            isGenerating = false;
-            setStatus('ready');
-            socket.send(
-              JSON.stringify({
-                type: 'ERROR',
-                message: `Failed to inject prompt into ${platform} input element.`
-              })
-            );
-            return;
-          }
-
-          // Humanized jitter delay: between 1200ms and 2400ms in safe mode (never 0ms)
-          const delayMs = safeModeActive
-            ? Math.floor(1200 + Math.random() * 1200)
-            : 300;
-
-          setTimeout(async () => {
-            submitPrompt();
-            const resultText = await monitorResponse(baselineText);
-            isGenerating = false;
-            setStatus('ready');
-
-            socket.send(
-              JSON.stringify({
-                type: 'RESPONSE',
-                text: resultText
-              })
-            );
-          }, delayMs);
+          await handlePrompt(msg);
         }
       } catch (err) {
         console.error('[Agent Bridge] Message processing error:', err);
@@ -947,23 +1486,44 @@
   }
 
   // Periodic model check to notify CLI if model changes dynamically
-  setInterval(() => {
+  let lastSessionSignature = '';
+  const statusTimer = setInterval(() => {
+    if (!isExtensionAlive()) {
+      clearInterval(statusTimer);
+      try { if (socket) socket.close(); } catch {}
+      setStatus('disconnected');
+      return;
+    }
     if (socket && socket.readyState === WebSocket.OPEN) {
       const currentModel = currentAdapter.getModelName();
-      if (currentModel !== lastReportedModel) {
+      const session = getSessionState();
+      const sessionSignature = `${session.signedIn}|${session.account || ''}`;
+      if (currentModel !== lastReportedModel || sessionSignature !== lastSessionSignature) {
         lastReportedModel = currentModel;
+        lastSessionSignature = sessionSignature;
         setStatus('ready');
         socket.send(
           JSON.stringify({
             type: 'STATUS',
             platform,
             model: currentModel,
-            safeMode: safeModeActive
+            safeMode: safeModeActive,
+            ...session
           })
         );
       }
     }
   }, 3000);
+
+  // Also avoid double-injecting if reloaded cleanly
+  if (window.__geminiBridgeCleanup) {
+    try { window.__geminiBridgeCleanup(); } catch {}
+  }
+  window.__geminiBridgeCleanup = () => {
+    clearInterval(statusTimer);
+    try { if (socket) socket.close(); } catch {}
+    try { badge.remove(); } catch {}
+  };
 
   connect();
 })();

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Gemini Bridge</title>
+    <meta name="description" content="Local control panel for the Gemini Bridge browser agent bridge" />
+    <meta name="theme-color" content="#0b0f14" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/app/icon-192.png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/app/icon-192.png" />
+    <link rel="stylesheet" href="/app/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-mark" src="/app/icon-192.png" alt="" width="32" height="32" />
+        <div>
+          <h1>Gemini Bridge</h1>
+          <p class="sub" id="serverLine">connecting to local server…</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="pill" id="bridgePill" data-state="down">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="bridgePillText">offline</span>
+        </span>
+        <button class="btn ghost" id="installBtn" hidden>Install app</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="card status-card">
+        <div class="status-grid">
+          <div class="stat">
+            <span class="label">Platform</span>
+            <strong id="statPlatform">—</strong>
+          </div>
+          <div class="stat">
+            <span class="label">Active model</span>
+            <strong id="statModel">—</strong>
+          </div>
+          <div class="stat">
+            <span class="label">Safety mode</span>
+            <strong id="statSafety">—</strong>
+          </div>
+          <div class="stat">
+            <span class="label">Uptime</span>
+            <strong id="statUptime">—</strong>
+          </div>
+          <div class="stat">
+            <span class="label">Staged files</span>
+            <strong id="statFiles">0</strong>
+          </div>
+          <div class="stat">
+            <span class="label">Queue</span>
+            <strong id="statQueue">idle</strong>
+          </div>
+        </div>
+        <div class="session-strip">
+          <span class="label">Session</span>
+          <strong id="statSession">—</strong>
+          <span class="spacer"></span>
+          <button class="btn ghost small" id="openTabBtn" type="button">Open webchat tab</button>
+        </div>
+      </section>
+
+      <section class="card console">
+        <div class="console-head">
+          <h2>Console</h2>
+          <button class="btn ghost small" id="clearChat">Clear</button>
+        </div>
+        <div class="messages" id="messages" aria-live="polite">
+          <div class="empty" id="emptyState">
+            <p>Send a prompt to the webchat tab through the bridge.</p>
+            <p class="hint">The extension answers from the <em id="emptyPlatform">Gemini</em> tab you keep signed in.</p>
+          </div>
+        </div>
+        <form class="composer" id="composer">
+          <textarea
+            id="promptInput"
+            rows="3"
+            placeholder="Ask the bridge something…  (Enter to send, Shift+Enter for a new line)"
+            autocomplete="off"
+          ></textarea>
+          <div class="composer-row">
+            <label class="btn ghost small file-label">
+              Attach
+              <input type="file" id="fileInput" hidden />
+            </label>
+            <span class="file-chip" id="fileChip" hidden></span>
+            <span class="spacer"></span>
+            <button class="btn primary" id="sendBtn" type="submit">Send</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card activity">
+        <div class="console-head">
+          <h2>Activity</h2>
+          <span class="mono tiny" id="activityCount">0 events</span>
+        </div>
+        <ul class="activity-list" id="activityList">
+          <li class="activity-empty">No traffic yet. SDK calls, uploads and console prompts show up here.</li>
+        </ul>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span class="mono">OpenAI proxy</span>
+      <code id="endpointBase">http://localhost:8765/v1</code>
+      <span class="spacer"></span>
+      <span class="mono tiny" id="clock"></span>
+    </footer>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="/app/app.js" defer></script>
+  </body>
+</html>

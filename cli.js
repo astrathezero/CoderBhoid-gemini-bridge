@@ -12,6 +12,10 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const tools = require('./tools');
+const pwa = require('./pwa/server');
+const { parseToolCalls } = require('./lib/toolcalls');
+const promptBuilder = require('./lib/prompt');
+const { ThreadStore } = require('./lib/threads');
 
 const MIME_MAP = {
   // Images
@@ -209,12 +213,23 @@ OPTIONS:
   -p, --port <number>   Port for WebSocket server and OpenAI HTTP proxy (default: 8765)
   --safe                Enable humanized pacing and safety delays (default: enabled)
   --fast                Disable safety pacing delays for faster execution
+  --thread-mode <mode>  How API conversations map onto webchat conversations (default: auto)
+                          auto     one webchat conversation per harness conversation;
+                                   later turns send only the new messages
+                          new      a fresh webchat conversation for every request
+                          current  type everything into whatever chat is open (old behaviour)
   -t, --test            Verify syntax, test configuration, and exit cleanly
   -h, --help            Show this help manual
 
+ENVIRONMENT:
+  BRIDGE_THREAD_MODE        same as --thread-mode
+  BRIDGE_TOOL_RETRIES       times to ask the webchat to fix an unusable tool call (default: 2)
+  BRIDGE_START_TIMEOUT_MS   max wait for the webchat to start answering (default: 60000)
+  BRIDGE_MAX_GENERATION_MS  max time for one webchat answer (default: 600000)
+
 ENDPOINTS:
   GET  /v1/models             OpenAI-compatible models list
-  POST /v1/chat/completions   OpenAI-compatible chat completion (streaming & non-streaming)
+  POST /v1/chat/completions   OpenAI-compatible chat completion (streaming & non-streaming, tools)
   WS   ws://localhost:<port>  Bi-directional communication with Chrome extension
 `);
   process.exit(0);
@@ -236,80 +251,145 @@ if (portArgIndex !== -1 && args[portArgIndex + 1]) {
 const WS_PORT = configuredPort;
 const PHONE_ENDPOINT = process.env.PHONE_ENDPOINT || 'http://localhost:8000';
 
+function readArg(name) {
+  const i = args.indexOf(name);
+  if (i !== -1 && args[i + 1]) return args[i + 1];
+  const inline = args.find((a) => a.startsWith(`${name}=`));
+  return inline ? inline.slice(name.length + 1) : null;
+}
+
+function envInt(name, fallback) {
+  const v = parseInt(process.env[name] || '', 10);
+  return Number.isFinite(v) && v >= 0 ? v : fallback;
+}
+
+const THREAD_MODES = ['auto', 'new', 'current'];
+const requestedThreadMode = (readArg('--thread-mode') || process.env.BRIDGE_THREAD_MODE || 'auto').toLowerCase();
+const THREAD_MODE = THREAD_MODES.includes(requestedThreadMode) ? requestedThreadMode : 'auto';
+const TOOL_RETRIES = envInt('BRIDGE_TOOL_RETRIES', 2);
+const START_TIMEOUT_MS = envInt('BRIDGE_START_TIMEOUT_MS', 60000);
+const MAX_GENERATION_MS = envInt('BRIDGE_MAX_GENERATION_MS', 600000);
+// Room for attachments, page navigation and the reconnect that follows it.
+const PROMPT_TIMEOUT_MS = START_TIMEOUT_MS + MAX_GENERATION_MS + 120000;
+
 let activeSocket = null;
 let browserSocket = null;
-let pendingResponseResolver = null;
-let pendingResponseRejecter = null;
+let browserCapabilities = [];
+let pendingPrompt = null; // { id, resolve, reject, timer }
+let promptSeq = 0;
 let activePlatform = 'Gemini';
 let activeModel = 'gemini-web';
+const threadStore = new ThreadStore();
 
-const SYSTEM_TOOL_SPEC = `
-You have access to the following local developer tools on the user's laptop.
-To invoke a tool, output a single JSON block wrapped inside a \`\`\`tool_call markdown fence.
-
-Available tools:
-1. run_command: Execute shell commands locally.
-   Format:
-   \`\`\`tool_call
-   { "tool": "run_command", "args": { "command": "npm test" } }
-   \`\`\`
-
-2. read_file: Read file contents with optional line slice.
-   Format:
-   \`\`\`tool_call
-   { "tool": "read_file", "args": { "path": "src/index.js", "startLine": 1, "endLine": 50 } }
-   \`\`\`
-
-3. write_file: Write or create a file.
-   Format:
-   \`\`\`tool_call
-   { "tool": "write_file", "args": { "path": "src/index.js", "content": "..." } }
-   \`\`\`
-
-Rules:
-- Make one tool call per turn when you need environment inspection or code edits.
-- When your task is complete and you do not need more tools, reply with your final response without any \`\`\`tool_call block.
-`;
-
-function parseToolCall(responseText) {
-  if (!responseText) return null;
-
-  // 1. Markdown code blocks: ```tool_call ... ``` or ```json ... ```
-  const toolCallRegex = /```(?:tool_call|json|bash)?\s*([\s\S]*?)```/g;
-  let match;
-  while ((match = toolCallRegex.exec(responseText)) !== null) {
-    const rawContent = match[1].trim();
-    try {
-      const parsed = JSON.parse(rawContent);
-      if (parsed.tool && parsed.args) return parsed;
-      if (parsed.name && (parsed.arguments || parsed.args)) {
-        return { tool: parsed.name, args: parsed.arguments || parsed.args };
-      }
-    } catch {}
+class BridgeError extends Error {
+  constructor(message, status = 502) {
+    super(message);
+    this.status = status;
   }
-
-  // 2. Direct JSON object containing "tool" and "args"
-  const jsonBraceRegex = /\{[\s\S]*?"tool"\s*:\s*"[^"]+"[\s\S]*?"args"\s*:\s*\{[\s\S]*?\}\s*\}/;
-  const directMatch = responseText.match(jsonBraceRegex);
-  if (directMatch) {
-    try {
-      const parsed = JSON.parse(directMatch[0]);
-      if (parsed.tool && parsed.args) return parsed;
-    } catch {}
-  }
-
-  // 3. OpenAI format { "name": "...", "arguments": {...} }
-  const openaiStyleRegex = /\{[\s\S]*?"name"\s*:\s*"[^"]+"[\s\S]*?"arguments"\s*:\s*\{[\s\S]*?\}\s*\}/;
-  const openaiMatch = responseText.match(openaiStyleRegex);
-  if (openaiMatch) {
-    try {
-      const parsed = JSON.parse(openaiMatch[0]);
-      return { tool: parsed.name, args: parsed.arguments };
-    } catch {}
-  }
-
-  return null;
 }
+
+// What the webchat tab reports about the real Chrome profile it runs in.
+// Only the signed-in flag and a masked account label are stored.
+const sessionInfo = { signedIn: null, account: null, url: null, reportedAt: 0 };
+
+// The extension's background service worker keeps this socket open so the
+// control panel can ask it to open or focus a webchat tab.
+let controllerSocket = null;
+
+function requestExtensionTab(platform) {
+  if (!controllerSocket || controllerSocket.readyState !== 1) return false;
+  controllerSocket.send(JSON.stringify({ type: 'OPEN_TAB', platform: platform || activePlatform }));
+  return true;
+}
+
+function reloadExtension() {
+  if (!controllerSocket || controllerSocket.readyState !== 1) return false;
+  controllerSocket.send(JSON.stringify({ type: 'RELOAD_EXTENSION' }));
+  return true;
+}
+
+/* ------------------------------------------------------------------ *
+ * Control-panel state: activity feed + a single-flight prompt queue.
+ * The extension answers one prompt at a time, so every caller (OpenAI
+ * proxy, uploads, WebSocket clients, the PWA) takes a turn.
+ * ------------------------------------------------------------------ */
+
+const ACTIVITY_LOG = [];
+let activitySeq = 0;
+
+function logActivity(type, data = {}) {
+  const entry = { type, at: Date.now(), ...data };
+  for (const key of ['prompt', 'response', 'message']) {
+    if (typeof entry[key] === 'string' && entry[key].length > 400) {
+      entry[key] = `${entry[key].slice(0, 400)}…`;
+    }
+  }
+  ACTIVITY_LOG.unshift(entry);
+  if (ACTIVITY_LOG.length > 60) ACTIVITY_LOG.length = 60;
+  activitySeq++;
+}
+
+let promptChain = Promise.resolve();
+let promptQueueDepth = 0;
+
+/** Runs fn after every earlier queued job; the webchat answers one prompt at a time. */
+function runQueued(fn) {
+  promptQueueDepth++;
+  const run = promptChain.then(() => fn());
+  promptChain = run.then(
+    () => {
+      promptQueueDepth--;
+    },
+    () => {
+      promptQueueDepth--;
+    }
+  );
+  return run;
+}
+
+function sendPromptToChromeQueued(promptText, files = []) {
+  return runQueued(() => sendPromptToChrome(promptText, files));
+}
+
+// Tools the built-in REPL agent loop offers, in OpenAI format.
+const CLI_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description: "Execute a shell command on the user's machine.",
+      parameters: {
+        type: 'object',
+        properties: { command: { type: 'string' }, timeout: { type: 'number' } },
+        required: ['command']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a file, optionally a line range.',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string' }, startLine: { type: 'number' }, endLine: { type: 'number' } },
+        required: ['path']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Create or overwrite a file (append: true to append).',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string' }, content: { type: 'string' }, append: { type: 'boolean' } },
+        required: ['path', 'content']
+      }
+    }
+  }
+];
 
 /**
  * Checks phone System 1 microservice with ultra-short timeout and zero-crash fallback
@@ -355,84 +435,245 @@ function queryPhoneSystem1(pathEndpoint, payload) {
   });
 }
 
-function sendPromptToChrome(promptText, files = []) {
+let pendingDiagResolver = null;
+
+function requestBrowserDiag() {
   return new Promise((resolve, reject) => {
     const targetWs = browserSocket || activeSocket;
     if (!targetWs || targetWs.readyState !== 1) {
-      return reject(
-        new Error(`Browser extension is not connected on ws://localhost:${WS_PORT}. Please open ${activePlatform} in Chrome.`)
-      );
+      return reject(new Error('Browser extension is not connected.'));
     }
-    pendingResponseResolver = resolve;
-    pendingResponseRejecter = reject;
+    const timer = setTimeout(() => {
+      if (pendingDiagResolver) {
+        pendingDiagResolver = null;
+        reject(new Error('Diagnostic request timed out'));
+      }
+    }, 5000);
+    pendingDiagResolver = (data) => {
+      clearTimeout(timer);
+      resolve(data);
+    };
+    targetWs.send(JSON.stringify({ type: 'DIAG', id: Date.now() }));
+  });
+}
 
-    const filesArray = Array.isArray(files) ? files : files ? [files] : [];
-    const resolvedFiles = filesArray
-      .map((f, idx) => resolveFileItem(f, idx + 1))
-      .filter(Boolean);
+function getBrowserSocket() {
+  const ws = browserSocket || activeSocket;
+  return ws && ws.readyState === 1 ? ws : null;
+}
+
+/** Waits briefly for the webchat tab; it reconnects after every page navigation. */
+async function waitForBrowserSocket(timeoutMs = 15000) {
+  const started = Date.now();
+  let ws = getBrowserSocket();
+  while (!ws && Date.now() - started < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 250));
+    ws = getBrowserSocket();
+  }
+  return ws;
+}
+
+function notConnectedError() {
+  return new BridgeError(
+    `Browser extension is not connected on ws://localhost:${WS_PORT}. Please open ${activePlatform} in Chrome.`,
+    503
+  );
+}
+
+function settlePending(id, fn) {
+  if (!pendingPrompt) return false;
+  if (id && pendingPrompt.id !== id) return false;
+  const p = pendingPrompt;
+  pendingPrompt = null;
+  clearTimeout(p.timer);
+  fn(p);
+  return true;
+}
+
+/**
+ * Sends one prompt to the webchat tab and resolves with { text, url }.
+ * thread: { mode: 'current' } | { mode: 'new' } | { mode: 'continue', url }
+ */
+async function dispatchPrompt(promptText, files = [], { thread = { mode: 'current' } } = {}) {
+  const targetWs = await waitForBrowserSocket();
+  if (!targetWs) throw notConnectedError();
+
+  const filesArray = Array.isArray(files) ? files : files ? [files] : [];
+  const resolvedFiles = filesArray.map((f, idx) => resolveFileItem(f, idx + 1)).filter(Boolean);
+  const id = `p${Date.now().toString(36)}-${++promptSeq}`;
+
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      settlePending(id, (p) =>
+        p.reject(new BridgeError(`The webchat did not answer within ${Math.round(PROMPT_TIMEOUT_MS / 1000)}s.`, 504))
+      );
+    }, PROMPT_TIMEOUT_MS);
+    pendingPrompt = { id, resolve, reject, timer };
 
     targetWs.send(
       JSON.stringify({
         type: 'PROMPT',
+        id,
         text: promptText,
         files: resolvedFiles,
         images: resolvedFiles,
-        safeMode: isSafeMode
+        safeMode: isSafeMode,
+        thread,
+        startTimeoutMs: START_TIMEOUT_MS,
+        maxWaitMs: MAX_GENERATION_MS
       })
     );
   });
 }
 
+function sendPromptToChrome(promptText, files = []) {
+  return dispatchPrompt(promptText, files).then((r) => r.text);
+}
+
+function effectiveThreadMode() {
+  // An extension without thread support can only type into the open chat.
+  return browserCapabilities.includes('threads') ? THREAD_MODE : 'current';
+}
+
+function newCallId() {
+  return `call_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * One OpenAI chat request end to end: pick the webchat conversation, send the
+ * full transcript or only the new part, read tool calls back, and ask the
+ * webchat to fix tool calls the harness could not use.
+ */
+async function completeChat(payload) {
+  if (!getBrowserSocket() && !(await waitForBrowserSocket(10000))) throw notConnectedError();
+
+  return runQueued(async () => {
+    const messages = Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : [];
+    const toolChoice = payload.tool_choice;
+    const offeredTools = Array.isArray(payload.tools) ? payload.tools : [];
+    const parseTools = toolChoice === 'none' ? [] : offeredTools;
+
+    const files = [];
+    const collectFile = (item) => {
+      const resolved = resolveFileItem(item, files.length + 1);
+      if (resolved) files.push(resolved);
+    };
+    for (const item of payload.files || payload.images || []) collectFile(item);
+
+    const mode = effectiveThreadMode();
+    const plan = mode === 'auto' ? threadStore.plan(messages, offeredTools) : { mode: mode === 'new' ? 'new' : 'current' };
+
+    // The full transcript is also what the harness pays for, so usage is estimated from it.
+    const fullText = promptBuilder.buildFullPrompt(messages, {
+      tools: offeredTools,
+      toolChoice,
+      collectFile: plan.mode === 'continue' ? null : collectFile
+    });
+    let promptText = fullText;
+    let thread = { mode: plan.mode === 'new' ? 'new' : 'current' };
+    if (plan.mode === 'continue') {
+      promptText = promptBuilder.buildDeltaPrompt(plan.newMessages, {
+        tools: offeredTools,
+        toolChoice,
+        collectFile,
+        allMessages: messages,
+        toolsChanged: plan.toolsChanged,
+        systemMessages: plan.systemMessages
+      });
+      thread = { mode: 'continue', url: plan.thread.url || null };
+      if (!thread.url) thread = { mode: 'current' };
+    }
+
+    let result = await dispatchPrompt(promptText, files, { thread });
+    let parsed = parseToolCalls(result.text, parseTools);
+    let retries = 0;
+    while (parsed.problems.length && retries < TOOL_RETRIES) {
+      retries++;
+      console.log(`\x1b[33m[Tool Call Fix ${retries}/${TOOL_RETRIES}]\x1b[0m ${parsed.problems.join(' | ')}`);
+      logActivity('system', { message: `Asked the webchat to fix its tool call: ${parsed.problems.join(' ')}` });
+      result = await dispatchPrompt(promptBuilder.buildCorrection(parsed.problems, parseTools), [], {
+        thread: { mode: 'current' }
+      });
+      parsed = parseToolCalls(result.text, parseTools);
+    }
+
+    const toolCalls = parsed.calls.map((c) => ({
+      id: newCallId(),
+      type: 'function',
+      function: { name: c.name, arguments: JSON.stringify(c.arguments) }
+    }));
+
+    if (plan.mode !== 'current' && mode === 'auto') {
+      threadStore.record(plan, {
+        url: result.url,
+        reply: { ids: toolCalls.map((c) => c.id), text: parsed.content }
+      });
+    }
+
+    return {
+      content: parsed.content,
+      toolCalls,
+      finishReason: toolCalls.length ? 'tool_calls' : 'stop',
+      problems: parsed.problems,
+      retries,
+      threadMode: plan.mode,
+      sentText: promptText,
+      rawText: result.text,
+      usage: {
+        prompt_tokens: Math.ceil(fullText.length / 4),
+        completion_tokens: Math.ceil((result.text || '').length / 4),
+        total_tokens: Math.ceil(fullText.length / 4) + Math.ceil((result.text || '').length / 4)
+      }
+    };
+  });
+}
+
+async function executeCliTool(call) {
+  const args = call.arguments || {};
+  if (call.name === 'run_command') {
+    const riskCheck = await queryPhoneSystem1('/risk', { command: args.command });
+    if (riskCheck && riskCheck.requires_confirmation) {
+      console.log(
+        `\x1b[31m[Phone System 1 Warning]\x1b[0m Command flagged high-risk: ${riskCheck.reason || 'Destructive potential'}`
+      );
+    }
+    return tools.run_command(args);
+  }
+  if (call.name === 'read_file') return tools.read_file(args);
+  if (call.name === 'write_file') return tools.write_file(args);
+  return { error: `Unknown tool: ${call.name}` };
+}
+
+/** The REPL's own agent: same request path as an external harness, with tools run here. */
 async function runAgentLoop(userGoal) {
-  let promptToSend = `${SYSTEM_TOOL_SPEC}\n\nUser Task: ${userGoal}`;
-  let turn = 1;
+  const messages = [{ role: 'user', content: userGoal }];
   const maxTurns = 25;
 
-  while (turn <= maxTurns) {
+  for (let turn = 1; turn <= maxTurns; turn++) {
     console.log(`\n\x1b[36m[Turn ${turn}] Routing prompt to ${activePlatform} (${activeModel})...\x1b[0m`);
-    let responseText;
+    let out;
     try {
-      responseText = await sendPromptToChrome(promptToSend);
+      out = await completeChat({ messages, tools: CLI_TOOLS });
     } catch (err) {
       console.error(`\x1b[31m[Bridge Error]\x1b[0m ${err.message}`);
-      break;
+      return;
     }
 
-    const toolCall = parseToolCall(responseText);
-
-    if (!toolCall) {
-      console.log(`\n\x1b[32m=== Final Assistant Response ===\x1b[0m\n${responseText}\n`);
-      break;
+    if (!out.toolCalls.length) {
+      console.log(`\n\x1b[32m=== Final Assistant Response ===\x1b[0m\n${out.content}\n`);
+      return;
     }
 
-    console.log(`\n\x1b[33m[Tool Call]\x1b[0m ${toolCall.tool}`);
-    console.log(JSON.stringify(toolCall.args, null, 2));
-
-    if (toolCall.tool === 'run_command') {
-      const riskCheck = await queryPhoneSystem1('/risk', { command: toolCall.args.command });
-      if (riskCheck && riskCheck.requires_confirmation) {
-        console.log(
-          `\x1b[31m[Phone System 1 Warning]\x1b[0m Command flagged high-risk: ${riskCheck.reason || 'Destructive potential'}`
-        );
-      }
+    messages.push({ role: 'assistant', content: out.content || null, tool_calls: out.toolCalls });
+    for (const call of out.toolCalls) {
+      const parsedArgs = JSON.parse(call.function.arguments);
+      console.log(`\n\x1b[33m[Tool Call]\x1b[0m ${call.function.name}`);
+      console.log(JSON.stringify(parsedArgs, null, 2));
+      const toolResult = await executeCliTool({ name: call.function.name, arguments: parsedArgs });
+      const pruned = await queryPhoneSystem1('/prune', { output: JSON.stringify(toolResult, null, 2) });
+      const formattedOutput = pruned && pruned.output ? pruned.output : JSON.stringify(toolResult, null, 2);
+      messages.push({ role: 'tool', tool_call_id: call.id, content: formattedOutput });
     }
-
-    let toolResult;
-    if (toolCall.tool === 'run_command') {
-      toolResult = await tools.run_command(toolCall.args);
-    } else if (toolCall.tool === 'read_file') {
-      toolResult = await tools.read_file(toolCall.args);
-    } else if (toolCall.tool === 'write_file') {
-      toolResult = await tools.write_file(toolCall.args);
-    } else {
-      toolResult = { error: `Unknown tool: ${toolCall.tool}` };
-    }
-
-    const pruned = await queryPhoneSystem1('/prune', { output: JSON.stringify(toolResult, null, 2) });
-    const formattedOutput = pruned && pruned.output ? pruned.output : JSON.stringify(toolResult, null, 2);
-
-    promptToSend = `[Tool Result: ${toolCall.tool}]\n\`\`\`json\n${formattedOutput}\n\`\`\`\nPlease inspect this result and proceed with your next tool call or your final response.`;
-    turn++;
 
     // Safety pacing: 1500ms human reading pace pause before sending subsequent automated prompts
     if (isSafeMode) {
@@ -441,9 +682,7 @@ async function runAgentLoop(userGoal) {
     }
   }
 
-  if (turn > maxTurns) {
-    console.log('\x1b[31m[Agent Notice]\x1b[0m Reached maximum conversation turns.');
-  }
+  console.log('\x1b[31m[Agent Notice]\x1b[0m Reached maximum conversation turns.');
 }
 
 function parseMultipartBuffer(buffer, boundary) {
@@ -485,89 +724,150 @@ function parseMultipartBuffer(buffer, boundary) {
   return files;
 }
 
-function formatOpenAIMessagesToPrompt(messages, toolsList, extraFiles = []) {
-  let prompt = '';
-  const files = [];
+function readRequestBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
 
-  // 1. Process extra files from root request payload (e.g. payload.files or payload.images)
-  if (Array.isArray(extraFiles)) {
-    for (let i = 0; i < extraFiles.length; i++) {
-      const resolved = resolveFileItem(extraFiles[i], files.length + 1);
-      if (resolved) files.push(resolved);
+function sendJsonError(res, status, message) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: { message, type: status === 503 ? 'bridge_unavailable' : 'bridge_error' } }));
+}
+
+async function handleChatCompletions(req, res) {
+  let payload;
+  try {
+    payload = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch (err) {
+    sendJsonError(res, 400, `Invalid JSON body: ${err.message}`);
+    return;
+  }
+
+  const stream = payload.stream === true;
+  const requestedModel = payload.model || activeModel;
+  const completionId = `chatcmpl-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const created = Math.floor(Date.now() / 1000);
+  const toolCount = Array.isArray(payload.tools) ? payload.tools.length : 0;
+  const started = Date.now();
+
+  if (!(await waitForBrowserSocket(10000))) {
+    sendJsonError(res, 503, notConnectedError().message);
+    return;
+  }
+
+  console.log(
+    `\n\x1b[36m[OpenAI Proxy] '${requestedModel}' -> ${activePlatform} (${(payload.messages || []).length} messages, ${toolCount} tools)...\x1b[0m`
+  );
+
+  // Streaming: answer with headers at once and keep the connection warm, since
+  // the webchat can take minutes and many harness clients time out on silence.
+  let keepAlive = null;
+  if (stream) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+    res.write(': bridge accepted the request\n\n');
+    keepAlive = setInterval(() => res.write(': keepalive\n\n'), 10000);
+  }
+
+  let out;
+  try {
+    out = await completeChat(payload);
+  } catch (err) {
+    if (keepAlive) clearInterval(keepAlive);
+    logActivity('error', { source: requestedModel, message: err.message });
+    if (stream) {
+      res.write(`data: ${JSON.stringify({ error: { message: err.message, type: 'bridge_error', code: err.status || 502 } })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    } else {
+      sendJsonError(res, err.status || 500, err.message);
     }
+    return;
   }
+  if (keepAlive) clearInterval(keepAlive);
 
-  if (Array.isArray(toolsList) && toolsList.length > 0) {
-    prompt += `You have access to the following developer tools on the user's laptop:\n`;
-    for (const t of toolsList) {
-      if (t.function) {
-        prompt += `- ${t.function.name}: ${t.function.description || ''}\n  Parameters: ${JSON.stringify(
-          t.function.parameters || {}
-        )}\n`;
-      }
+  logActivity('prompt', {
+    source: requestedModel,
+    prompt: out.sentText,
+    response: out.rawText,
+    elapsedMs: Date.now() - started
+  });
+  console.log(
+    `\x1b[90m[OpenAI Proxy] thread=${out.threadMode} tool_calls=${out.toolCalls.length}${out.retries ? ` fixes=${out.retries}` : ''}${
+      out.problems.length ? ` unresolved=${out.problems.length}` : ''
+    }\x1b[0m`
+  );
+
+  if (stream) {
+    const base = { id: completionId, object: 'chat.completion.chunk', created, model: requestedModel };
+    const send = (choiceDelta, finishReason = null) =>
+      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: choiceDelta, finish_reason: finishReason }] })}\n\n`);
+    send({ role: 'assistant', content: '' });
+    if (out.content) send({ content: out.content });
+    if (out.toolCalls.length) {
+      send({ tool_calls: out.toolCalls.map((c, index) => ({ index, ...c })) });
     }
-    prompt += `\nTo invoke a tool, output a single JSON block wrapped inside a \`\`\`tool_call markdown fence:
-\`\`\`tool_call
-{ "tool": "tool_name", "args": { ... } }
-\`\`\`
-If no tool is needed, simply write your direct response.\n\n`;
+    send({}, out.finishReason);
+    if (payload.stream_options && payload.stream_options.include_usage) {
+      res.write(`data: ${JSON.stringify({ ...base, choices: [], usage: out.usage })}\n\n`);
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+    return;
   }
 
-  if (Array.isArray(messages)) {
-    prompt += messages
-      .map((m) => {
-        const roleLabel = m.role === 'system' ? 'System' : m.role === 'user' ? 'User' : 'Assistant';
-        let textContent = '';
-        if (typeof m.content === 'string') {
-          textContent = m.content;
-        } else if (Array.isArray(m.content)) {
-          for (const part of m.content) {
-            if (!part) continue;
-            if (part.type === 'text' && part.text) {
-              textContent += (textContent ? '\n' : '') + part.text;
-            } else if (part.type === 'image_url' && part.image_url && part.image_url.url) {
-              const res = resolveFileItem(part.image_url.url, files.length + 1);
-              if (res) files.push(res);
-            } else if (part.type === 'image' && part.source) {
-              const res = resolveFileItem(
-                {
-                  name: `image_${files.length + 1}.png`,
-                  type: part.source.media_type || 'image/png',
-                  data: part.source.data
-                },
-                files.length + 1
-              );
-              if (res) files.push(res);
-            } else if (part.type === 'document' && part.source) {
-              const res = resolveFileItem(
-                {
-                  name: `document_${files.length + 1}.pdf`,
-                  type: part.source.media_type || 'application/pdf',
-                  data: part.source.data
-                },
-                files.length + 1
-              );
-              if (res) files.push(res);
-            } else if (part.type === 'file' || part.type === 'input_file' || part.type === 'binary') {
-              const res = resolveFileItem(part.file || part, files.length + 1);
-              if (res) files.push(res);
-            }
-          }
-        } else {
-          textContent = JSON.stringify(m.content);
-        }
-        if (m.tool_call_id || m.role === 'tool') {
-          return `[Tool Result (${m.name || 'output'})]:\n${textContent}`;
-        }
-        return `[${roleLabel}]:\n${textContent}`;
-      })
-      .join('\n\n');
-  }
-
-  return { promptText: prompt, files };
+  const message = { role: 'assistant', content: out.toolCalls.length ? out.content || null : out.content };
+  if (out.toolCalls.length) message.tool_calls = out.toolCalls;
+  res.writeHead(200, { 'Content-Type': 'application/json', 'X-Bridge-Thread': out.threadMode });
+  res.end(
+    JSON.stringify({
+      id: completionId,
+      object: 'chat.completion',
+      created,
+      model: requestedModel,
+      choices: [{ index: 0, message, finish_reason: out.finishReason }],
+      usage: out.usage
+    })
+  );
 }
 
 function start() {
+  pwa.attach({
+    getState: () => ({
+      connected: !!(browserSocket && browserSocket.readyState === 1),
+      platform: activePlatform,
+      model: activeModel,
+      safeMode: isSafeMode,
+      pending: !!pendingPrompt,
+      threadMode: effectiveThreadMode(),
+      threads: threadStore.summary().slice(0, 10),
+      queueDepth: promptQueueDepth,
+      stagedFiles: Array.from(stagedFiles.entries()).map(([id, f]) => ({ id, name: f.name, size: f.size })),
+      port: WS_PORT,
+      activitySeq,
+      session: sessionInfo,
+      extensionBackground: !!(controllerSocket && controllerSocket.readyState === 1)
+    }),
+    getActivity: () => ACTIVITY_LOG.slice(0, 50),
+    clearActivity: () => {
+      ACTIVITY_LOG.length = 0;
+      activitySeq++;
+    },
+    sendPrompt: (text, files) => sendPromptToChromeQueued(text, files),
+    openTab: (platform) => requestExtensionTab(platform),
+    reloadExtension: () => reloadExtension(),
+    getDiag: () => requestBrowserDiag(),
+    logActivity
+  });
+
   const server = http.createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -581,6 +881,9 @@ function start() {
 
     const parsedUrl = new URL(req.url, `http://localhost:${WS_PORT}`);
     const pathname = parsedUrl.pathname;
+
+    // PWA control panel: static app shell + /api/* routes on the same port.
+    if (pwa.handle(req, res, pathname)) return;
 
     if (req.method === 'GET' && pathname === '/v1/models') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -699,7 +1002,14 @@ function start() {
               `\n\x1b[35m[HTTP Upload]\x1b[0m Forwarding ${filesToStage.length} attached file(s) to ${activePlatform} (${activeModel})...`
             );
             const promptToSend = promptParam || 'Please inspect and analyze this uploaded file.';
-            const responseText = await sendPromptToChrome(promptToSend, filesToStage);
+            const uploadStarted = Date.now();
+            const responseText = await sendPromptToChromeQueued(promptToSend, filesToStage);
+            logActivity('prompt', {
+              source: 'upload',
+              prompt: `${promptToSend} (${filesToStage.length} file${filesToStage.length === 1 ? '' : 's'})`,
+              response: responseText,
+              elapsedMs: Date.now() - uploadStarted
+            });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(
               JSON.stringify({
@@ -721,115 +1031,7 @@ function start() {
     }
 
     if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/v1/vision/chat/completions' || pathname === '/chat/completions')) {
-      let body = '';
-      req.on('data', (chunk) => (body += chunk));
-      req.on('end', async () => {
-        try {
-          const payload = JSON.parse(body || '{}');
-          const stream = payload.stream === true;
-          const requestedModel = payload.model || activeModel;
-          const extraFiles = payload.files || payload.images || [];
-          const { promptText, files } = formatOpenAIMessagesToPrompt(payload.messages || [], payload.tools, extraFiles);
-          const targetWs = browserSocket || activeSocket;
-
-          if (!targetWs || targetWs.readyState !== 1) {
-            res.writeHead(503, { 'Content-Type': 'application/json' });
-            res.end(
-              JSON.stringify({
-                error: {
-                  message: `Browser extension is not connected on ws://localhost:${WS_PORT}. Please open ${activePlatform} in Chrome.`
-                }
-              })
-            );
-            return;
-          }
-
-          console.log(`\n\x1b[36m[OpenAI Proxy] Routing request for '${requestedModel}' to ${activePlatform} (Attachments: ${files.length})...\x1b[0m`);
-          const responseText = await sendPromptToChrome(promptText, files);
-          const toolCall = parseToolCall(responseText);
-
-          if (stream) {
-            res.writeHead(200, {
-              'Content-Type': 'text/event-stream',
-              'Cache-Control': 'no-cache',
-              Connection: 'keep-alive'
-            });
-            const chunkId = 'chatcmpl-' + Date.now();
-            const chunk = {
-              id: chunkId,
-              object: 'chat.completion.chunk',
-              created: Math.floor(Date.now() / 1000),
-              model: requestedModel,
-              choices: [
-                {
-                  index: 0,
-                  delta: toolCall
-                    ? {
-                        tool_calls: [
-                          {
-                            index: 0,
-                            id: 'call_' + Math.random().toString(36).substring(2, 9),
-                            type: 'function',
-                            function: {
-                              name: toolCall.tool,
-                              arguments: JSON.stringify(toolCall.args)
-                            }
-                          }
-                        ]
-                      }
-                    : { content: responseText },
-                  finish_reason: toolCall ? 'tool_calls' : 'stop'
-                }
-              ]
-            };
-            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-            res.write('data: [DONE]\n\n');
-            res.end();
-          } else {
-            let messageObj = { role: 'assistant', content: responseText };
-            let finishReason = 'stop';
-
-            if (toolCall) {
-              const toolCallId = 'call_' + Math.random().toString(36).substring(2, 9);
-              messageObj = {
-                role: 'assistant',
-                content: responseText.replace(/```(?:tool_call|json)?\s*[\s\S]*?```/g, '').trim(),
-                tool_calls: [
-                  {
-                    id: toolCallId,
-                    type: 'function',
-                    function: {
-                      name: toolCall.tool,
-                      arguments: JSON.stringify(toolCall.args)
-                    }
-                  }
-                ]
-              };
-              finishReason = 'tool_calls';
-            }
-
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(
-              JSON.stringify({
-                id: 'chatcmpl-' + Date.now(),
-                object: 'chat.completion',
-                created: Math.floor(Date.now() / 1000),
-                model: requestedModel,
-                choices: [
-                  {
-                    index: 0,
-                    message: messageObj,
-                    finish_reason: finishReason
-                  }
-                ]
-              })
-            );
-          }
-        } catch (err) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: err.message } }));
-        }
-      });
+      handleChatCompletions(req, res);
       return;
     }
 
@@ -847,38 +1049,71 @@ function start() {
       try {
         const data = JSON.parse(message);
         if (data.type === 'HELLO' || data.type === 'STATUS') {
+          const isNewSocket = browserSocket !== ws;
+          const prevPlatform = activePlatform;
+          const prevModel = activeModel;
           browserSocket = ws;
           activeSocket = ws;
           if (data.platform) activePlatform = data.platform;
           if (data.model) activeModel = data.model;
-          if (data.log) console.log(`\x1b[34m[Extension Log]\x1b[0m ${data.log}`);
-          console.log(`\n\x1b[32m[Bridge Connected]\x1b[0m Platform: ${activePlatform} | Model: ${activeModel}`);
-        } else if (data.type === 'RESPONSE' && pendingResponseResolver) {
-          const resolve = pendingResponseResolver;
-          pendingResponseResolver = null;
-          pendingResponseRejecter = null;
-          resolve(data.text);
+          if (data.type === 'HELLO') {
+            browserCapabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
+            if (THREAD_MODE !== 'current' && !browserCapabilities.includes('threads')) {
+              console.log(
+                '\x1b[33m[Bridge] This extension build cannot open or switch webchat conversations; using --thread-mode current. Reload the extension to update it.\x1b[0m'
+              );
+            }
+          }
+          if (typeof data.signedIn === 'boolean' || data.signedIn === null) {
+            sessionInfo.signedIn = data.signedIn;
+            sessionInfo.account = data.account || null;
+            sessionInfo.url = data.url || sessionInfo.url;
+            sessionInfo.reportedAt = Date.now();
+          }
+          if (data.log) {
+            console.log(`\x1b[34m[Extension Log]\x1b[0m ${data.log}`);
+          }
+          if (data.type === 'HELLO' || isNewSocket || activePlatform !== prevPlatform || activeModel !== prevModel) {
+            console.log(`\n\x1b[32m[Bridge Connected]\x1b[0m Platform: ${activePlatform} | Model: ${activeModel}`);
+            logActivity('system', { message: `Bridge connected: ${activePlatform} (${activeModel})` });
+          }
+        } else if (data.type === 'DIAG_RESULT' && pendingDiagResolver) {
+          const resolveDiag = pendingDiagResolver;
+          pendingDiagResolver = null;
+          resolveDiag(data.data);
+        } else if (data.type === 'BG_PING') {
+          /* keepalive from extension background worker */
+        } else if (data.type === 'RESPONSE') {
+          const matched = settlePending(data.id, (p) => p.resolve({ text: data.text || '', url: data.url || null }));
+          if (!matched) console.log(`\x1b[90m[Bridge] Ignored a stale webchat response (${data.id || 'no id'})\x1b[0m`);
         } else if (data.type === 'ERROR') {
           console.error(`\x1b[31m[Extension Error]\x1b[0m ${data.message}`);
-          if (pendingResponseRejecter) {
-            const reject = pendingResponseRejecter;
-            pendingResponseResolver = null;
-            pendingResponseRejecter = null;
-            reject(new Error(data.message));
-          }
+          settlePending(data.id, (p) => p.reject(new BridgeError(data.message, 502)));
+        } else if (data.type === 'EXTENSION_BG') {
+          controllerSocket = ws;
+          ws.send(JSON.stringify({ type: 'BG_ACK', port: WS_PORT }));
         } else if ((data.type === 'PROMPT' || data.messages) && ws !== browserSocket) {
           // Client calling via WebSocket directly (e.g. ws://localhost:8765)
-          let clientPrompt = data.text || '';
-          let clientFiles = (data.files || data.images || []).map((f, i) => resolveFileItem(f, i + 1)).filter(Boolean);
-          if (!clientPrompt && data.messages) {
-            const parsed = formatOpenAIMessagesToPrompt(data.messages, data.tools, clientFiles);
-            clientPrompt = parsed.promptText;
-            clientFiles = parsed.files;
-          }
-          console.log(`\n\x1b[36m[Client WS] Routing request to ${activePlatform} (Attachments: ${clientFiles.length})...\x1b[0m`);
+          const wsStarted = Date.now();
           try {
-            const resText = await sendPromptToChrome(clientPrompt, clientFiles);
-            ws.send(JSON.stringify({ type: 'RESPONSE', text: resText }));
+            if (data.messages) {
+              const out = await completeChat(data);
+              logActivity('prompt', {
+                source: 'websocket',
+                prompt: out.sentText,
+                response: out.rawText,
+                elapsedMs: Date.now() - wsStarted
+              });
+              ws.send(
+                JSON.stringify({ type: 'RESPONSE', text: out.content, tool_calls: out.toolCalls, finish_reason: out.finishReason })
+              );
+            } else {
+              const clientFiles = (data.files || data.images || []).map((f, i) => resolveFileItem(f, i + 1)).filter(Boolean);
+              console.log(`\n\x1b[36m[Client WS] Routing request to ${activePlatform} (Attachments: ${clientFiles.length})...\x1b[0m`);
+              const resText = await sendPromptToChromeQueued(data.text || '', clientFiles);
+              logActivity('prompt', { source: 'websocket', prompt: data.text || '', response: resText, elapsedMs: Date.now() - wsStarted });
+              ws.send(JSON.stringify({ type: 'RESPONSE', text: resText }));
+            }
           } catch (wsErr) {
             ws.send(JSON.stringify({ type: 'ERROR', message: wsErr.message }));
           }
@@ -889,8 +1124,10 @@ function start() {
     });
 
     ws.on('close', () => {
+      if (ws === controllerSocket) controllerSocket = null;
       if (ws === browserSocket || ws === activeSocket) {
         console.log('\n\x1b[31m[Bridge Disconnected]\x1b[0m Browser extension detached.');
+        logActivity('system', { message: 'Bridge disconnected: webchat tab closed or extension reloaded' });
         browserSocket = null;
         activeSocket = null;
       }
@@ -900,6 +1137,7 @@ function start() {
   server.listen(WS_PORT, () => {
     console.log(`\x1b[35m=== Gemini Bridge Orchestrator & Universal Proxy ===\x1b[0m`);
     console.log(`HTTP/OpenAI API: http://localhost:${WS_PORT}/v1`);
+    console.log(`Control Panel:   http://localhost:${WS_PORT}/  (installable PWA)`);
     console.log(`File Upload:     POST http://localhost:${WS_PORT}/upload, /v1/files`);
     console.log(`WebSocket Bridge: ws://localhost:${WS_PORT}`);
     console.log(`Safety Mode:     ${isSafeMode ? '\x1b[32mEnabled (1500ms pacing + humanized jitter)\x1b[0m' : '\x1b[33mDisabled (--fast active)\x1b[0m'}`);
@@ -979,7 +1217,7 @@ function start() {
       console.log(`\x1b[35m[File Upload]\x1b[0m Staging ${fileObj.name} (${fileObj.type}, ${fileObj.size} bytes)...`);
       try {
         console.log(`\x1b[36m[Turn 1] Uploading to ${activePlatform} (${activeModel}) and submitting prompt...\x1b[0m`);
-        const resText = await sendPromptToChrome(promptText, [fileObj]);
+        const resText = await sendPromptToChromeQueued(promptText, [fileObj]);
         console.log(`\n\x1b[32m=== Assistant Response ===\x1b[0m\n${resText}\n`);
       } catch (err) {
         console.error(`\x1b[31m[Bridge Error]\x1b[0m ${err.message}`);

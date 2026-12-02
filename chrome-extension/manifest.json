@@ -1,17 +1,28 @@
 {
   "manifest_version": 3,
   "name": "Gemini Bridge - Universal Webchat Agent Bridge",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Bi-directional WebSocket harness bridge for Gemini, ChatGPT, and Claude web sessions",
   "permissions": [
-    "activeTab"
+    "activeTab",
+    "alarms",
+    "debugger",
+    "storage"
   ],
   "host_permissions": [
     "https://gemini.google.com/*",
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
-    "https://claude.ai/*"
+    "https://claude.ai/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Gemini Bridge - open control panel"
+  },
   "content_scripts": [
     {
       "matches": [
@@ -20,7 +31,7 @@
         "https://chat.openai.com/*",
         "https://claude.ai/*"
       ],
-      "js": ["content.js"],
+      "js": ["markdown.js", "content.js"],
       "run_at": "document_idle"
     }
   ]

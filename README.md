@@ -57,7 +57,8 @@ Safety Mode is enabled by default across both the CLI orchestrator and Chrome ex
 ## Tech Stack
 
 - **CLI Server**: Node.js HTTP and WebSocket (`ws`) server exposing `/v1/chat/completions` and `/v1/models`.
-- **Browser Extension**: Manifest V3 content script running DOM adapters for Gemini, ChatGPT, and Claude.
+- **Browser Extension**: Manifest V3 content script running DOM adapters for Gemini, ChatGPT, and Claude, plus a background service worker that watches bridge health.
+- **Control Panel**: installable PWA served by the same Node process at `/`, with an SSE status feed and a prompt console.
 - **Tool Engine**: Local child process runner and atomic file system utilities.
 - **Phone Microservice**: Lightweight Node.js server running in Termux over ADB reverse.
 
@@ -69,6 +70,8 @@ Safety Mode is enabled by default across both the CLI orchestrator and Chrome ex
 flowchart TD
     Client[Cursor / Google Antigravity / Python SDK] -->|POST /v1/chat/completions| CLI[CLI Orchestrator :8765]
     Terminal[Terminal User] -->|Prompt| CLI
+    PWA[Control Panel PWA /] -->|/api/status, /api/prompt| CLI
+    Ext2[Extension background.js] -->|health poll every 60s| CLI
 
     subgraph Phone [Phone System 1 via ADB :8000]
         Risk[Safety Filter /risk]
@@ -89,6 +92,84 @@ flowchart TD
     Ext <-->|DOM Adapter| Claude
 
     CLI --> Tools[Local Tools: run_command, read_file, write_file]
+```
+
+---
+
+## Control Panel (Installable PWA)
+
+The bridge ships a small dashboard served by the same process, on the same port as the OpenAI proxy:
+
+```bash
+npm start
+# then open http://localhost:8765/
+```
+
+Chrome shows an install icon in the address bar. Installing gives it its own window, an icon, and an offline app shell.
+
+**Division of labour**
+
+| Layer | Role |
+| --- | --- |
+| `pwa/` dashboard | The screen: status, console, activity feed, attachments |
+| `cli.js` | The worker: queue, OpenAI proxy, file staging, state |
+| `chrome-extension/` | The hands: drives the signed-in Gemini/ChatGPT/Claude tab |
+
+**What the panel does**
+
+- Live bridge state over server-sent events (`/api/events`), no polling loop in your head
+- **Console**: send a prompt straight to the webchat tab and read the answer, with timing
+- **Attach**: hand a file to the tab through the same staging path as `/upload`
+- **Activity**: the last 60 prompts that came from the SDK, `/upload`, a WebSocket client, or the console
+- Shows `GET /v1/models`-style platform and model, safety mode, uptime, queue depth, staged files
+
+**API used by the panel** (plain JSON, same origin)
+
+| Route | Method | Purpose |
+| --- | --- | --- |
+| `/api/status` | GET | bridge state snapshot |
+| `/api/events` | GET | SSE stream: `status` events every 2s |
+| `/api/prompt` | POST | `{ "text": "...", "files": [...] }` → `{ text, elapsedMs }` |
+| `/api/open-tab` | POST | ask the extension to focus or open the webchat tab |
+| `/api/activity` | GET | recent activity, newest first |
+| `/api/activity/clear` | POST | empty the feed |
+
+Prompts are serialized: the extension answers one at a time, so every caller (SDK, upload, WebSocket, panel) now takes a turn instead of overwriting the pending response.
+
+**Session: it uses the real Chrome profile**
+
+The panel does not copy Gemini cookies — it cannot, and it does not need to. Cookies for `gemini.google.com` are HttpOnly and scoped to that origin, so a page on `localhost:8765` can never read them, and embedding the webchat in an iframe is blocked by `X-Frame-Options` / CSP.
+
+What the bridge does instead:
+
+- `content.js` runs inside the tab, in the signed-in Chrome profile, so every prompt goes through that real session.
+- The tab reports `signedIn` plus a masked account label (`al***@example.com`) every few seconds. The panel shows it in the **Session** row and never stores cookies, tokens, or the full address.
+- The extension background worker keeps a WebSocket to `cli.js`, so **Open webchat tab** focuses the existing Gemini tab or opens one in the same profile — same login, no second sign-in. The button is greyed out until the worker connects.
+
+If you point the bridge at a different profile (`--user-data-dir`), that profile has its own cookies: sign in there once and the panel reports that account instead.
+
+
+**Background worker in the extension**
+
+`chrome-extension/background.js` is an MV3 service worker that keeps an eye on the server even when no webchat tab is open:
+
+- wakes on a `chrome.alarms` tick every 60 seconds and calls `/api/status`
+- paints the toolbar badge: **ON** (bridge live), **IDLE** (server up, no webchat tab), **OFF** (server down)
+- clicking the icon opens the control panel
+- optional: reopen the webchat tab when it was closed (off by default, 5 minute cooldown)
+
+To enable auto-reopen, open `chrome://extensions`, click **service worker** on Gemini Bridge, and run:
+
+```js
+chrome.storage.local.set({ autoReopen: true, platform: 'Gemini' });
+```
+
+After editing the extension, press **Reload** on `chrome://extensions`. The content script and the panel keep working the same way; only the badge and the auto-reopen toggle are new.
+
+**Regenerating icons**
+
+```bash
+node scripts/make-pwa-icons.js
 ```
 
 ---
@@ -381,23 +462,51 @@ If you notice message limits ending quickly during long agent runs:
 
 ---
 
+## Agent Harnesses and Tool Calls
+
+Agent harnesses (OpenBot, Antigravity, Continue, any OpenAI SDK loop) can send `tools` to `/v1/chat/completions`. The webchat has no native function calling, so the bridge does it in text:
+
+1. **Request in.** The bridge writes the tool list and a short protocol into the prompt and asks the model to reply with ```` ```tool_call ```` blocks holding `{"name": ..., "arguments": {...}}`. Earlier assistant tool calls and `role: "tool"` results from the history are written back in the same form, with the tool name and call id.
+2. **Reply out.** The extension reads the reply from the page's DOM as markdown, so code blocks keep their exact text (backslashes in Windows paths included). The bridge turns each `tool_call` block into an OpenAI `tool_calls` entry (several blocks give several calls) and returns `finish_reason: "tool_calls"`.
+3. **Self-repair.** If a block is not valid JSON, names a tool the harness did not offer, or misses a required argument, the bridge sends the problem back to the webchat and asks for the call again (up to `BRIDGE_TOOL_RETRIES`, default 2) before the harness sees anything.
+
+### One webchat conversation per harness conversation
+
+The OpenAI API is stateless: a harness resends the whole history every turn. A webchat conversation keeps everything it has already seen. With `--thread-mode auto` (the default) the bridge remembers which webchat conversation answered which history:
+
+- **First turn, or a request that does not continue a known conversation** (a side request such as "write a title", an edited or compacted history): the extension opens a **new chat** and the bridge sends the full transcript.
+- **Next turn of a known conversation**: the extension switches back to that chat (sidebar link, or a page load to its URL) and the bridge sends **only the new messages**, usually the tool results.
+
+`--thread-mode new` opens a new chat for every request and always sends the full transcript. `--thread-mode current` types everything into whatever chat is open (the behaviour before threads). An extension build without thread support is treated as `current`.
+
+| Setting | Default | Meaning |
+| :--- | :--- | :--- |
+| `--thread-mode` / `BRIDGE_THREAD_MODE` | `auto` | `auto`, `new` or `current` (see above) |
+| `BRIDGE_TOOL_RETRIES` | `2` | Times the bridge asks the webchat to fix an unusable tool call |
+| `BRIDGE_START_TIMEOUT_MS` | `60000` | Error out if the webchat has not started answering by then |
+| `BRIDGE_MAX_GENERATION_MS` | `600000` | Error out if one answer takes longer (thinking models can take minutes) |
+
+Failures come back as HTTP errors (`502` from the page, `503` not connected, `504` timeout), never as the previous reply. Streaming requests get their headers at once and a keepalive comment every 10 s while the webchat works.
+
+---
+
 ## API & Protocol Reference
 
 ### Endpoints
 
 - `GET /v1/models`: Lists active browser models and standard aliases.
-- `POST /v1/chat/completions`: Standard OpenAI completions endpoint (supports streaming SSE chunks and JSON).
+- `POST /v1/chat/completions`: OpenAI chat completions with `tools`, `tool_choice`, streaming SSE (`stream_options.include_usage` supported) and estimated `usage`. On non-streaming replies the `X-Bridge-Thread` header says whether the request opened a `new` chat, continued one (`continue`) or used the open one (`current`).
 - `WS ws://localhost:8765`: Bi-directional bridge socket used by the browser extension.
 
 ### WebSocket Messages
 
 | Message | Origin | Purpose |
 | :--- | :--- | :--- |
-| `HELLO` | Browser → CLI | Reports active platform, model name, and URL on connection. |
-| `STATUS` | Browser → CLI | Fires when you switch models in the web UI. |
-| `PROMPT` | CLI → Browser | Injects prompt and triggers submission in the chat window. |
-| `RESPONSE` | Browser → CLI | Returns completed response once the model finishes generating. |
-| `ERROR` | Browser → CLI | Reports input element or network issues. |
+| `HELLO` | Browser → CLI | Reports platform, model, URL and `capabilities` (`threads`, `prompt-ids`) on connection. |
+| `STATUS` | Browser → CLI | Fires when you switch models in the web UI; also carries extension log lines. |
+| `PROMPT` | CLI → Browser | `{ id, text, files, thread: { mode: "new" \| "continue" \| "current", url }, startTimeoutMs, maxWaitMs }`: opens or switches the chat, injects the prompt and submits it. |
+| `RESPONSE` | Browser → CLI | `{ id, text, url }`: the finished reply as markdown and the conversation URL it lives at. |
+| `ERROR` | Browser → CLI | `{ id, message }`: the prompt could not be sent, never started, or ran past its time limit. |
 
 ---
 
