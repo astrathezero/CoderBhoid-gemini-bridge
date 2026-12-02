@@ -226,6 +226,8 @@ ENVIRONMENT:
   BRIDGE_TOOL_RETRIES       times to ask the webchat to fix an unusable tool call (default: 2)
   BRIDGE_START_TIMEOUT_MS   max wait for the webchat to start answering (default: 60000)
   BRIDGE_MAX_GENERATION_MS  max time for one webchat answer (default: 600000)
+  BRIDGE_TOOL_DESC_CHARS    cap per tool description in the prompt, 0 = full (default: 500)
+  BRIDGE_PARAM_DESC_CHARS   cap per parameter description, 0 = full (default: 120)
 
 ENDPOINTS:
   GET  /v1/models             OpenAI-compatible models list
@@ -269,12 +271,20 @@ const THREAD_MODE = THREAD_MODES.includes(requestedThreadMode) ? requestedThread
 const TOOL_RETRIES = envInt('BRIDGE_TOOL_RETRIES', 2);
 const START_TIMEOUT_MS = envInt('BRIDGE_START_TIMEOUT_MS', 60000);
 const MAX_GENERATION_MS = envInt('BRIDGE_MAX_GENERATION_MS', 600000);
+// Caps for tool descriptions in the prompt (0 = send the full text).
+const TOOL_DOC = {
+  descChars: envInt('BRIDGE_TOOL_DESC_CHARS', 500),
+  paramDescChars: envInt('BRIDGE_PARAM_DESC_CHARS', 120)
+};
 // Room for attachments, page navigation and the reconnect that follows it.
 const PROMPT_TIMEOUT_MS = START_TIMEOUT_MS + MAX_GENERATION_MS + 120000;
 
 let activeSocket = null;
 let browserSocket = null;
 let browserCapabilities = [];
+let browserVersion = null;
+// Recent STATUS log lines from the webchat tab (submit steps, navigation), for /api/status.
+const extensionLog = [];
 let pendingPrompt = null; // { id, resolve, reject, timer }
 let promptSeq = 0;
 let activePlatform = 'Gemini';
@@ -508,7 +518,7 @@ async function dispatchPrompt(promptText, files = [], { thread = { mode: 'curren
         p.reject(new BridgeError(`The webchat did not answer within ${Math.round(PROMPT_TIMEOUT_MS / 1000)}s.`, 504))
       );
     }, PROMPT_TIMEOUT_MS);
-    pendingPrompt = { id, resolve, reject, timer };
+    pendingPrompt = { id, resolve, reject, timer, sentAt: Date.now(), thread: thread.mode, chars: String(promptText || '').length };
 
     targetWs.send(
       JSON.stringify({
@@ -567,6 +577,7 @@ async function completeChat(payload) {
     const fullText = promptBuilder.buildFullPrompt(messages, {
       tools: offeredTools,
       toolChoice,
+      toolDoc: TOOL_DOC,
       collectFile: plan.mode === 'continue' ? null : collectFile
     });
     let promptText = fullText;
@@ -575,6 +586,7 @@ async function completeChat(payload) {
       promptText = promptBuilder.buildDeltaPrompt(plan.newMessages, {
         tools: offeredTools,
         toolChoice,
+        toolDoc: TOOL_DOC,
         collectFile,
         allMessages: messages,
         toolsChanged: plan.toolsChanged,
@@ -584,6 +596,14 @@ async function completeChat(payload) {
       if (!thread.url) thread = { mode: 'current' };
     }
 
+    console.log(
+      `\x1b[90m[OpenAI Proxy] sending ${plan.mode === 'continue' ? 'delta' : 'full transcript'}: ${promptText.length} chars, ${offeredTools.length} tools\x1b[0m`
+    );
+    if (promptText.length > 120000) {
+      console.log(
+        '\x1b[33m[OpenAI Proxy] Very long prompt. Webchats may refuse or truncate it; disable unused MCP servers or tools in the harness, or lower BRIDGE_TOOL_DESC_CHARS.\x1b[0m'
+      );
+    }
     let result = await dispatchPrompt(promptText, files, { thread });
     let parsed = parseToolCalls(result.text, parseTools);
     let retries = 0;
@@ -849,6 +869,17 @@ function start() {
       pending: !!pendingPrompt,
       threadMode: effectiveThreadMode(),
       threads: threadStore.summary().slice(0, 10),
+      extensionVersion: browserVersion,
+      capabilities: browserCapabilities,
+      inFlight: pendingPrompt
+        ? {
+            id: pendingPrompt.id,
+            thread: pendingPrompt.thread,
+            promptChars: pendingPrompt.chars,
+            waitingMs: Date.now() - pendingPrompt.sentAt
+          }
+        : null,
+      extensionLog: extensionLog.slice(-12),
       queueDepth: promptQueueDepth,
       stagedFiles: Array.from(stagedFiles.entries()).map(([id, f]) => ({ id, name: f.name, size: f.size })),
       port: WS_PORT,
@@ -1058,6 +1089,7 @@ function start() {
           if (data.model) activeModel = data.model;
           if (data.type === 'HELLO') {
             browserCapabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
+            browserVersion = data.version || null;
             if (THREAD_MODE !== 'current' && !browserCapabilities.includes('threads')) {
               console.log(
                 '\x1b[33m[Bridge] This extension build cannot open or switch webchat conversations; using --thread-mode current. Reload the extension to update it.\x1b[0m'
@@ -1071,6 +1103,8 @@ function start() {
             sessionInfo.reportedAt = Date.now();
           }
           if (data.log) {
+            extensionLog.push({ at: Date.now(), line: String(data.log).slice(0, 300) });
+            if (extensionLog.length > 30) extensionLog.shift();
             console.log(`\x1b[34m[Extension Log]\x1b[0m ${data.log}`);
           }
           if (data.type === 'HELLO' || isNewSocket || activePlatform !== prevPlatform || activeModel !== prevModel) {

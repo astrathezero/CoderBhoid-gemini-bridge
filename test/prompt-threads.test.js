@@ -84,3 +84,32 @@ test('thread store: text-only replies are matched by their text', () => {
   assert.equal(p2.mode, 'continue');
   assert.equal(p2.newMessages.length, 1);
 });
+
+test('tool docs are capped: long descriptions shortened, schema noise dropped, full text with 0', () => {
+  const { toolProtocol } = require('../lib/prompt');
+  const long = 'Runs a shell command. ' + 'Quote paths with spaces and prefer absolute paths. '.repeat(40);
+  const tools = [
+    {
+      type: 'function',
+      function: {
+        name: 'bash',
+        description: long,
+        parameters: {
+          $schema: 'http://json-schema.org/draft-07/schema#',
+          type: 'object',
+          additionalProperties: false,
+          properties: { command: { type: 'string', title: 'Command', description: 'The command. '.repeat(30) } },
+          required: ['command']
+        }
+      }
+    }
+  ];
+  const compact = toolProtocol(tools, undefined, { descChars: 200, paramDescChars: 60 });
+  assert.ok(compact.includes('Runs a shell command.'));
+  assert.ok(!compact.includes(long), 'description was shortened');
+  assert.doesNotMatch(compact, /\$schema|additionalProperties|"title"/);
+  assert.match(compact, /"required":\["command"\]/);
+  const full = toolProtocol(tools, undefined, { descChars: 0, paramDescChars: 0 });
+  assert.ok(full.includes(long.trim()));
+  assert.ok(full.length > compact.length * 2);
+});

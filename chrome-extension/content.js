@@ -10,6 +10,9 @@
   let isGenerating = false;
   let safeModeActive = true;
   const reconnectInterval = 2000;
+  let reconnectFailures = 0;
+  // 2 s, doubling up to 10 s while cli.js is down; back to 2 s once connected.
+  const nextReconnectDelay = () => Math.min(10000, reconnectInterval * 2 ** Math.min(reconnectFailures++, 3));
   let lastReportedModel = '';
 
   // 1. Platform Detection
@@ -856,6 +859,35 @@
     return true;
   }
 
+  const FAST_INJECT_LINES = 40;
+  const FAST_INJECT_CHARS = 4000;
+
+  function countLines(text) {
+    let n = 1;
+    for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) n++;
+    return n;
+  }
+
+  /** Replaces the editor content with one <p> per line and puts the caret at the end. */
+  function fillParagraphs(input, text) {
+    const frag = document.createDocumentFragment();
+    for (const line of text.split('\n')) {
+      const p = document.createElement('p');
+      if (line) p.textContent = line;
+      else p.appendChild(document.createElement('br'));
+      frag.appendChild(p);
+    }
+    input.replaceChildren(frag);
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(input);
+      range.collapse(false);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch {}
+  }
+
   function injectPrompt(text) {
     const input = currentAdapter.findInputBox();
     if (!input) {
@@ -871,6 +903,23 @@
       input.value = text;
       input.dispatchEvent(new Event('input', { bubbles: true }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+
+    // Long prompts (agent harnesses send whole tool catalogues) are built in one
+    // DOM update. execCommand('insertText') slows down roughly quadratically with
+    // the line count and blocks the page while it runs: 2,000 lines took ~13 s in
+    // a bare contenteditable, and far longer in the webchat editors.
+    const lineCount = countLines(text);
+    if (lineCount > FAST_INJECT_LINES || text.length > FAST_INJECT_CHARS) {
+      const t0 = Date.now();
+      fillParagraphs(input, text);
+      input.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste', bubbles: true, composed: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      sendToServer({
+        type: 'STATUS',
+        log: `injectPrompt: ${text.length} chars / ${lineCount} lines as paragraphs in ${Date.now() - t0}ms`
+      });
       return true;
     }
 
@@ -1422,11 +1471,12 @@
       socket = new WebSocket(WS_URL);
     } catch {
       setStatus('disconnected');
-      setTimeout(connect, reconnectInterval);
+      setTimeout(connect, nextReconnectDelay());
       return;
     }
 
     socket.onopen = () => {
+      reconnectFailures = 0;
       const activeModel = currentAdapter.getModelName();
       lastReportedModel = activeModel;
       console.log(`[Agent Bridge] Connected to CLI orchestrator on ${platform} (${activeModel}) [Safe Mode: ${safeModeActive}]`);
@@ -1452,7 +1502,7 @@
       console.log('[Agent Bridge] Disconnected from CLI orchestrator, retrying...');
       setStatus('disconnected');
       socket = null;
-      setTimeout(connect, reconnectInterval);
+      setTimeout(connect, nextReconnectDelay());
     };
 
     socket.onerror = () => {

@@ -485,6 +485,10 @@ The OpenAI API is stateless: a harness resends the whole history every turn. A w
 | `BRIDGE_TOOL_RETRIES` | `2` | Times the bridge asks the webchat to fix an unusable tool call |
 | `BRIDGE_START_TIMEOUT_MS` | `60000` | Error out if the webchat has not started answering by then |
 | `BRIDGE_MAX_GENERATION_MS` | `600000` | Error out if one answer takes longer (thinking models can take minutes) |
+| `BRIDGE_TOOL_DESC_CHARS` | `500` | Cap per tool description in the prompt (`0` sends the full text) |
+| `BRIDGE_PARAM_DESC_CHARS` | `120` | Cap per parameter description in tool schemas (`0` = full) |
+
+Harnesses with MCP servers can send a hundred tools; the first prompt of a conversation then runs to tens of thousands of characters. The extension writes long prompts into the input box in one DOM update (typing them with `execCommand` froze the tab for minutes), and the bridge logs the size of every prompt it sends. If a webchat refuses a prompt that long, turn off MCP servers the agent does not need in the harness, or lower `BRIDGE_TOOL_DESC_CHARS`.
 
 Failures come back as HTTP errors (`502` from the page, `503` not connected, `504` timeout), never as the previous reply. Streaming requests get their headers at once and a keepalive comment every 10 s while the webchat works.
 

@@ -105,6 +105,9 @@ async function ensureAlarm() {
 let controlSocket = null;
 let controlRetryTimer = null;
 let controlHeartbeatTimer = null;
+// Chrome logs every refused WebSocket as an extension error and that cannot be
+// silenced, so while cli.js is down retry less and less often (5 s up to 60 s).
+let controlFailures = 0;
 
 function stopControlHeartbeat() {
   if (controlHeartbeatTimer) {
@@ -126,10 +129,12 @@ function startControlHeartbeat() {
 
 function scheduleControlReconnect() {
   if (controlRetryTimer) return;
+  const delay = Math.min(60000, 5000 * 2 ** Math.min(controlFailures, 4));
+  controlFailures++;
   controlRetryTimer = setTimeout(() => {
     controlRetryTimer = null;
     ensureControlSocket();
-  }, 5000);
+  }, delay);
 }
 
 async function openOrFocusWebchat(platform) {
@@ -190,6 +195,7 @@ async function ensureControlSocket() {
   }
 
   controlSocket.onopen = () => {
+    controlFailures = 0;
     controlSocket.send(JSON.stringify({ type: 'EXTENSION_BG', version: chrome.runtime.getManifest().version }));
     startControlHeartbeat();
   };

@@ -76,6 +76,12 @@ function snapshot() {
     port: state.port,
     session: state.session || null,
     extensionBackground: !!state.extensionBackground,
+    extensionVersion: state.extensionVersion || null,
+    capabilities: state.capabilities || [],
+    threadMode: state.threadMode || null,
+    threads: state.threads || [],
+    inFlight: state.inFlight || null,
+    extensionLog: state.extensionLog || [],
     uptimeMs: Date.now() - STARTED_AT,
     activitySeq: state.activitySeq || 0,
     serverTime: Date.now()
