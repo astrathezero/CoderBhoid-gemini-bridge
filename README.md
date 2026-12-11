@@ -282,6 +282,182 @@ Served on the same port as the API at **`http://localhost:8765/`** (installable 
 
 ---
 
+## Setting Up with Paseo (via OpenCode)
+
+[Paseo](https://paseo.dev) discovers models through its built-in **`opencode`** provider. Once you register `gemini-bridge` in OpenCode's config (`~/.config/opencode/opencode.json`), every Gemini Bridge model becomes available in Paseo as `opencode/gemini-bridge/<model-id>` (for example `opencode/gemini-bridge/gemini-enterprise-neon`) — both for direct `paseo run` agents and for `npm run relay`.
+
+### One-Shot Setup Prompt for AI Agents
+
+Copy and paste this prompt into any coding agent (OpenCode, Claude Code, Cursor, Codex, or a Paseo agent) to perform the entire installation and verification automatically:
+
+> **Copy-paste this prompt into your AI agent:**
+> ```text
+> Set up Gemini Bridge and connect it to Paseo (via OpenCode) on this machine. Follow every step carefully and do not overwrite any existing providers or secrets in my OpenCode config:
+>
+> 1. Preflight checks:
+>    - Verify `node -v` (requires Node.js 18+), `opencode --version`, and `paseo --version`.
+>    - If `opencode` or `paseo` is missing, stop and tell me how to install the missing binary before continuing.
+>
+> 2. Install Gemini Bridge:
+>    - Clone https://github.com/astrathezero/CoderBhoid-gemini-bridge.git (if not already present in the workspace) and run `npm install`.
+>    - Run `node cli.js --test` to verify syntax and configuration.
+>
+> 3. Configure OpenCode (`~/.config/opencode/opencode.json`):
+>    - Create `~/.config/opencode/` if it does not exist. If `opencode.json` already exists, back it up to `opencode.json.bak` and parse it cleanly; otherwise start from `{}`.
+>    - Merge a `provider["gemini-bridge"]` entry (preserving all other keys and providers) with:
+>      - `npm`: `"@ai-sdk/openai-compatible"`
+>      - `name`: `"Gemini Web Bridge"`
+>      - `options`: `{ "baseURL": "http://localhost:8765/v1", "apiKey": "gemini-bridge" }`
+>      - `models` (each with `"tool_call": true` and `"limit": { "context": 200000, "output": 32000 }`):
+>        - `gemini-enterprise` ("Gemini Enterprise (tab's current model)")
+>        - `gemini-enterprise-neon` ("Gemini Enterprise · Gemini 4 Neon")
+>        - `gemini-enterprise-carbon` ("Gemini Enterprise · Gemini 4 Carbon")
+>        - `gemini-enterprise-hydrogen` ("Gemini Enterprise · Gemini 4 Hydrogen")
+>        - `gemini-enterprise-argon` ("Gemini Enterprise · Gemini 4 Argon")
+>        - `gemini-enterprise-auto` ("Gemini Enterprise · Auto")
+>        - `gemini-web` ("Google Gemini Web")
+>        - `chatgpt-web` ("ChatGPT Web")
+>        - `claude-web` ("Claude Web")
+>    - Validate that `~/.config/opencode/opencode.json` is valid JSON.
+>
+> 4. Start Gemini Bridge:
+>    - Check if port 8765 is already listening (`curl -sf http://localhost:8765/api/status`).
+>    - If not running, start `npm start` in the background (or in a managed terminal) from the Gemini Bridge directory and wait until `http://localhost:8765/api/status` returns HTTP 200.
+>
+> 5. Pause for browser extension setup (human step):
+>    - Print the exact absolute path to the `chrome-extension/` folder.
+>    - Ask me to:
+>      a) Open `chrome://extensions/` in Google Chrome, enable **Developer mode**, click **Load unpacked**, and select that `chrome-extension/` folder (or click **Reload** if already loaded).
+>      b) Open my signed-in webchat tab — e.g. Gemini Enterprise (`https://vertexaisearch.cloud.google/...`), Gemini (`https://gemini.google.com`), ChatGPT (`https://chatgpt.com`), or Claude (`https://claude.ai`) — and keep it visible.
+>    - Wait for me to confirm before continuing.
+>
+> 6. End-to-end verification:
+>    - Call `curl -s http://localhost:8765/api/status` and confirm `tabs` contains at least one connected tab with `ready: true`.
+>    - Call `curl -s http://localhost:8765/v1/models` and confirm the expected model IDs are listed.
+>    - Verify Paseo sees OpenCode and the new provider by running:
+>      `paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise "Reply with exactly: BRIDGE_OK"`
+>      (or replace `gemini-enterprise` with the connected platform's model ID such as `gemini-web` / `chatgpt-web` / `claude-web`).
+>    - Report the connected tab(s), available Paseo provider/model IDs, and the test result.
+> ```
+
+### Manual Step-by-Step Setup (Paseo + OpenCode)
+
+#### Prerequisites
+- **Node.js 18+** (`node -v`)
+- **Google Chrome** with an active signed-in session on your target webchat
+- **OpenCode CLI** installed (`opencode --version`)
+- **Paseo** installed and daemon running (`paseo --version`), with the `opencode` provider enabled
+
+#### Step 1: Clone, Install, and Start Gemini Bridge
+```bash
+git clone https://github.com/astrathezero/CoderBhoid-gemini-bridge.git
+cd CoderBhoid-gemini-bridge
+npm install
+node cli.js --test
+npm start
+```
+Confirm the server is up:
+```bash
+curl -s http://localhost:8765/api/status
+```
+
+#### Step 2: Load the Chrome Extension & Connect a Webchat Tab
+1. Open `chrome://extensions/` in Google Chrome and turn on **Developer mode**.
+2. Click **Load unpacked** and select `CoderBhoid-gemini-bridge/chrome-extension/`.
+3. Open your signed-in webchat tab (for example Gemini Enterprise at `https://vertexaisearch.cloud.google/<…>/home/cid/<cid>`) and keep it visible in its own window for full speed.
+4. Confirm the tab is attached:
+   ```bash
+   curl -s http://localhost:8765/api/status | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.tabs)"
+   ```
+
+#### Step 3: Register `gemini-bridge` in OpenCode
+Add (merge) the `gemini-bridge` entry under `"provider"` in **`~/.config/opencode/opencode.json`**:
+
+```json
+{
+  "provider": {
+    "gemini-bridge": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Gemini Web Bridge",
+      "options": {
+        "baseURL": "http://localhost:8765/v1",
+        "apiKey": "gemini-bridge"
+      },
+      "models": {
+        "gemini-enterprise": {
+          "name": "Gemini Enterprise (tab's current model)",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        },
+        "gemini-enterprise-neon": {
+          "name": "Gemini Enterprise · Gemini 4 Neon",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        },
+        "gemini-enterprise-carbon": {
+          "name": "Gemini Enterprise · Gemini 4 Carbon",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        },
+        "gemini-enterprise-hydrogen": {
+          "name": "Gemini Enterprise · Gemini 4 Hydrogen",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        },
+        "gemini-enterprise-argon": {
+          "name": "Gemini Enterprise · Gemini 4 Argon",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        },
+        "gemini-enterprise-auto": {
+          "name": "Gemini Enterprise · Auto",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        },
+        "gemini-web": {
+          "name": "Google Gemini Web",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        },
+        "chatgpt-web": {
+          "name": "ChatGPT Web",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        },
+        "claude-web": {
+          "name": "Claude Web",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 32000 }
+        }
+      }
+    }
+  }
+}
+```
+
+> **Note:** Keep your existing `"provider"` entries in `opencode.json` — only add/update the `"gemini-bridge"` block. Setting `"tool_call": true` is required so OpenCode/Paseo sends tool schemas through the bridge.
+
+#### Step 4: Verify Through Paseo
+Run a quick smoke test via Paseo (replace the model ID if you are using a different tab/variant):
+
+```bash
+# Using Gemini Enterprise (auto-selects Gemini 4 Neon in the tab)
+paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise-neon "Reply with exactly: BRIDGE_OK"
+
+# Using read-only plan mode
+paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise-carbon --mode plan "Summarize the architecture of this repo"
+```
+
+#### Troubleshooting Paseo Integration
+| Symptom | Cause & Fix |
+| --- | --- |
+| `HTTP 503: no Gemini Enterprise tab connected` | Bridge is running, but no matching Chrome tab is attached. Open the target webchat URL and reload the extension in `chrome://extensions/`. |
+| Paseo does not list `gemini-bridge/*` models | Check `~/.config/opencode/opencode.json` for JSON syntax errors (`node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.config/opencode/opencode.json','utf8'))"`) and confirm Paseo's `opencode` provider is available. |
+| Agent responds without calling tools | Ensure `"tool_call": true` is set on every model entry in `opencode.json`. |
+| Very slow responses on Enterprise | Chrome throttles hidden tabs. Keep the Gemini Enterprise tab visible (ideally in its own window). |
+
+---
+
 ## Relay: Planner–Coder Workflow with Paseo
 
 `npm run relay` automates the hand-off between two [Paseo](https://paseo.dev) agents:
