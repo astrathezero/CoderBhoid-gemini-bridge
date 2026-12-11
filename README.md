@@ -34,6 +34,7 @@ This repository builds on [Bhoid's original Gemini Bridge](https://github.com/Co
 | **Secret Redaction** | Automatic redaction (`lib/redact.js`) of passwords, API keys, Bearer tokens, JWTs, PEM private keys, cloud/GitHub/Slack/Telegram tokens, and URL credentials in tool results and text attachments before reaching webchat, while leaving code identifiers and placeholders intact. |
 | **Installable PWA Control Panel** | Live dashboard served at `http://localhost:8765/` (`pwa/`) with SSE status feed, prompt console, file attachment staging, activity feed, masked session indicator, and an MV3 background worker (`background.js`) with `ON`/`IDLE`/`OFF` toolbar badge and one-click tab focus/open. |
 | **Paseo Planner–Coder Relay** | `npm run relay` (`scripts/relay.js`, `lib/relay.js`) automates a two-agent workflow: Gemini Enterprise plans in read-only mode (saved to `.bridge/plans/`), a fast coder agent implements in build mode, and an optional `--review` loop checks the diff and `--test` results. |
+| **Docker + noVNC Headless Mode** | Always-on containerized Chromium + Xvfb + noVNC + supervisord (`deploy/`) with persistent profile (`deploy/chrome-data/`), multi-tab `BRIDGE_URLS`, optional `noVNC_PASSWORD`, and `npm run docker:reset` / `docker:test`. |
 | **Automated Test Suite** | 152 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
 
 ---
@@ -124,16 +125,29 @@ Once running:
 - **Anthropic API Base URL**: `http://localhost:8765`
 - **Interactive CLI**: type directly at the `gemini-bridge>` prompt
 
-<details>
-<summary><strong>Alternative: Headless Background Mode (Experimental / Higher Risk)</strong></summary>
+### Alternative: Always-On Docker + noVNC Mode (No Desktop Browser Needed)
 
-> **Warning:** Headless Chrome strips GPU contexts and exposes automation markers (`navigator.webdriver`) that can trigger CAPTCHAs or account challenges. Prefer Visible Tab Mode for daily use.
+If you don't want to keep a Chrome window open on your desktop (or want to run Gemini Bridge 24/7 on a server), use the included **Docker + noVNC** container under [`deploy/`](deploy/README.md). It runs a real Chromium browser inside Xvfb with the extension preloaded and a persistent profile (`deploy/chrome-data/`), so you only sign in once via noVNC (`http://127.0.0.1:6080`) and close the viewer tab afterwards.
 
 ```bash
-# One-time login
-npm run headless:login
+cp deploy/.env.example deploy/.env
+# Edit deploy/.env to set BRIDGE_URLS (e.g. your Gemini Enterprise URL)
 
-# Run headless daemon
+npm run docker:reset          # builds & starts container on 127.0.0.1:8765 & :6080
+# 1. Open http://127.0.0.1:6080 in your browser and sign in once
+# 2. Close the noVNC tab — the bridge & Chromium keep running in Docker
+npm run docker:test           # verify /api/status, /v1/models, and a chat turn
+```
+
+See [`deploy/README.md`](deploy/README.md) for SSH tunneling, `noVNC_PASSWORD`, multi-tab `BRIDGE_URLS`, and troubleshooting.
+
+<details>
+<summary><strong>Legacy: Local Chrome Headless Script (Experimental)</strong></summary>
+
+> **Warning:** Local `--headless` Chrome strips GPU contexts and exposes `navigator.webdriver`. Prefer **Docker + noVNC** (above) or Visible Tab Mode.
+
+```bash
+npm run headless:login
 npm run headless
 ```
 </details>
@@ -523,6 +537,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `--safe` | enabled | Enable humanized pacing and jitter delays |
 | `--fast` | off | Disable safety pacing delays |
 | `--thread-mode <mode>` | `auto` | Conversation mapping: `auto`, `new`, or `current` |
+| `--no-repl` | off | Disable the interactive CLI prompt (for Docker / daemons) |
 | `-t, --test` | — | Verify syntax/config and exit |
 | `-h, --help` | — | Show CLI help |
 
@@ -530,6 +545,8 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` / `WS_PORT` | `8765` | Server port (overridden by `--port`) |
+| `BRIDGE_HOST` / `HOST` | _(all)_ | Bind interface (e.g. `0.0.0.0` in Docker) |
+| `BRIDGE_NO_REPL` | `0` | Set `1` to disable interactive CLI prompt (same as `--no-repl`) |
 | `BRIDGE_DEFAULT_PLATFORM` | _(unset)_ | Default tab for unqualified model IDs (`Gemini`, `Gemini Enterprise`, `ChatGPT`, `Claude`) |
 | `BRIDGE_THREAD_MODE` | `auto` | Same as `--thread-mode` (`auto`, `new`, `current`) |
 | `BRIDGE_TOOL_STYLE` | `auto` | Tool-call prompt wording: `auto` (`script` for Enterprise, `protocol` for others), `script`, or `protocol` |
@@ -581,6 +598,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 │   ├── threads.js            # Conversation-to-webchat thread store
 │   └── toolcalls.js          # Tool-call parser, validator & self-repair
 ├── chrome-extension/         # MV3 extension (manifest.json, background.js, content.js, markdown.js, enterprise-main.js)
+├── deploy/                   # Always-on Docker + noVNC headless container (Dockerfile, compose, scripts)
 ├── pwa/                      # Installable Control Panel server & static assets
 ├── scripts/                  # relay.js, make-pwa-icons.js, ask_hydrogen.py
 ├── test/                     # 152 unit & integration tests (node:test)

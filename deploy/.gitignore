@@ -1,0 +1,8 @@
+# Logged-in Chromium profile — NEVER commit this
+chrome-data/
+
+# Local secrets / overrides
+.env
+!.env.example
+*.log
+Singleton*

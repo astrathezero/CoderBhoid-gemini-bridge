@@ -7,3 +7,5 @@ package-lock.json
 __pycache__/
 *.pyc
 .bridge/
+deploy/chrome-data/
+deploy/.env

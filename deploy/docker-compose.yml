@@ -1,0 +1,39 @@
+services:
+  gemini-bridge:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: gemini-bridge:latest
+    container_name: gemini-bridge
+    restart: unless-stopped
+    ports:
+      # Bound to 127.0.0.1 by default — neither noVNC nor the bridge API is
+      # exposed to the network. Reach them locally or over an SSH tunnel.
+      # If you MUST expose noVNC, change it to "6080:6080" AND set a strong
+      # noVNC_PASSWORD in deploy/.env first.
+      - "127.0.0.1:${NOVNC_PORT:-6080}:6080"   # noVNC web desktop
+      - "127.0.0.1:${BRIDGE_PORT:-8765}:8765"  # OpenAI + Anthropic API, WS & PWA
+    volumes:
+      - ./chrome-data:/app/chrome-data              # persistent logged-in Chrome profile (gitignored)
+      - ../chrome-extension:/app/chrome-extension:ro
+      - ../cli.js:/app/cli.js:ro
+      - ../tools.js:/app/tools.js:ro
+      - ../package.json:/app/package.json:ro
+      - ../lib:/app/lib:ro
+      - ../pwa:/app/pwa:ro
+      - ./start-browser.sh:/app/start-browser.sh:ro
+      - ./start-vnc.sh:/app/start-vnc.sh:ro
+      - ./supervisord.conf:/etc/supervisor/conf.d/supervisord.conf:ro
+    environment:
+      - DISPLAY=:99
+      - PORT=8765
+      - BRIDGE_HOST=0.0.0.0
+      - BRIDGE_NO_REPL=1
+      - BRIDGE_URLS=${BRIDGE_URLS:-https://vertexaisearch.cloud.google/}
+      - BRIDGE_DEFAULT_PLATFORM=${BRIDGE_DEFAULT_PLATFORM:-Gemini Enterprise}
+      - BRIDGE_THREAD_MODE=${BRIDGE_THREAD_MODE:-auto}
+      - BRIDGE_TOOL_STYLE=${BRIDGE_TOOL_STYLE:-auto}
+      - BRIDGE_REDACT_SECRETS=${BRIDGE_REDACT_SECRETS:-1}
+      - BRIDGE_FAST=${BRIDGE_FAST:-0}
+      - noVNC_PASSWORD=${noVNC_PASSWORD:-}
+    shm_size: '2gb'

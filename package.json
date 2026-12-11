@@ -12,7 +12,12 @@
     "icons": "node scripts/make-pwa-icons.js",
     "relay": "node scripts/relay.js",
     "headless": "./launch-headless.sh",
-    "headless:login": "./launch-headless.sh --login"
+    "headless:login": "./launch-headless.sh --login",
+    "docker:up": "docker compose -f deploy/docker-compose.yml up -d --build",
+    "docker:down": "docker compose -f deploy/docker-compose.yml down",
+    "docker:logs": "docker compose -f deploy/docker-compose.yml logs -f gemini-bridge",
+    "docker:reset": "./deploy/reset.sh",
+    "docker:test": "./deploy/test.sh"
   },
   "keywords": [
     "gemini",

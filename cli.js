@@ -224,10 +224,13 @@ OPTIONS:
                                    later turns send only the new messages
                           new      a fresh webchat conversation for every request
                           current  type everything into whatever chat is open (old behaviour)
+  --no-repl             Disable the interactive CLI prompt (for daemons / Docker)
   -t, --test            Verify syntax, test configuration, and exit cleanly
   -h, --help            Show this help manual
 
 ENVIRONMENT:
+  BRIDGE_HOST               Host interface to bind (default: Node default / all interfaces)
+  BRIDGE_NO_REPL            Set 1 to disable interactive CLI prompt (same as --no-repl)
   BRIDGE_DEFAULT_PLATFORM   platform for model ids that name none (Gemini,
                             Gemini Enterprise, ChatGPT, Claude); used when a
                             tab for it is connected, else the preferred tab
@@ -262,7 +265,8 @@ if (args.includes('--test')) {
   process.exit(0);
 }
 
-const isSafeMode = !args.includes('--fast');
+const isSafeMode = !args.includes('--fast') && process.env.BRIDGE_FAST !== '1';
+const isNoRepl = args.includes('--no-repl') || process.env.BRIDGE_NO_REPL === '1';
 
 let configuredPort = process.env.PORT || process.env.WS_PORT || 8765;
 const portArgIndex = args.findIndex((arg) => arg === '-p' || arg === '--port');
@@ -271,6 +275,7 @@ if (portArgIndex !== -1 && args[portArgIndex + 1]) {
 }
 
 const WS_PORT = configuredPort;
+const BIND_HOST = process.env.BRIDGE_HOST || process.env.HOST || undefined;
 const PHONE_ENDPOINT = process.env.PHONE_ENDPOINT || 'http://localhost:8000';
 
 function readArg(name) {
@@ -2024,16 +2029,26 @@ function start() {
     });
   });
 
-  server.listen(WS_PORT, () => {
+  const onListen = () => {
     console.log(`\x1b[35m=== Gemini Bridge Orchestrator & Universal Proxy ===\x1b[0m`);
     console.log(`HTTP/OpenAI API: http://localhost:${WS_PORT}/v1`);
     console.log(`Anthropic API:   POST /v1/messages at http://localhost:${WS_PORT}/v1/messages`);
     console.log(`Control Panel:   http://localhost:${WS_PORT}/  (installable PWA)`);
     console.log(`File Upload:     POST http://localhost:${WS_PORT}/upload, /v1/files`);
     console.log(`WebSocket Bridge: ws://localhost:${WS_PORT}`);
+    if (BIND_HOST) console.log(`Bind Host:       ${BIND_HOST}`);
     console.log(`Safety Mode:     ${isSafeMode ? '\x1b[32mEnabled (1500ms pacing + humanized jitter)\x1b[0m' : '\x1b[33mDisabled (--fast active)\x1b[0m'}`);
     console.log(`Waiting for browser connection (Gemini / Gemini Enterprise / ChatGPT / Claude)...`);
-  });
+  };
+  if (BIND_HOST) {
+    server.listen(WS_PORT, BIND_HOST, onListen);
+  } else {
+    server.listen(WS_PORT, onListen);
+  }
+
+  if (isNoRepl || !process.stdin.isTTY) {
+    return;
+  }
 
   const rl = readline.createInterface({
     input: process.stdin,
