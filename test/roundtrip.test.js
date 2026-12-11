@@ -53,53 +53,96 @@ function post(port, body) {
   });
 }
 
+function getJson(port, pathName) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: pathName, method: 'GET' }, (res) => {
+      let buf = '';
+      res.on('data', (c) => (buf += c));
+      res.on('end', () => resolve({ status: res.statusCode, body: buf }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 /** Mock webchat tab: records prompts, answers from a script, tracks the open conversation. */
-async function startMockTab(port) {
-  const tab = { prompts: [], replies: [], url: 'https://gemini.google.com/app', convSeq: 0 };
+async function startMockTab(port, opts = {}) {
+  const tab = {
+    prompts: [],
+    replies: [],
+    replyDelayMs: 10,
+    url: opts.url || 'https://gemini.google.com/app',
+    urlPrefix: opts.urlPrefix || 'https://gemini.google.com/app',
+    convSeq: 0
+  };
   const ws = new WebSocket(`ws://127.0.0.1:${port}`);
   await new Promise((r) => ws.on('open', r));
-  ws.send(JSON.stringify({ type: 'HELLO', platform: 'Gemini', model: 'Gemini Test', capabilities: ['threads', 'prompt-ids'] }));
+  ws.send(
+    JSON.stringify({
+      type: 'HELLO',
+      platform: opts.platform || 'Gemini',
+      model: opts.model || 'Gemini Test',
+      url: tab.url,
+      capabilities: ['threads', 'prompt-ids']
+    })
+  );
   ws.on('message', (raw) => {
     const msg = JSON.parse(raw);
     if (msg.type !== 'PROMPT') return;
     const thread = msg.thread || { mode: 'current' };
-    if (thread.mode === 'new') tab.url = `https://gemini.google.com/app/conv${++tab.convSeq}`;
+    if (thread.mode === 'new') tab.url = `${tab.urlPrefix}/conv${++tab.convSeq}`;
     else if (thread.mode === 'continue' && thread.url) tab.url = thread.url;
     tab.prompts.push({ text: msg.text, thread, url: tab.url });
     const reply = tab.replies.shift();
     setTimeout(() => {
       if (reply === undefined) ws.send(JSON.stringify({ type: 'ERROR', id: msg.id, message: 'no scripted reply' }));
       else ws.send(JSON.stringify({ type: 'RESPONSE', id: msg.id, text: reply, url: tab.url }));
-    }, 10);
+    }, tab.replyDelayMs);
   });
   tab.close = () => ws.close();
   return tab;
 }
 
-async function withBridge(fn) {
-  const port = await freePort();
-  const proc = spawn(process.execPath, [path.join(ROOT, 'cli.js'), '-p', String(port), '--fast'], {
-    cwd: ROOT,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, BRIDGE_TOOL_RETRIES: '1' }
-  });
-  let log = '';
-  proc.stdout.on('data', (d) => (log += d));
-  proc.stderr.on('data', (d) => (log += d));
-  try {
-    for (let i = 0; i < 40 && !log.includes('Waiting for browser'); i++) await new Promise((r) => setTimeout(r, 50));
-    const tab = await startMockTab(port);
-    await new Promise((r) => setTimeout(r, 100));
+async function withBridge(fn, options = {}) {
+  // Test files run in parallel and probe-then-bind ports can collide
+  // (EADDRINUSE): retry startup on a fresh port instead of sleeping.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const port = await freePort();
+    const bridgeEnv = { ...process.env, BRIDGE_TOOL_RETRIES: '1', ...(options.env || {}) };
+    if (!options.env || !('BRIDGE_TOOL_STYLE' in options.env)) delete bridgeEnv.BRIDGE_TOOL_STYLE;
+    const proc = spawn(process.execPath, [path.join(ROOT, 'cli.js'), '-p', String(port), '--fast'], {
+      cwd: ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: bridgeEnv
+    });
+    let log = '';
+    proc.stdout.on('data', (d) => (log += d));
+    proc.stderr.on('data', (d) => (log += d));
+    let started = false;
     try {
-      await fn({ port, tab });
+      for (let i = 0; i < 200 && !log.includes('Waiting for browser') && proc.exitCode === null; i++)
+        await new Promise((r) => setTimeout(r, 50));
+      if (proc.exitCode !== null || !log.includes('Waiting for browser')) {
+        throw new Error(`bridge did not start on port ${port}`);
+      }
+      const tab = await startMockTab(port, options.tab || {});
+      await new Promise((r) => setTimeout(r, 100));
+      started = true;
+      try {
+        await fn({ port, tab, getLog: () => log });
+      } finally {
+        tab.close();
+      }
+      return;
+    } catch (err) {
+      if (started || attempt === 4) {
+        err.message += `\n--- bridge log ---\n${log}`;
+        throw err;
+      }
+      // Startup race (e.g. port taken by a parallel test file): retry fresh.
     } finally {
-      tab.close();
+      proc.kill();
     }
-  } catch (err) {
-    err.message += `\n--- bridge log ---\n${log}`;
-    throw err;
-  } finally {
-    proc.kill();
   }
 }
 
@@ -200,4 +243,78 @@ test('extension errors come back as HTTP errors, not as an earlier reply', async
     assert.equal(r.status, 502);
     assert.match(JSON.parse(r.body).error.message, /no scripted reply/);
   });
+});
+
+test('a request routed to a fake Gemini Enterprise tab uses script style and returns tool_calls', async () => {
+  await withBridge(
+    async ({ port, tab, getLog }) => {
+      const entSys = { role: 'system', content: 'You help with my notes.' };
+      tab.replyDelayMs = 500;
+      tab.replies.push('```tool_call\n{"name": "read_file", "arguments": {"path": "C:\\\\Users\\\\demo\\\\notes.txt"}}\n```');
+
+      const pendingPost = post(port, { model: 'gemini-enterprise', messages: [entSys, user], tools: TOOLS });
+
+      // While the Enterprise tab is still answering, /api/status shows the style.
+      for (let i = 0; i < 100 && !tab.prompts.length; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(tab.prompts.length, 1);
+      const statusRes = await getJson(port, '/api/status');
+      assert.equal(statusRes.status, 200);
+      const status = JSON.parse(statusRes.body);
+      const entTab = (status.tabs || []).find((t) => t.platform === 'Gemini Enterprise');
+      assert.ok(entTab, 'Enterprise tab listed in /api/status');
+      assert.equal(entTab.inFlight, true);
+      assert.equal(entTab.pending.toolStyle, 'script');
+      assert.equal(entTab.pending.style, 'script');
+      assert.equal(status.inFlight && status.inFlight.toolStyle, 'script');
+
+      const r = await pendingPost;
+      assert.equal(r.status, 200, r.body);
+      const j = JSON.parse(r.body);
+      assert.equal(j.choices[0].finish_reason, 'tool_calls');
+      const message = j.choices[0].message;
+      assert.equal(message.tool_calls.length, 1);
+      assert.equal(message.tool_calls[0].function.name, 'read_file');
+      assert.deepEqual(JSON.parse(message.tool_calls[0].function.arguments), { path: 'C:\\Users\\demo\\notes.txt' });
+
+      const sent = tab.prompts[0].text;
+      assert.match(sent, /# Commands my local script supports/);
+      assert.match(sent, /```tool_call\n\{"name": "<command>", "arguments": \{ \.\.\. \}\}\n```/);
+      assert.match(sent, /### read_file\nRead a file\nParameters \(JSON Schema\):/);
+      assert.match(sent, /\[Notes from my app\]:\nYou help with my notes\./);
+      assert.doesNotMatch(sent, /Tool-calling protocol|\[System\]|\[Tool Result/);
+      assert.doesNotMatch(sent, /\bagent\b|\bharness\b|reasoning engine|built-in|\bconnectors?\b|you cannot|even if your/i);
+      assert.match(getLog(), /sending full transcript \(style=script\)/);
+    },
+    {
+      tab: {
+        platform: 'Gemini Enterprise',
+        model: 'Gemini Enterprise (Auto)',
+        url: 'https://vertexaisearch.cloud.google/us/home/cid/test-1',
+        urlPrefix: 'https://vertexaisearch.cloud.google/us/home/cid/test-1/r/session'
+      }
+    }
+  );
+});
+
+test('BRIDGE_TOOL_STYLE=protocol forces protocol wording even for Gemini Enterprise', async () => {
+  await withBridge(
+    async ({ port, tab, getLog }) => {
+      const entSys = { role: 'system', content: 'You help with my notes.' };
+      tab.replies.push('```tool_call\n{"name":"read_file","arguments":{"path":"notes.txt"}}\n```');
+      const r = await post(port, { model: 'gemini-enterprise', messages: [entSys, user], tools: TOOLS });
+      assert.equal(r.status, 200, r.body);
+      assert.equal(JSON.parse(r.body).choices[0].finish_reason, 'tool_calls');
+      assert.match(tab.prompts[0].text, /# Tool-calling protocol/);
+      assert.match(getLog(), /sending full transcript \(style=protocol\)/);
+    },
+    {
+      env: { BRIDGE_TOOL_STYLE: 'protocol' },
+      tab: {
+        platform: 'Gemini Enterprise',
+        model: 'Gemini Enterprise (Auto)',
+        url: 'https://vertexaisearch.cloud.google/us/home/cid/test-1',
+        urlPrefix: 'https://vertexaisearch.cloud.google/us/home/cid/test-1/r/session'
+      }
+    }
+  );
 });

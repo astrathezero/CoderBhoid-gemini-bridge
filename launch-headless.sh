@@ -42,7 +42,7 @@ mkdir -p "$PROFILE_DIR"
 
 if [ "$1" == "--login" ] || [ "$1" == "-l" ]; then
   echo "=== Opening Interactive Browser for One-Time Login ==="
-  echo "Log into your account (Google Gemini, ChatGPT, or Claude)."
+  echo "Log into your account (Google Gemini, Gemini Enterprise, ChatGPT, or Claude)."
   echo "Once logged in, your session is saved to $PROFILE_DIR."
   echo "Close the window when done, then run './launch-headless.sh' to run invisibly."
   echo ""
@@ -63,6 +63,7 @@ if [ "$1" == "--help" ] || [ "$1" == "-h" ]; then
   echo ""
   echo "URLs:"
   echo "  https://gemini.google.com (default)"
+  echo "  https://vertexaisearch.cloud.google"
   echo "  https://chatgpt.com"
   echo "  https://claude.ai"
   echo ""

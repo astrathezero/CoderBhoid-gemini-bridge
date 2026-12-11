@@ -67,6 +67,8 @@ function snapshot() {
   return {
     ok: true,
     connected: !!state.connected,
+    tabs: state.tabs || [],
+    defaultPlatform: state.defaultPlatform || null,
     platform: state.platform,
     model: state.model,
     safeMode: !!state.safeMode,
@@ -78,6 +80,8 @@ function snapshot() {
     extensionBackground: !!state.extensionBackground,
     extensionVersion: state.extensionVersion || null,
     capabilities: state.capabilities || [],
+    visibilityState: state.visibilityState || null,
+    focused: !!state.focused,
     threadMode: state.threadMode || null,
     threads: state.threads || [],
     inFlight: state.inFlight || null,
@@ -157,7 +161,7 @@ async function handlePrompt(req, res) {
 
   const started = Date.now();
   try {
-    const responseText = await ctx.sendPrompt(text, payload.files || []);
+    const responseText = await ctx.sendPrompt(text, payload.files || [], { platform: payload.platform, modelId: payload.model });
     const elapsedMs = Date.now() - started;
     ctx.logActivity('prompt', {
       source: 'pwa',
@@ -168,7 +172,7 @@ async function handlePrompt(req, res) {
     return json(res, 200, { text: responseText, elapsedMs, model: state.model, platform: state.platform });
   } catch (err) {
     ctx.logActivity('error', { source: 'pwa', prompt: text, message: err.message });
-    return json(res, 502, { error: { message: err.message } });
+    return json(res, err.status || 502, { error: { message: err.message } });
   }
 }
 

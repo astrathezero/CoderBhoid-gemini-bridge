@@ -80,3 +80,40 @@ test('inline formatting, lists, and thinking panel', () => {
   );
   assert.equal(domToMarkdown(root), 'Use `npm test` and **stop**.\n\n1. one\n2. two');
 });
+
+test('Gemini Enterprise shadowRoot + slot + md-icon + ucs-thinking', () => {
+  const slottedCode = el(
+    'pre',
+    {},
+    el('code', { class: 'language-tool_call' }, '{"name":"read_file","arguments":{"path":"a.txt"}}')
+  );
+  const slot = {
+    nodeType: 1,
+    tagName: 'SLOT',
+    attrs: {},
+    childNodes: [],
+    parentNode: null,
+    getAttribute() {
+      return null;
+    },
+    assignedNodes() {
+      return [slottedCode];
+    }
+  };
+  const host = el('ucs-markdown', {}, slottedCode);
+  host.shadowRoot = {
+    nodeType: 11,
+    host,
+    childNodes: [
+      el('ucs-thinking', {}, el('p', {}, 'hidden enterprise reasoning')),
+      el('md-icon', {}, 'content_copy'),
+      el('span', { class: 'google-symbols' }, 'thumb_up'),
+      el('p', {}, 'Enterprise answer:'),
+      slot
+    ]
+  };
+  assert.equal(
+    domToMarkdown(host),
+    'Enterprise answer:\n\n```tool_call\n{"name":"read_file","arguments":{"path":"a.txt"}}\n```'
+  );
+});

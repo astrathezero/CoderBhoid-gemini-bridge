@@ -20,11 +20,56 @@ const REOPEN_COOLDOWN_MS = 5 * 60 * 1000;
 
 const WEBCHAT_URLS = {
   Gemini: 'https://gemini.google.com/app',
+  'Gemini Enterprise': 'https://vertexaisearch.cloud.google/',
   ChatGPT: 'https://chatgpt.com/',
   Claude: 'https://claude.ai/new'
 };
 
-const WEBCHAT_MATCHES = ['https://gemini.google.com/*', 'https://chatgpt.com/*', 'https://chat.openai.com/*', 'https://claude.ai/*'];
+const PLATFORM_MATCHES = {
+  Gemini: ['https://gemini.google.com/*'],
+  'Gemini Enterprise': [
+    'https://vertexaisearch.cloud.google/*',
+    'https://*.vertexaisearch.cloud.google/*',
+    'https://vertexaisearch.cloud.google.com/*'
+  ],
+  ChatGPT: ['https://chatgpt.com/*', 'https://chat.openai.com/*'],
+  Claude: ['https://claude.ai/*']
+};
+
+const WEBCHAT_MATCHES = Object.values(PLATFORM_MATCHES).flat();
+
+const ENTERPRISE_HOME_KEY = 'enterpriseHomeUrl';
+
+function isEnterpriseHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return (
+    h === 'vertexaisearch.cloud.google' ||
+    h.endsWith('.vertexaisearch.cloud.google') ||
+    h === 'vertexaisearch.cloud.google.com' ||
+    h.endsWith('.vertexaisearch.cloud.google.com')
+  );
+}
+
+/** Normalizes to <origin>[/u/N][/us|/eu|/global]/home/cid/<cid> (no query, no /r/session/... suffix). */
+function enterpriseHomeUrlFrom(rawUrl) {
+  try {
+    const url = new URL(String(rawUrl || ''));
+    if (!isEnterpriseHost(url.hostname)) return null;
+    const match = url.pathname.match(/^((?:\/u\/\d+)?(?:\/(?:us|eu|global))?\/home\/cid\/[^/]+)(?:\/|$)/);
+    return match ? `${url.origin}${match[1]}` : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveWebchatUrl(platform) {
+  if (platform === 'Gemini Enterprise') {
+    const stored = await chrome.storage.local.get({ [ENTERPRISE_HOME_KEY]: null });
+    const remembered = enterpriseHomeUrlFrom(stored[ENTERPRISE_HOME_KEY]);
+    if (remembered) return remembered;
+  }
+  return WEBCHAT_URLS[platform] || WEBCHAT_URLS.Gemini;
+}
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULTS);
@@ -84,7 +129,7 @@ async function maybeReopenWebchat(status) {
   if (Date.now() - lastReopenAt < REOPEN_COOLDOWN_MS) return;
 
   const platform = (status && status.platform) || settings.platform || 'Gemini';
-  const url = WEBCHAT_URLS[platform] || WEBCHAT_URLS.Gemini;
+  const url = await resolveWebchatUrl(platform);
 
   await chrome.storage.local.set({ lastReopenAt: Date.now() });
   await chrome.tabs.create({ url, active: false });
@@ -137,22 +182,76 @@ function scheduleControlReconnect() {
   }, delay);
 }
 
+/* ---------- prompt tick relay ----------
+ * While a prompt is in flight in a tab, wake its content script every
+ * 500 ms with a BRIDGE_TICK message. Service-worker timers are not throttled
+ * like hidden pages (whose setInterval can be squeezed to ~once a minute),
+ * and the repeated chrome.* calls keep this worker alive while a prompt is
+ * in flight. The content script starts/stops the relay on prompt
+ * start/finish; closing the tab stops it too.
+ */
+
+const bridgeTickTimers = new Map(); // tabId -> interval id
+
+function sendBridgeTick(tabId) {
+  try {
+    if (!chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') return;
+    const sent = chrome.tabs.sendMessage(tabId, { type: 'BRIDGE_TICK' });
+    if (sent && typeof sent.catch === 'function') sent.catch(() => {});
+  } catch {}
+}
+
+function startBridgeTicks(tabId) {
+  if (!tabId || bridgeTickTimers.has(tabId)) return;
+  bridgeTickTimers.set(tabId, setInterval(() => sendBridgeTick(tabId), 500));
+}
+
+function stopBridgeTicks(tabId) {
+  if (!bridgeTickTimers.has(tabId)) return;
+  clearInterval(bridgeTickTimers.get(tabId));
+  bridgeTickTimers.delete(tabId);
+}
+
 async function openOrFocusWebchat(platform) {
-  const url = WEBCHAT_URLS[platform] || WEBCHAT_URLS.Gemini;
-  const tabs = await chrome.tabs.query({ url: WEBCHAT_MATCHES });
+  const url = await resolveWebchatUrl(platform);
+  const queryUrls = (platform && PLATFORM_MATCHES[platform]) || WEBCHAT_MATCHES;
+  const tabs = await chrome.tabs.query({ url: queryUrls });
 
   if (tabs.length > 0) {
     const tab = tabs[0];
+    // An existing tab sitting on the bare Enterprise root (a 404 when signed
+    // in) should be moved to the remembered /home/cid/... URL, if we have one.
+    if (
+      platform === 'Gemini Enterprise' &&
+      url !== WEBCHAT_URLS['Gemini Enterprise'] &&
+      typeof tab.url === 'string' &&
+      tab.url &&
+      !enterpriseHomeUrlFrom(tab.url)
+    ) {
+      await chrome.tabs.update(tab.id, { url, active: true });
+      if (tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+      return { opened: false, tabId: tab.id, url };
+    }
     await chrome.tabs.update(tab.id, { active: true });
     if (tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
     return { opened: false, tabId: tab.id };
   }
 
   const created = await chrome.tabs.create({ url, active: true });
-  return { opened: true, tabId: created.id };
+  return { opened: true, tabId: created.id, url };
 }
 
+// Reloading every webchat tab drops and reopens every bridge socket, so it
+// must never happen twice in quick succession: an extension reload can reach
+// this both via onInstalled and via the pendingTabReload flag, and back-to-back
+// reloads look like the bridge flapping between tabs.
+const TAB_RELOAD_COOLDOWN_MS = 30000;
+
 async function reloadWebchatTabs() {
+  const { lastTabReloadAt = 0 } = await chrome.storage.local.get({ lastTabReloadAt: 0 });
+  const now = Date.now();
+  if (now - lastTabReloadAt < TAB_RELOAD_COOLDOWN_MS) return 0;
+  await chrome.storage.local.set({ lastTabReloadAt: now });
   const tabs = await chrome.tabs.query({ url: WEBCHAT_MATCHES });
   for (const tab of tabs) {
     if (tab.id) {
@@ -327,6 +426,47 @@ async function trustedPressEnter(tabId) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return false;
 
+  if (message.type === 'ENTERPRISE_HOME_URL') {
+    const normalized = [message.url, sender && sender.tab && sender.tab.url]
+      .map((candidate) => enterpriseHomeUrlFrom(candidate))
+      .find(Boolean);
+    if (!normalized) {
+      sendResponse({ ok: false, error: 'Not a Gemini Enterprise home URL' });
+      return false;
+    }
+    Promise.resolve(chrome.storage.local.set({ [ENTERPRISE_HOME_KEY]: normalized }))
+      .then(() => sendResponse({ ok: true, url: normalized }))
+      .catch((err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) }));
+    return true;
+  }
+
+  if (
+    message.type === 'BRIDGE_PROMPT_START' ||
+    message.type === 'PROMPT_START' ||
+    message.type === 'BRIDGE_IN_FLIGHT_START'
+  ) {
+    const tabId = (sender && sender.tab && sender.tab.id) || message.tabId;
+    if (!tabId) {
+      sendResponse({ ok: false, error: 'Missing tabId' });
+      return false;
+    }
+    startBridgeTicks(tabId);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (
+    message.type === 'BRIDGE_PROMPT_FINISH' ||
+    message.type === 'PROMPT_FINISH' ||
+    message.type === 'BRIDGE_PROMPT_END' ||
+    message.type === 'BRIDGE_IN_FLIGHT_FINISH'
+  ) {
+    const tabId = (sender && sender.tab && sender.tab.id) || message.tabId;
+    if (tabId) stopBridgeTicks(tabId);
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message.type === 'BRIDGE_STATE') {
     chrome.storage.local
       .get({ lastStatus: null, lastCheckAt: 0, lastCheckOk: false })
@@ -361,6 +501,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return false;
 });
+
+// A closed tab can no longer receive ticks; stop its relay right away.
+if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === 'function') {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    stopBridgeTicks(tabId);
+  });
+}
+
+// Supplementary: also remember the home URL when an Enterprise tab navigates
+// there, in case the content-script report races a sleeping worker.
+if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === 'function') {
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    const url = enterpriseHomeUrlFrom((changeInfo && changeInfo.url) || (tab && tab.url));
+    if (!url) return;
+    Promise.resolve(chrome.storage.local.set({ [ENTERPRISE_HOME_KEY]: url })).catch(() => {});
+  });
+}
 
 ensureAlarm();
 ensureControlSocket();

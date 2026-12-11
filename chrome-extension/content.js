@@ -1,12 +1,16 @@
 /**
  * Universal Webchat Agent Bridge - Content Script
- * Supports: Gemini (gemini.google.com), ChatGPT (chatgpt.com, chat.openai.com), Claude (claude.ai)
+ * Supports: Gemini (gemini.google.com), Gemini Enterprise (vertexaisearch.cloud.google), ChatGPT (chatgpt.com, chat.openai.com), Claude (claude.ai)
  * Connects to local CLI orchestrator via ws://localhost:8765
  */
 
 (() => {
   const WS_URL = 'ws://localhost:8765';
   let socket = null;
+  // Set by __geminiBridgeCleanup when this instance is replaced: a cleaned-up
+  // instance must not reconnect, or two sockets from the same page fight over
+  // the tab slot on the server.
+  let stopped = false;
   let isGenerating = false;
   let safeModeActive = true;
   const reconnectInterval = 2000;
@@ -14,17 +18,434 @@
   // 2 s, doubling up to 10 s while cli.js is down; back to 2 s once connected.
   const nextReconnectDelay = () => Math.min(10000, reconnectInterval * 2 ** Math.min(reconnectFailures++, 3));
   let lastReportedModel = '';
+  let inFlightPromptId = null;
+  let promptSignalActive = false;
+
+  // Hidden tabs throttle page timers (>= 1 s, intensively ~once a minute), so
+  // nothing prompt-critical may rely on this page's own timers alone. The
+  // background service worker sends BRIDGE_TICK every 500 ms while a prompt
+  // is in flight; waits below race their page timer against those ticks and
+  // therefore still end on time in a hidden tab. (A tick only cuts a wait
+  // short once its full duration has elapsed by Date.now(), never before.)
+  const bridgeTickListeners = new Set();
+  function onBridgeTick(listener) {
+    bridgeTickListeners.add(listener);
+    return () => bridgeTickListeners.delete(listener);
+  }
+  function notifyBridgeTick() {
+    for (const listener of [...bridgeTickListeners]) {
+      try {
+        listener();
+      } catch {}
+    }
+  }
+  function bridgeSleep(ms) {
+    if (!(ms > 0)) return Promise.resolve();
+    const startedAt = Date.now();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        offBridgeTick();
+        clearTimeout(timer);
+        resolve();
+      };
+      const offBridgeTick = onBridgeTick(() => {
+        if (Date.now() - startedAt >= ms) finish();
+      });
+      const timer = setTimeout(finish, ms);
+    });
+  }
+  try {
+    if (
+      typeof chrome !== 'undefined' &&
+      chrome.runtime &&
+      chrome.runtime.onMessage &&
+      typeof chrome.runtime.onMessage.addListener === 'function'
+    ) {
+      chrome.runtime.onMessage.addListener((message) => {
+        if (message && message.type === 'BRIDGE_TICK') notifyBridgeTick();
+      });
+    }
+  } catch {}
 
   // 1. Platform Detection
+  function isGeminiEnterpriseHost(host) {
+    const h = String(host || '').toLowerCase();
+    return (
+      h === 'vertexaisearch.cloud.google' ||
+      h.endsWith('.vertexaisearch.cloud.google') ||
+      h === 'vertexaisearch.cloud.google.com' ||
+      h.endsWith('.vertexaisearch.cloud.google.com')
+    );
+  }
+
   function getPlatform() {
     const host = window.location.hostname;
     if (host.includes('gemini.google.com')) return 'Gemini';
+    if (isGeminiEnterpriseHost(host)) return 'Gemini Enterprise';
     if (host.includes('chatgpt.com') || host.includes('chat.openai.com')) return 'ChatGPT';
     if (host.includes('claude.ai')) return 'Claude';
     return 'WebChat';
   }
 
   const platform = getPlatform();
+  const useDeepDom = platform === 'Gemini Enterprise';
+
+  // 1a. Gemini Enterprise main-world answers (enterprise-main.js).
+  // The page's own data (ucs-summary.answer) is complete as soon as the
+  // answer finishes, while the rendered DOM lags behind in hidden tabs
+  // (ucs-text-streamer barely animates there). The main-world script
+  // hands over a random per-page channel id on first contact (probe ->
+  // ready); requests without it are ignored there, and responses
+  // without it are ignored here. When it does not answer at all, every
+  // path below falls back to DOM extraction.
+  const ENTERPRISE_MAIN_READY_EVENT = 'gemini-bridge:enterprise-main:ready';
+  const ENTERPRISE_MAIN_PROBE_EVENT = 'gemini-bridge:enterprise-main:probe';
+  const ENTERPRISE_MAIN_REQUEST_EVENT = 'gemini-bridge:enterprise-main:getLatestAnswer';
+  const ENTERPRISE_MAIN_RESPONSE_EVENT = 'gemini-bridge:enterprise-main:latestAnswer';
+  const ENTERPRISE_MAIN_TIMEOUT_MS = 250;
+
+  let enterpriseMainChannelId = null;
+  let enterpriseMainUnavailable = false;
+  let enterpriseMainCache = null;
+  let enterpriseMainCacheAt = 0;
+  let enterpriseMainPending = null;
+  let enterpriseMainInFlight = null;
+  let enterpriseMainSeq = 0;
+  let enterpriseMainListenersRegistered = false;
+  const enterpriseMainChannelWaiters = new Set();
+
+  // Sync readers use the cache only while it is fresh (just refreshed
+  // by monitorResponse / the baseline fetch). A cache from a finished
+  // prompt must not make later sync checks (new-chat detection, submit
+  // detection) read a stale previous answer - those fall back to DOM.
+  function freshEnterpriseMainCache(maxAgeMs = 2000) {
+    if (!enterpriseMainCache) return null;
+    return Date.now() - enterpriseMainCacheAt <= maxAgeMs ? enterpriseMainCache : null;
+  }
+
+  function dispatchEnterpriseMainEvent(type, detail) {
+    try {
+      if (!window || typeof window.dispatchEvent !== 'function') return false;
+      let event;
+      if (typeof CustomEvent === 'function') {
+        event = new CustomEvent(type, { detail });
+      } else if (typeof Event === 'function') {
+        event = new Event(type);
+        event.detail = detail;
+      } else {
+        return false;
+      }
+      window.dispatchEvent(event);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Gemini Enterprise answer data carries internal [[name:...]] markers
+  // (e.g. [[section:...]] headings the page renders as section headers,
+  // citations) that must not reach the harness as text. Strip them
+  // outside fenced code blocks only: fence contents such as tool_call
+  // JSON must stay byte-exact. Marker-only lines are dropped, runs of
+  // blank lines outside fences collapse to one blank line, and the
+  // result is trimmed.
+  function stripEnterpriseInternalMarkers(text) {
+    const markerRe = /\[\[[A-Za-z0-9_][A-Za-z0-9_.\-/]*(?::[^\]\n]*?)?\]\]/;
+    const markerWithSpacesRe = /[ \t]*\[\[[A-Za-z0-9_][A-Za-z0-9_.\-/]*(?::[^\]\n]*?)?\]\][ \t]*/g;
+    const fenceRe = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+    let fence = null;
+    const out = [];
+    let blankRun = 0;
+    for (const rawLine of String(text || '').split('\n')) {
+      const fenceMatch = rawLine.match(fenceRe);
+      if (fence) {
+        out.push(rawLine);
+        blankRun = 0;
+        if (
+          fenceMatch &&
+          fenceMatch[1].charAt(0) === fence.char &&
+          fenceMatch[1].length >= fence.length &&
+          fenceMatch[2].trim() === ''
+        ) {
+          fence = null;
+        }
+        continue;
+      }
+      if (fenceMatch) {
+        fence = { char: fenceMatch[1].charAt(0), length: fenceMatch[1].length };
+        out.push(rawLine);
+        blankRun = 0;
+        continue;
+      }
+      const hadMarker = markerRe.test(rawLine);
+      const cleaned = rawLine.replace(markerWithSpacesRe, (match, offset, whole) => {
+        const before = offset > 0 ? whole.charAt(offset - 1) : '';
+        const afterIndex = offset + match.length;
+        const after = afterIndex < whole.length ? whole.charAt(afterIndex) : '';
+        if (before && !/\s/.test(before) && after && !/\s/.test(after) && /[ \t]/.test(match)) return ' ';
+        return '';
+      });
+      if (!cleaned.trim()) {
+        if (hadMarker) continue;
+        blankRun++;
+        if (blankRun > 1) continue;
+        out.push('');
+        continue;
+      }
+      blankRun = 0;
+      out.push(cleaned);
+    }
+    return out.join('\n').trim();
+  }
+
+  function normalizeEnterpriseMainAnswer(detail) {
+    return {
+      found: Boolean(detail.found),
+      turnId: detail.turnId === null || detail.turnId === undefined ? null : String(detail.turnId),
+      state: typeof detail.state === 'string' ? detail.state : null,
+      isPartial: Boolean(detail.isPartial),
+      hasError: Boolean(detail.hasError),
+      hasAnswerData:
+        detail.hasAnswerData === null || detail.hasAnswerData === undefined
+          ? Boolean(detail.found && typeof detail.state === 'string')
+          : Boolean(detail.hasAnswerData),
+      text: stripEnterpriseInternalMarkers(typeof detail.text === 'string' ? detail.text : ''),
+      summaryCount:
+        typeof detail.summaryCount === 'number' && Number.isFinite(detail.summaryCount) ? detail.summaryCount : null
+    };
+  }
+
+  function onEnterpriseMainReady(event) {
+    try {
+      const detail = event && event.detail ? event.detail : null;
+      const channelId = detail && typeof detail.channelId === 'string' ? detail.channelId : '';
+      if (!channelId) return;
+      enterpriseMainChannelId = channelId;
+      enterpriseMainUnavailable = false;
+      for (const waiter of [...enterpriseMainChannelWaiters]) {
+        try {
+          waiter();
+        } catch {}
+      }
+    } catch {}
+  }
+
+  function onEnterpriseMainResponse(event) {
+    try {
+      const detail = event && event.detail ? event.detail : null;
+      if (!detail || typeof detail !== 'object') return;
+      if (enterpriseMainChannelId && detail.channelId !== enterpriseMainChannelId) return;
+      if (!enterpriseMainPending || detail.requestId !== enterpriseMainPending.requestId) return;
+      const payload = normalizeEnterpriseMainAnswer(detail);
+      const pending = enterpriseMainPending;
+      enterpriseMainPending = null;
+      enterpriseMainCache = payload;
+      enterpriseMainCacheAt = Date.now();
+      pending.resolve(payload);
+    } catch {}
+  }
+
+  function waitForEnterpriseMainChannel(timeoutMs) {
+    return new Promise((resolve) => {
+      if (enterpriseMainChannelId) {
+        resolve(true);
+        return;
+      }
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        enterpriseMainChannelWaiters.delete(onReady);
+        resolve(ok);
+      };
+      const onReady = () => finish(true);
+      enterpriseMainChannelWaiters.add(onReady);
+      const dispatched = dispatchEnterpriseMainEvent(ENTERPRISE_MAIN_PROBE_EVENT, { source: 'gemini-bridge-content' });
+      if (!dispatched) {
+        finish(false);
+        return;
+      }
+      if (done) return;
+      bridgeSleep(timeoutMs).then(() => finish(Boolean(enterpriseMainChannelId)));
+    });
+  }
+
+  function requestEnterpriseMainAnswerOnce(timeoutMs) {
+    return new Promise((resolve) => {
+      if (!enterpriseMainChannelId) {
+        resolve(null);
+        return;
+      }
+      let done = false;
+      const finish = (payload) => {
+        if (done) return;
+        done = true;
+        if (enterpriseMainPending && enterpriseMainPending.requestId === requestId) enterpriseMainPending = null;
+        resolve(payload);
+      };
+      const requestId = `req-${Date.now()}-${++enterpriseMainSeq}-${Math.random().toString(36).slice(2, 10)}`;
+      enterpriseMainPending = { requestId, resolve: finish };
+      const dispatched = dispatchEnterpriseMainEvent(ENTERPRISE_MAIN_REQUEST_EVENT, {
+        channelId: enterpriseMainChannelId,
+        requestId,
+        action: 'getLatestAnswer',
+        source: 'gemini-bridge-content'
+      });
+      if (!dispatched) {
+        finish(null);
+        return;
+      }
+      if (done) return;
+      bridgeSleep(timeoutMs).then(() => finish(null));
+    });
+  }
+
+  // One main-world fetch at a time. Resolves the fresh answer payload
+  // (found:false included - the script answered, there is just no turn
+  // yet), or null when the script does not answer. Null marks the
+  // channel unavailable - and clears the cache - until the main-world
+  // script announces itself again, so DOM-fallback checks stay fast.
+  function requestEnterpriseMainAnswer() {
+    if (platform !== 'Gemini Enterprise') return Promise.resolve(null);
+    if (enterpriseMainInFlight) return enterpriseMainInFlight;
+    if (enterpriseMainUnavailable) return Promise.resolve(null);
+
+    const promise = (async () => {
+      if (!enterpriseMainChannelId) {
+        const gotChannel = await waitForEnterpriseMainChannel(ENTERPRISE_MAIN_TIMEOUT_MS);
+        if (!gotChannel) {
+          enterpriseMainUnavailable = true;
+          enterpriseMainCache = null;
+          return null;
+        }
+      }
+      const payload = await requestEnterpriseMainAnswerOnce(ENTERPRISE_MAIN_TIMEOUT_MS);
+      if (!payload) {
+        enterpriseMainUnavailable = true;
+        enterpriseMainChannelId = null;
+        enterpriseMainCache = null;
+        return null;
+      }
+      return payload;
+    })();
+    enterpriseMainInFlight = promise;
+    const clearInFlight = () => {
+      if (enterpriseMainInFlight === promise) enterpriseMainInFlight = null;
+    };
+    promise.then(clearInFlight, clearInFlight);
+    return promise;
+  }
+
+  function initEnterpriseMainClient() {
+    if (platform !== 'Gemini Enterprise' || enterpriseMainListenersRegistered) return;
+    try {
+      if (!window || typeof window.addEventListener !== 'function') return;
+      window.addEventListener(ENTERPRISE_MAIN_READY_EVENT, onEnterpriseMainReady);
+      window.addEventListener(ENTERPRISE_MAIN_RESPONSE_EVENT, onEnterpriseMainResponse);
+      enterpriseMainListenersRegistered = true;
+      // First contact: if enterprise-main.js loaded before us it answers
+      // this probe synchronously with its channel id. If it loads after
+      // us, its own ready announcement reaches the listeners above (and
+      // the first requestEnterpriseMainAnswer() probes again anyway).
+      dispatchEnterpriseMainEvent(ENTERPRISE_MAIN_PROBE_EVENT, { source: 'gemini-bridge-content' });
+    } catch {}
+  }
+
+  function teardownEnterpriseMainClient() {
+    try {
+      if (enterpriseMainListenersRegistered && window && typeof window.removeEventListener === 'function') {
+        window.removeEventListener(ENTERPRISE_MAIN_READY_EVENT, onEnterpriseMainReady);
+        window.removeEventListener(ENTERPRISE_MAIN_RESPONSE_EVENT, onEnterpriseMainResponse);
+      }
+    } catch {}
+    enterpriseMainListenersRegistered = false;
+    enterpriseMainPending = null;
+    enterpriseMainChannelId = null;
+    enterpriseMainCache = null;
+    enterpriseMainChannelWaiters.clear();
+  }
+
+  initEnterpriseMainClient();
+
+  function tabFocused() {
+    try {
+      if (typeof document.hasFocus === 'function') return document.hasFocus();
+      return document.visibilityState === 'visible';
+    } catch {
+      return false;
+    }
+  }
+
+  function visibilityFields() {
+    let visibilityState = null;
+    try {
+      visibilityState = document.visibilityState || null;
+    } catch {}
+    return { visibilityState, focused: tabFocused() };
+  }
+
+  function getSearchRoots(root = document) {
+    const roots = [];
+    const queue = [root];
+    while (queue.length > 0) {
+      const scope = queue.shift();
+      if (!scope || typeof scope.querySelectorAll !== 'function') continue;
+      roots.push(scope);
+      const walkerRoot = scope === document ? document.documentElement || document : scope;
+      if (!walkerRoot || typeof walkerRoot.querySelectorAll !== 'function') continue;
+      const elements = walkerRoot.querySelectorAll('*');
+      for (let i = 0; i < elements.length; i++) {
+        if (elements[i].shadowRoot) {
+          queue.push(elements[i].shadowRoot);
+        }
+      }
+    }
+    return roots;
+  }
+
+  function queryAllDeep(selector, root = document) {
+    const results = [];
+    const seen = new Set();
+    for (const scope of getSearchRoots(root)) {
+      try {
+        for (const el of scope.querySelectorAll(selector)) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+        }
+      } catch {}
+    }
+    return results;
+  }
+
+  function queryDeep(selector, root = document) {
+    if (root && typeof root.querySelector === 'function') {
+      try {
+        const direct = root.querySelector(selector);
+        if (direct) return direct;
+      } catch {}
+    }
+    for (const scope of getSearchRoots(root)) {
+      if (scope === root) continue;
+      try {
+        const match = scope.querySelector(selector);
+        if (match) return match;
+      } catch {}
+    }
+    return null;
+  }
+
+  function domQuery(selector, root = document) {
+    return useDeepDom ? queryDeep(selector, root) : root.querySelector(selector);
+  }
+
+  function domQueryAll(selector, root = document) {
+    return useDeepDom ? queryAllDeep(selector, root) : Array.from(root.querySelectorAll(selector));
+  }
 
   // 1b. Session detection: the tab runs inside the real Chrome profile, so it
   // answers with whatever account is signed in there. We only report the
@@ -47,6 +468,23 @@
           return { signedIn: true, account: raw ? maskAccount(raw) : null };
         }
 
+        return { signedIn: null, account: null };
+      }
+
+      if (isGeminiEnterpriseHost(host)) {
+        if (queryDeep('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"]')) {
+          return { signedIn: false, account: null };
+        }
+        const accountEl = queryDeep(
+          'a[href*="SignOutOptions"], button[aria-label*="Google Account" i], button[aria-label*="บัญชี Google" i]'
+        );
+        if (accountEl) {
+          const raw = accountEl.getAttribute('aria-label') || '';
+          return { signedIn: true, account: raw ? maskAccount(raw) : null };
+        }
+        if (currentAdapter && currentAdapter.findInputBox()) {
+          return { signedIn: true, account: null };
+        }
         return { signedIn: null, account: null };
       }
 
@@ -96,17 +534,195 @@
     return (el.innerText || el.textContent || '').trim();
   }
 
+  function isElementDisabled(el) {
+    if (!el) return true;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return true;
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    const host = root && root.host ? root.host : null;
+    if (host && (host.disabled || host.getAttribute('aria-disabled') === 'true')) return true;
+    return false;
+  }
+
   function isVisible(el) {
     if (!el) return false;
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (isElementDisabled(el)) return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
 
-  function firstVisible(selectors) {
+  function firstVisible(selectors, predicate = null) {
     for (const sel of selectors) {
       for (const el of document.querySelectorAll(sel)) {
-        if (isVisible(el)) return el;
+        if (isVisible(el) && (!predicate || predicate(el))) return el;
+      }
+    }
+    return null;
+  }
+
+  function firstVisibleDeep(selectors, root = document, predicate = null) {
+    const scopes = getSearchRoots(root);
+    for (const sel of selectors) {
+      for (const scope of scopes) {
+        try {
+          for (const el of scope.querySelectorAll(sel)) {
+            if (isVisible(el) && (!predicate || predicate(el))) return el;
+          }
+        } catch {}
+      }
+    }
+    return null;
+  }
+
+  function ariaLabelText(el) {
+    try {
+      return ((el && el.getAttribute && el.getAttribute('aria-label')) || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  // Enterprise renders the whole submitted prompt as some element's
+  // aria-label while submitting. A prompt that mentions "stop", "send" or
+  // "new chat" must never be mistaken for that control, so a control label
+  // only counts when it is short.
+  function hasShortAriaLabel(el, maxLength = 30) {
+    return ariaLabelText(el).length <= maxLength;
+  }
+
+  const STOP_LABEL_RE = /^(stop|stop generating|stop response|cancel|หยุด)/i;
+
+  // The real stop control says exactly "Stop" (or a short variant). Elements
+  // matched by class/icon selectors may carry no aria-label at all; those
+  // still count, but a present label must be short and stop-like.
+  function isRealStopButton(el) {
+    if (!el || !isVisible(el)) return false;
+    if (isInQuestionBlock(el)) return false;
+    const label = ariaLabelText(el);
+    if (!label) return true;
+    return label.length <= 30 && STOP_LABEL_RE.test(label);
+  }
+
+  function isUsableControlButton(el) {
+    return hasShortAriaLabel(el) && !isInQuestionBlock(el);
+  }
+
+  // Parent that crosses shadow boundaries (mock and real DOMs differ here:
+  // shadow children have parentElement === null, so also look at parentNode / host).
+  function deepParent(el) {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    const pn = el.parentNode;
+    if (pn && pn.nodeType === 1) return pn;
+    if (pn && pn.host) return pn.host;
+    const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
+    if (rootNode && rootNode.host) return rootNode.host;
+    return null;
+  }
+
+  function isInQuestionBlock(el) {
+    let cur = el;
+    for (let depth = 0; cur && depth < 12; depth++) {
+      const cls = typeof cur.className === 'string' ? cur.className : '';
+      if ((' ' + cls + ' ').includes(' question-block ')) return true;
+      if (cur.classList && typeof cur.classList.contains === 'function' && cur.classList.contains('question-block')) return true;
+      cur = deepParent(cur);
+    }
+    return false;
+  }
+
+  // A ucs-response-markdown part only counts as answer text when none of its
+  // ancestors (up to the enclosing ucs-summary) is a thinking/activity/
+  // suggestions/footer/attachment/question region.
+  const ANSWER_EXCLUDED_TAGS = new Set([
+    'UCS-ANSWER-FOOTER',
+    'UCS-SUMMARY-ATTACHMENTS',
+    'UCS-ACTIVITY-TIMELINE',
+    'UCS-THINKING',
+    'UCS-REASONING',
+    'UCS-THOUGHTS',
+    'MODEL-THOUGHTS'
+  ]);
+  const ANSWER_EXCLUDED_CLASSES = ['thinking-group', 'suggestions-wrapper', 'answer-footer', 'summary-attachments', 'question-block'];
+
+  function isExcludedAnswerPart(el, boundary) {
+    let cur = el;
+    for (let depth = 0; cur && depth < 16; depth++) {
+      const tag = cur.tagName ? String(cur.tagName).toUpperCase() : '';
+      if (ANSWER_EXCLUDED_TAGS.has(tag)) return true;
+      const cls = typeof cur.className === 'string' ? cur.className : '';
+      if (ANSWER_EXCLUDED_CLASSES.some((c) => (' ' + cls + ' ').includes(' ' + c + ' '))) return true;
+      if (cur === boundary) break;
+      cur = deepParent(cur);
+    }
+    return false;
+  }
+
+  function isDescendantOf(el, ancestor) {
+    let cur = deepParent(el);
+    for (let depth = 0; cur && depth < 16; depth++) {
+      if (cur === ancestor) return true;
+      cur = deepParent(cur);
+    }
+    return false;
+  }
+
+  // Standalone lines that are chrome around an Enterprise answer, not the
+  // answer: per-part "Gemini replied" headers, icon ligature words the
+  // innerText fallback leaves behind, and link accessibility labels.
+  const ENTERPRISE_ICON_LIGATURE_LINES = new Set([
+    'keyboard_arrow_up',
+    'keyboard_arrow_down',
+    'arrow_circle_down',
+    'arrow_circle_up',
+    'arrow_upward',
+    'arrow_downward',
+    'content_copy',
+    'copy',
+    'thumb_up',
+    'thumb_down',
+    'open_in_new',
+    'more_vert',
+    'more_horiz',
+    'ios_share',
+    'download'
+  ]);
+
+  function cleanEnterpriseReplyText(text) {
+    return String(text || '')
+      .split('\n')
+      .filter((line) => {
+        const t = line.trim();
+        if (!t) return true;
+        if (/^\(?opens in a new tab\)?$/i.test(t)) return false;
+        if (/^gemini replied[:\s]*$/i.test(t)) return false;
+        if (ENTERPRISE_ICON_LIGATURE_LINES.has(t.toLowerCase())) return false;
+        return true;
+      })
+      .join('\n')
+      .trim();
+  }
+
+  // Enterprise shares the send-button class with the microphone button; never send via the mic.
+  function isMicrophoneButton(el) {
+    if (!el) return false;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (cls.split(/\s+/).includes('microphone')) return true;
+    if (el.classList && typeof el.classList.contains === 'function' && el.classList.contains('microphone')) return true;
+    const aria = ((el.getAttribute && el.getAttribute('aria-label')) || '').toLowerCase();
+    return aria.includes('microphone');
+  }
+
+  function findVisibleButtonByIconText(iconNames, root = document) {
+    const names = new Set(iconNames.map((n) => n.toLowerCase()));
+    const buttons = queryAllDeep('button, md-icon-button, md-filled-icon-button, md-filled-button, [role="button"]', root);
+    for (const btn of buttons) {
+      if (!isVisible(btn)) continue;
+      const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+      if (aria.includes('feedback') || aria.includes('ความคิดเห็น')) continue;
+      const icons = queryAllDeep('md-icon, mat-icon, span.google-symbols, span.material-symbols-outlined, span.material-icons', btn.shadowRoot || btn);
+      for (const icon of icons) {
+        const iconText = (icon.getAttribute('fonticon') || icon.getAttribute('data-mat-icon-name') || icon.textContent || '').trim().toLowerCase();
+        if (names.has(iconText)) return btn;
       }
     }
     return null;
@@ -276,6 +892,317 @@
       }
     },
 
+    'Gemini Enterprise': {
+      getModelName() {
+        const notAModel = /^(switch|select|choose|menu|settings|การตั้งค่า|sign in|images|library|new chat|help|feedback|upgrade|account|search|apps|tools|แชทใหม่)/i;
+        // Authoritative source: the option holding md-icon.model-selected-icon
+        // inside ucs-model-selector's shadow root. Scanning all options would
+        // misreport an unselected model (e.g. Hydrogen while "Auto" is selected).
+        const cleanLabel = (text) => {
+          const lines = String(text || '')
+            .split('\n')
+            .map((l) => l.replace(/\bcheck\b/gi, ' ').replace(/\s+/g, ' ').trim())
+            .map((l) => (/check$/i.test(l) && l.length > 5 ? l.slice(0, -5).trim() : l))
+            .filter(Boolean);
+          return lines[0] || '';
+        };
+        for (const selectorEl of queryAllDeep('ucs-model-selector')) {
+          const scope = selectorEl.shadowRoot || selectorEl;
+          const icons = queryAllDeep('md-icon.model-selected-icon', scope);
+          if (!icons.length) continue;
+          for (const icon of icons) {
+            let cur = icon;
+            for (let depth = 0; cur && depth < 8; depth++) {
+              const label = cleanLabel(cur.innerText || cur.textContent || '');
+              if (label && label.length < 48 && !notAModel.test(label)) {
+                return /^auto$/i.test(label) ? 'Gemini Enterprise (Auto)' : label;
+              }
+              cur = deepParent(cur);
+            }
+          }
+          // A selected marker exists but its label did not parse: do not guess
+          // from the other (unselected) options in the list.
+          return 'Gemini Enterprise';
+        }
+        const modelSelectors = [
+          '[data-test-id*="model" i]',
+          '[data-testid*="model" i]',
+          'button[aria-label*="model" i]',
+          'button[aria-label*="โมเดล" i]',
+          'ucs-model-picker',
+          'md-outlined-select[aria-label*="model" i]',
+          'md-filled-select[aria-label*="model" i]',
+          'select[aria-label*="model" i]',
+          '.model-pill',
+          'span.model-title'
+        ];
+        for (const sel of modelSelectors) {
+          for (const el of queryAllDeep(sel)) {
+            const rawText = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+            if (!rawText) continue;
+            if (/hydrogen\s*(low|medium|high)/i.test(rawText)) {
+              const m = rawText.match(/hydrogen\s*(low|medium|high)/i);
+              return `Hydrogen ${m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase()}`;
+            }
+            if (/hydrogen|ไฮโดรเจน/i.test(rawText)) return 'Gemini 4 Hydrogen';
+            if (/argon|อาร์กอน/i.test(rawText)) return 'Gemini 4 Argon';
+            const firstLine = rawText.split('\n')[0].trim();
+            if (firstLine && firstLine.length < 48 && !notAModel.test(firstLine)) {
+              return firstLine;
+            }
+          }
+        }
+        return 'Gemini Enterprise';
+      },
+      findInputBox() {
+        return firstVisibleDeep([
+          'rich-textarea div[role="textbox"]',
+          'rich-textarea [contenteditable="true"]',
+          '.ql-editor[contenteditable="true"]',
+          'div.ProseMirror[contenteditable="true"]',
+          'div[role="textbox"][contenteditable="true"]',
+          'div[contenteditable="true"][aria-label]',
+          'textarea[aria-label*="Ask" i]',
+          'textarea[aria-label*="Search" i]',
+          'textarea[aria-label*="Prompt" i]',
+          'textarea[aria-label*="Message" i]',
+          'textarea[aria-label*="ถาม" i]',
+          'textarea[aria-label*="ค้นหา" i]',
+          'textarea[placeholder]',
+          'textarea',
+          'div[contenteditable="true"]',
+          'input[type="search"]',
+          'input[type="text"][role="combobox"]',
+          'input[type="text"][aria-label*="Ask" i]',
+          'input[type="text"][aria-label*="Search" i]'
+        ]);
+      },
+      findSendButton() {
+        // The microphone (md-icon-button.send-button.microphone, aria "Use
+        // microphone") shares the send-button class; it must never be picked.
+        const selectors = [
+          '.send-button-container button',
+          'button.send-button',
+          'button[data-test-id*="send" i]',
+          'button[data-testid*="send" i]',
+          'button[data-test-id*="submit" i]',
+          'button[data-testid*="submit" i]',
+          'md-icon-button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
+          'md-filled-icon-button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
+          'md-icon-button[aria-label*="Submit" i]:not([aria-label*="feedback" i])',
+          'md-filled-icon-button[aria-label*="Submit" i]:not([aria-label*="feedback" i])',
+          'button:has(mat-icon[fonticon="send"])',
+          'button:has(mat-icon[data-mat-icon-name="send"])',
+          'button:has(mat-icon[fonticon="arrow_upward"])',
+          'button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
+          'button[aria-label*="Submit" i]:not([aria-label*="feedback" i])',
+          'button[aria-label*="Ask" i]:not([aria-label*="feedback" i])',
+          'button[aria-label*="ส่ง" i]:not([aria-label*="ความคิดเห็น" i])',
+          'div[role="button"][aria-label*="Send" i]:not([aria-label*="feedback" i])',
+          'div[role="button"][aria-label*="ส่ง" i]:not([aria-label*="ความคิดเห็น" i])',
+          'button[type="submit"]'
+        ];
+        const scopes = getSearchRoots(document);
+        for (const sel of selectors) {
+          for (const scope of scopes) {
+            try {
+              for (const el of scope.querySelectorAll(sel)) {
+                if (isVisible(el) && !isMicrophoneButton(el) && isUsableControlButton(el)) return el;
+              }
+            } catch {}
+          }
+        }
+        const byIcon = findVisibleButtonByIconText(['send', 'arrow_upward']);
+        return byIcon && !isMicrophoneButton(byIcon) && isUsableControlButton(byIcon) ? byIcon : null;
+      },
+      findStopButton() {
+        const bySelector = firstVisibleDeep(
+          [
+            'button[aria-label*="Stop" i]',
+            'button[aria-label*="Cancel" i]',
+            'button[aria-label*="หยุด" i]',
+            'md-icon-button[aria-label*="Stop" i]',
+            'md-filled-icon-button[aria-label*="Stop" i]',
+            'button[data-test-id*="stop" i]',
+            'button[data-testid*="stop" i]',
+            'button.stop-button',
+            '.stop-button-container button',
+            'button:has(mat-icon[fonticon="stop"])',
+            'button:has(mat-icon[fonticon="stop_circle"])',
+            'button:has(mat-icon[data-mat-icon-name="stop"])'
+          ],
+          document,
+          (el) => isRealStopButton(el)
+        );
+        if (bySelector) return bySelector;
+        const byIcon = findVisibleButtonByIconText(['stop', 'stop_circle']);
+        return byIcon && isRealStopButton(byIcon) ? byIcon : null;
+      },
+      getResponseNodes() {
+        // Real Enterprise shape: one ucs-summary per model turn inside
+        // ucs-results > ucs-conversation > div.turn. Question blocks are not answers.
+        const summaries = queryAllDeep('ucs-summary').filter((el) => !isInQuestionBlock(el));
+        if (summaries.length > 0) return summaries;
+
+        const isUserNode = (el) => {
+          const author = (el.getAttribute('data-message-author-role') || el.getAttribute('data-author') || '').toLowerCase();
+          return author === 'user' || el.hasAttribute('is-user');
+        };
+        const isThoughtNode = (el) => {
+          let cur = el;
+          while (cur) {
+            const tag = cur.tagName ? cur.tagName.toLowerCase() : '';
+            if (tag === 'model-thoughts' || tag === 'ucs-thinking' || tag === 'ucs-reasoning' || tag === 'ucs-thoughts') return true;
+            const cls = typeof cur.className === 'string' ? cur.className : '';
+            if (cur.classList && cur.classList.contains('thoughts-container')) return true;
+            if ((' ' + cls + ' ').includes(' thoughts-container ') || (' ' + cls + ' ').includes(' thinking-group ')) return true;
+            cur = deepParent(cur);
+          }
+          return false;
+        };
+        const filterTopLevel = (nodes) => {
+          const set = new Set(nodes);
+          return nodes.filter((node) => {
+            if (isUserNode(node) || isThoughtNode(node) || isInQuestionBlock(node)) return false;
+            let cur = deepParent(node);
+            while (cur) {
+              if (set.has(cur)) return false;
+              cur = deepParent(cur);
+            }
+            return true;
+          });
+        };
+
+        const primary = filterTopLevel(
+          queryAllDeep(
+            'model-response, ucs-assistant-message, ucs-model-response, ucs-answer, ucs-generative-answer, ucs-summary, [data-message-author-role="assistant"], [data-message-author-role="model"], [data-test-id*="model-response" i], [data-testid*="model-response" i]'
+          )
+        );
+        if (primary.length > 0) return primary;
+
+        const secondary = filterTopLevel(
+          queryAllDeep(
+            'ucs-conversation-turn, model-turn, .model-response-text, message-content, [data-test-id*="assistant" i], [data-testid*="assistant" i], .assistant-message'
+          )
+        );
+        if (secondary.length > 0) return secondary;
+
+        return filterTopLevel(queryAllDeep('ucs-markdown, .markdown'));
+      },
+      // Last main-world answer fetched by refreshMainWorldAnswer(), or
+      // null. Sync readers below prefer it when it holds a turn: its
+      // text is the page's raw markdown (tool_call fences exact), even
+      // while the animated DOM still shows a truncated answer.
+      getMainWorldAnswer() {
+        return freshEnterpriseMainCache();
+      },
+      async refreshMainWorldAnswer() {
+        return requestEnterpriseMainAnswer();
+      },
+      getLatestResponseText() {
+        const main = freshEnterpriseMainCache();
+        if (main && main.found && typeof main.text === 'string') return main.text;
+        return this.getLatestResponseTextDom();
+      },
+      getLatestResponseTextDom() {
+        const responses = this.getResponseNodes();
+        if (responses.length === 0) return '';
+        const last = responses[responses.length - 1];
+        // Only the answer lives in ucs-response-markdown (fallback streamer,
+        // then the rendered document). The same ucs-summary also carries
+        // details.thinking-group, ucs-activity-timeline, .suggestions-wrapper,
+        // ucs-answer-footer and ucs-summary-attachments, which are not the answer.
+        const scope = last.shadowRoot || last;
+        // One ucs-summary can hold several answer parts, each with its own
+        // "Gemini replied" header and ucs-response-markdown (e.g. a text
+        // preamble followed by a tool_call code block). Join them all, in
+        // document order, rather than settling on the first part.
+        const parts = queryAllDeep('ucs-response-markdown', scope).filter(
+          (el) => !isExcludedAnswerPart(el, last)
+        );
+        const topLevelParts = parts.filter((el) => !parts.some((other) => other !== el && isDescendantOf(el, other)));
+        if (topLevelParts.length > 0) {
+          return topLevelParts
+            .map((part) => cleanEnterpriseReplyText(readReply(part)))
+            .filter(Boolean)
+            .join('\n\n');
+        }
+        const body = queryDeep('ucs-text-streamer', scope) || queryDeep('.markdown-document', scope);
+        if (!body || isExcludedAnswerPart(body, last) || isInQuestionBlock(body)) return '';
+        return cleanEnterpriseReplyText(readReply(body));
+      },
+      getResponseCount() {
+        const main = freshEnterpriseMainCache();
+        if (main && main.found && typeof main.summaryCount === 'number') return main.summaryCount;
+        return this.getResponseCountDom();
+      },
+      getResponseCountDom() {
+        return this.getResponseNodes().length;
+      },
+      // With main-world data the answer itself says when it is done:
+      // state SUCCEEDED and no longer partial. Error states are
+      // terminal too - monitorResponse turns them into an error result
+      // instead of a reply. Completion no longer depends on the
+      // footer, the streamer animation, or the stop button. The
+      // footer/stop-button check below is only the fallback for when
+      // the main-world script does not answer.
+      isResponseComplete() {
+        const main = freshEnterpriseMainCache();
+        if (main && main.found && main.hasAnswerData) {
+          return main.state === 'SUCCEEDED' && !main.isPartial && !main.hasError;
+        }
+        return this.isResponseCompleteDom();
+      },
+      // Enterprise renders ucs-answer-footer (feedback buttons, "Download
+      // chat as PDF", "Show diagnostic info") only once the whole answer,
+      // all parts included, is finished. No footer + a real stop button
+      // means generation is still in flight.
+      isResponseCompleteDom() {
+        if (this.findStopButton()) return false;
+        const responses = this.getResponseNodes();
+        if (responses.length === 0) return false;
+        const last = responses[responses.length - 1];
+        const scope = last.shadowRoot || last;
+        return Boolean(queryDeep('ucs-answer-footer', scope));
+      },
+      findNewChatButton() {
+        return firstVisibleDeep(
+          [
+            'side-nav-action-button[data-test-id="new-chat-button"] button',
+            '[data-test-id="new-chat-button"] button',
+            'button[data-test-id="new-chat-button"]',
+            'button[data-testid="new-chat-button"]',
+            'a[data-test-id="new-chat-button"]',
+            'a[data-testid="new-chat-button"]',
+            'ucs-new-chat-button button',
+            'ucs-new-session-button button',
+            'button[aria-label*="New chat" i]',
+            'a[aria-label*="New chat" i]',
+            'button[aria-label*="New conversation" i]',
+            'button[aria-label*="New search" i]',
+            'button[aria-label*="Start new" i]',
+            'md-icon-button[aria-label*="New chat" i]',
+            'md-filled-button[aria-label*="New chat" i]',
+            'md-outlined-button[aria-label*="New chat" i]',
+            'button[aria-label*="แชทใหม่" i]',
+            'a[aria-label*="แชทใหม่" i]'
+          ],
+          document,
+          (el) => isUsableControlButton(el)
+        );
+      },
+      newChatUrl() {
+        const homeCid = location.pathname.match(/^((?:\/u\/\d+)?(?:\/(?:global|us|eu))?\/home\/cid\/[^/]+)/);
+        if (homeCid) return `${location.origin}${homeCid[1]}`;
+        const account = (location.pathname.match(/^\/u\/\d+/) || [''])[0];
+        return `${location.origin}${account || ''}/`;
+      },
+      isConversationPath(path) {
+        if (/^(?:\/u\/\d+)?(?:\/(?:global|us|eu))?\/home\/cid\/[^/]+\/[^/]+/.test(path)) return true;
+        return /^\/(?:c|chat|session|conversation|search)\/[\w-]+/.test(path);
+      }
+    },
+
     ChatGPT: {
       getModelName() {
         const modelBtn =
@@ -423,7 +1350,9 @@
   badge.style.boxShadow = '0 4px 16px rgba(0, 0, 0, 0.35)';
   badge.style.border = '1px solid rgba(255, 255, 255, 0.15)';
   badge.style.userSelect = 'none';
-  badge.style.transition = 'all 0.2s ease-in-out';
+  badge.style.cursor = 'grab';
+  badge.style.transition = 'background-color 0.2s ease-in-out, box-shadow 0.2s ease-in-out';
+  badge.title = 'Drag to move';
 
   const dot = document.createElement('span');
   dot.style.width = '8px';
@@ -439,10 +1368,99 @@
   badge.appendChild(textLabel);
   document.body.appendChild(badge);
 
+  const BADGE_POS_KEY = 'gemini_agent_bridge_badge_pos';
+
+  function clampBadgePosition(left, top) {
+    const maxLeft = Math.max(0, window.innerWidth - badge.offsetWidth);
+    const maxTop = Math.max(0, window.innerHeight - badge.offsetHeight);
+    return {
+      left: Math.min(Math.max(0, left), maxLeft),
+      top: Math.min(Math.max(0, top), maxTop)
+    };
+  }
+
+  function applyBadgePosition(left, top) {
+    const clamped = clampBadgePosition(left, top);
+    badge.style.left = `${clamped.left}px`;
+    badge.style.top = `${clamped.top}px`;
+    badge.style.bottom = 'auto';
+    badge.style.right = 'auto';
+    return clamped;
+  }
+
+  try {
+    const savedPos = localStorage.getItem(BADGE_POS_KEY);
+    if (savedPos) {
+      const parsed = JSON.parse(savedPos);
+      if (typeof parsed?.left === 'number' && typeof parsed?.top === 'number') {
+        applyBadgePosition(parsed.left, parsed.top);
+      }
+    }
+  } catch (e) {
+    // Ignore invalid stored position
+  }
+
+  let isDragging = false;
+  let dragOffsetX = 0;
+  let dragOffsetY = 0;
+
+  badge.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const rect = badge.getBoundingClientRect();
+    applyBadgePosition(rect.left, rect.top);
+    dragOffsetX = e.clientX - rect.left;
+    dragOffsetY = e.clientY - rect.top;
+    isDragging = true;
+    badge.style.cursor = 'grabbing';
+    badge.style.transition = 'none';
+    e.preventDefault();
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!isDragging) return;
+    applyBadgePosition(e.clientX - dragOffsetX, e.clientY - dragOffsetY);
+  });
+
+  function stopDragging() {
+    if (!isDragging) return;
+    isDragging = false;
+    badge.style.cursor = 'grab';
+    badge.style.transition = 'background-color 0.2s ease-in-out, box-shadow 0.2s ease-in-out';
+    try {
+      const rect = badge.getBoundingClientRect();
+      localStorage.setItem(BADGE_POS_KEY, JSON.stringify({ left: rect.left, top: rect.top }));
+    } catch (e) {
+      // Ignore storage errors
+    }
+  }
+
+  window.addEventListener('pointerup', stopDragging);
+  window.addEventListener('pointercancel', stopDragging);
+  window.addEventListener('resize', () => {
+    if (badge.style.top && badge.style.top !== 'auto') {
+      const rect = badge.getBoundingClientRect();
+      applyBadgePosition(rect.left, rect.top);
+    }
+  });
+
+  // On Gemini Enterprise a page without the chat input (e.g. the Google 404
+  // page at the bare root) is not a chat page, however well the socket is doing.
+  function enterpriseChatReady() {
+    if (platform !== 'Gemini Enterprise') return true;
+    try {
+      return Boolean(currentAdapter.findInputBox());
+    } catch {
+      return false;
+    }
+  }
+
   function setStatus(status) {
     const activeModel = currentAdapter.getModelName();
     const modeLabel = safeModeActive ? 'Safe Mode' : 'Fast Mode';
-    if (status === 'connected' || status === 'ready') {
+    if ((status === 'connected' || status === 'ready') && !enterpriseChatReady()) {
+      dot.style.backgroundColor = '#f59e0b';
+      textLabel.textContent = 'Agent Bridge: Not ready — not a chat page. Open the /home/cid/... URL';
+    } else if (status === 'connected' || status === 'ready') {
       dot.style.backgroundColor = '#10b981';
       textLabel.textContent = `Agent Bridge: Ready [${platform}: ${activeModel} | ${modeLabel}]`;
     } else if (status === 'busy') {
@@ -602,65 +1620,83 @@
   }
 
   function hasAttachmentInDOM() {
-    return !!(
-      document.querySelector('uploader-file-preview') ||
-      document.querySelector('gem-attachment') ||
-      document.querySelector('gem-media-attachment') ||
-      document.querySelector('.attachment-preview-wrapper') ||
-      document.querySelector('.file-preview-chip') ||
-      document.querySelector('bard-attachment-card') ||
-      document.querySelector('[data-test-id*="attachment"]') ||
-      document.querySelector('[data-testid*="attachment"]') ||
-      document.querySelector('.attachment-card') ||
-      document.querySelector('.file-preview') ||
-      document.querySelector('[data-test-id*="file"]') ||
-      document.querySelector('mat-chip') ||
-      document.querySelector('button[aria-label*="Remove" i]') ||
-      document.querySelector('button[aria-label*="ลบ" i]') ||
-      document.querySelector('img[src*="blob:"]')
-    );
+    const selectors = [
+      'uploader-file-preview',
+      'gem-attachment',
+      'gem-media-attachment',
+      '.attachment-preview-wrapper',
+      '.file-preview-chip',
+      'bard-attachment-card',
+      '[data-test-id*="attachment"]',
+      '[data-testid*="attachment"]',
+      '.attachment-card',
+      '.file-preview',
+      '[data-test-id*="file"]',
+      'ucs-attachment',
+      'ucs-file-preview',
+      'mat-chip',
+      'md-input-chip',
+      'button[aria-label*="Remove" i]',
+      'button[aria-label*="ลบ" i]',
+      'img[src*="blob:"]'
+    ];
+    return selectors.some((sel) => Boolean(domQuery(sel)));
   }
 
   function isUploadInProgress() {
     const scope =
-      document.querySelector('input-container') ||
-      document.querySelector('.input-area-container') ||
-      document.querySelector('main') ||
+      domQuery('input-container') ||
+      domQuery('.input-area-container') ||
+      domQuery('ucs-search-bar') ||
+      domQuery('ucs-chat-input') ||
+      domQuery('main') ||
       document;
-    return !!(
-      scope.querySelector('.gem-attachment-loading-container') ||
-      scope.querySelector('.gem-attachment-content.loading') ||
-      scope.querySelector('uploader-file-preview mat-progress-bar') ||
-      scope.querySelector('uploader-file-preview [role="progressbar"]') ||
-      scope.querySelector('.attachment-preview-wrapper mat-progress-bar') ||
-      scope.querySelector('.attachment-preview-wrapper [role="progressbar"]') ||
-      scope.querySelector('.upload-progress') ||
-      scope.querySelector('[data-testid*="uploading"]')
-    );
+    const scopeRoot = scope.shadowRoot || scope;
+    const selectors = [
+      '.gem-attachment-loading-container',
+      '.gem-attachment-content.loading',
+      'uploader-file-preview mat-progress-bar',
+      'uploader-file-preview [role="progressbar"]',
+      '.attachment-preview-wrapper mat-progress-bar',
+      '.attachment-preview-wrapper [role="progressbar"]',
+      '.upload-progress',
+      '[data-testid*="uploading"]',
+      'md-linear-progress',
+      'md-circular-progress'
+    ];
+    return selectors.some((sel) => Boolean(domQuery(sel, scopeRoot)));
   }
 
   function findAttachButton() {
-    return (
-      document.querySelector('button:has(mat-icon[fonticon="plus"])') ||
-      document.querySelector('button:has(mat-icon[data-mat-icon-name="plus"])') ||
-      document.querySelector('gem-icon-button.gem-menu-button button') ||
-      document.querySelector('gem-icon-button.menu-button button') ||
-      document.querySelector('button[aria-label*="เครื่องมือ" i]') ||
-      document.querySelector('button[aria-label*="Upload" i]') ||
-      document.querySelector('button[aria-label*="tools" i]') ||
-      document.querySelector('button[aria-label*="Attach" i]') ||
-      document.querySelector('button[aria-label*="Add" i]') ||
-      document.querySelector('button[aria-label*="แนบ" i]') ||
-      document.querySelector('button[aria-label*="อัปโหลด" i]') ||
-      document.querySelector('button[aria-label*="เพิ่ม" i]') ||
-      document.querySelector('button[data-testid*="attach"]') ||
-      document.querySelector('button[data-test-id*="uploader"]') ||
-      document.querySelector('button:has(mat-icon[fonticon="add"])') ||
-      document.querySelector('button:has(mat-icon[fonticon="attach_file"])') ||
-      document.querySelector('button:has(mat-icon[fonticon="upload"])') ||
-      document.querySelector('button.file-uploader') ||
-      document.querySelector('bard-file-uploader button')
-    );
+    const selectors = [
+      'button:has(mat-icon[fonticon="plus"])',
+      'button:has(mat-icon[data-mat-icon-name="plus"])',
+      'gem-icon-button.gem-menu-button button',
+      'gem-icon-button.menu-button button',
+      'button[aria-label*="เครื่องมือ" i]',
+      'button[aria-label*="Upload" i]',
+      'button[aria-label*="tools" i]',
+      'button[aria-label*="Attach" i]',
+      'button[aria-label*="Add" i]',
+      'button[aria-label*="แนบ" i]',
+      'button[aria-label*="อัปโหลด" i]',
+      'button[aria-label*="เพิ่ม" i]',
+      'button[data-testid*="attach"]',
+      'button[data-test-id*="uploader"]',
+      'md-icon-button[aria-label*="Attach" i]',
+      'md-icon-button[aria-label*="Upload" i]',
+      'md-icon-button[aria-label*="Add" i]',
+      'button:has(mat-icon[fonticon="add"])',
+      'button:has(mat-icon[fonticon="attach_file"])',
+      'button:has(mat-icon[fonticon="upload"])',
+      'button.file-uploader',
+      'bard-file-uploader button'
+    ];
+    for (const sel of selectors) {
+      const el = domQuery(sel);
+      if (el) return el;
+    }
+    return useDeepDom ? findVisibleButtonByIconText(['attach_file', 'add', 'plus', 'upload', 'upload_file']) : null;
   }
 
   function pickBestFileInput(fileInputs, file) {
@@ -714,12 +1750,14 @@
   function dispatchDragAndDrop(file) {
     const targets = [
       currentAdapter.findInputBox(),
-      document.querySelector('rich-textarea'),
-      document.querySelector('bard-file-drop-target'),
-      document.querySelector('#prompt-textarea'),
-      document.querySelector('div[contenteditable="true"].ProseMirror'),
-      document.querySelector('form'),
-      document.querySelector('main'),
+      domQuery('rich-textarea'),
+      domQuery('ucs-search-bar'),
+      domQuery('ucs-chat-input'),
+      domQuery('bard-file-drop-target'),
+      domQuery('#prompt-textarea'),
+      domQuery('div[contenteditable="true"].ProseMirror'),
+      domQuery('form'),
+      domQuery('main'),
       document.body
     ].filter(Boolean);
 
@@ -754,14 +1792,14 @@
   }
 
   async function closeUploadMenuIfOpen() {
-    const menu = document.querySelector('.mat-mdc-menu-panel, [role="menu"], .cdk-overlay-pane');
+    const menu = domQuery('.mat-mdc-menu-panel, [role="menu"], .cdk-overlay-pane, md-menu[open]');
     if (menu) {
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-      const backdrop = document.querySelector('.cdk-overlay-backdrop');
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, composed: true }));
+      const backdrop = domQuery('.cdk-overlay-backdrop');
       if (backdrop) {
         try { backdrop.click(); } catch {}
       }
-      await new Promise((r) => setTimeout(r, 200));
+      await bridgeSleep(200);
     }
   }
 
@@ -779,25 +1817,26 @@
           socket.send(
             JSON.stringify({
               type: 'STATUS',
-              log: `Attaching file ${i + 1}/${filesList.length}: ${file.name} (${file.type}, ${file.size} bytes)...`
+              log: `Attaching file ${i + 1}/${filesList.length}: ${file.name} (${file.type}, ${file.size} bytes)...`,
+              ...visibilityFields()
             })
           );
         }
 
         // Method 1: Find or open native File Input
-        let fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+        let fileInputs = domQueryAll('input[type="file"]');
 
         if (fileInputs.length === 0) {
-          const menuOpen = document.querySelector('.mat-mdc-menu-panel, [role="menu"]');
+          const menuOpen = domQuery('.mat-mdc-menu-panel, [role="menu"], md-menu[open]');
           if (!menuOpen) {
             const attachBtn = findAttachButton();
             if (attachBtn) {
               attachBtn.click();
-              await new Promise((r) => setTimeout(r, 500));
-              fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+              await bridgeSleep(500);
+              fileInputs = domQueryAll('input[type="file"]');
             }
           } else {
-            fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+            fileInputs = domQueryAll('input[type="file"]');
           }
         }
 
@@ -814,48 +1853,49 @@
         await closeUploadMenuIfOpen();
 
         // Verification pause
-        await new Promise((r) => setTimeout(r, 800));
+        await bridgeSleep(800);
 
         // Method 2: Drag & drop fallback if not visible in DOM
         if (!hasAttachmentInDOM()) {
           dispatchDragAndDrop(file);
-          await new Promise((r) => setTimeout(r, 600));
+          await bridgeSleep(600);
         }
 
         // Method 3: Clipboard paste fallback for images
         if (!hasAttachmentInDOM() && file.type.startsWith('image/')) {
           dispatchClipboardPaste(file);
-          await new Promise((r) => setTimeout(r, 600));
+          await bridgeSleep(600);
         }
 
         // Method 4: Wait for upload progress to settle
         const uploadStart = Date.now();
         while (Date.now() - uploadStart < 25000) {
           if (hasAttachmentInDOM() && !isUploadInProgress()) {
-            await new Promise((r) => setTimeout(r, 500));
+            await bridgeSleep(500);
             break;
           }
-          await new Promise((r) => setTimeout(r, 300));
+          await bridgeSleep(300);
         }
 
         if (socket && socket.readyState === 1) {
           socket.send(
             JSON.stringify({
               type: 'STATUS',
-              log: `File ready: ${file.name} (${file.type}, ${file.size} bytes)`
+              log: `File ready: ${file.name} (${file.type}, ${file.size} bytes)`,
+              ...visibilityFields()
             })
           );
         }
       } catch (err) {
         console.error('[Agent Bridge] File attachment error:', err);
         if (socket && socket.readyState === 1) {
-          socket.send(JSON.stringify({ type: 'STATUS', log: `Failed to attach ${file.name}: ${err.message}` }));
+          socket.send(JSON.stringify({ type: 'STATUS', log: `Failed to attach ${file.name}: ${err.message}`, ...visibilityFields() }));
         }
       }
     }
 
     // Safety settle delay for input box
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    await bridgeSleep(800);
     return true;
   }
 
@@ -899,10 +1939,22 @@
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     input.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
 
-    if (input.tagName.toLowerCase() === 'textarea') {
-      input.value = text;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
+    const tagName = input.tagName.toLowerCase();
+    if (tagName === 'textarea' || tagName === 'input') {
+      const proto = tagName === 'input' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) {
+        try {
+          desc.set.call(input, text);
+        } catch {
+          input.value = text;
+        }
+      } else {
+        input.value = text;
+      }
+      input.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertText', data: text, bubbles: true, cancelable: true, composed: true }));
+      input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       return true;
     }
 
@@ -970,19 +2022,39 @@
     });
   }
 
+  // Tell the background worker a prompt is in flight so it relays BRIDGE_TICK
+  // messages (not throttled) to this possibly-hidden tab until we finish.
+  function signalPromptStart(id) {
+    promptSignalActive = true;
+    inFlightPromptId = id || null;
+    sendRuntimeMessage({ type: 'BRIDGE_PROMPT_START', id: inFlightPromptId }).catch(() => {});
+  }
+
+  function signalPromptFinish() {
+    if (!promptSignalActive) return;
+    promptSignalActive = false;
+    const id = inFlightPromptId;
+    inFlightPromptId = null;
+    sendRuntimeMessage({ type: 'BRIDGE_PROMPT_FINISH', id }).catch(() => {});
+  }
+
   function collectDiagnostics() {
     const input = currentAdapter.findInputBox();
     const sendBtn = currentAdapter.findSendButton();
     const stopBtn = currentAdapter.findStopButton();
-    const allSendMatches = Array.from(
-      document.querySelectorAll(
-        '.send-button-container button, button.send-button, button[data-test-id*="send"], button:has(mat-icon[fonticon="send"]), button:has(mat-icon[data-mat-icon-name="send"]), button[aria-label*="Send" i], button[aria-label*="ส่ง" i]'
-      )
+    const allSendMatches = domQueryAll(
+      '.send-button-container button, button.send-button, button[data-test-id*="send"], button[data-testid*="send"], md-icon-button[aria-label*="Send" i], md-filled-icon-button[aria-label*="Send" i], button:has(mat-icon[fonticon="send"]), button:has(mat-icon[data-mat-icon-name="send"]), button[aria-label*="Send" i], button[aria-label*="Submit" i], button[aria-label*="ส่ง" i]'
     ).map((b) => {
       const r = b.getBoundingClientRect();
       const cx = Math.round(r.left + r.width / 2);
       const cy = Math.round(r.top + r.height / 2);
-      const topEl = r.width > 0 && r.height > 0 ? document.elementFromPoint(cx, cy) : null;
+      const rootNode = typeof b.getRootNode === 'function' ? b.getRootNode() : document;
+      const topEl =
+        r.width > 0 && r.height > 0 && typeof rootNode.elementFromPoint === 'function'
+          ? rootNode.elementFromPoint(cx, cy)
+          : r.width > 0 && r.height > 0
+            ? document.elementFromPoint(cx, cy)
+            : null;
       return {
         tag: b.tagName,
         ariaLabel: b.getAttribute('aria-label'),
@@ -996,14 +2068,14 @@
         outerHTML: b.outerHTML.slice(0, 350)
       };
     });
-    const fileInputs = Array.from(document.querySelectorAll('input[type="file"]')).map((i) => ({
+    const fileInputs = domQueryAll('input[type="file"]').map((i) => ({
       accept: i.accept,
       multiple: i.multiple,
       id: i.id,
       className: i.className
     }));
     const attachBtn = findAttachButton();
-    const overlays = Array.from(document.querySelectorAll('.cdk-overlay-pane, .cdk-overlay-backdrop, [role="menu"], .mat-mdc-menu-panel')).map((o) => ({
+    const overlays = domQueryAll('.cdk-overlay-pane, .cdk-overlay-backdrop, [role="menu"], .mat-mdc-menu-panel, md-menu[open]').map((o) => ({
       tag: o.tagName,
       className: o.className,
       visible: o.offsetParent !== null
@@ -1042,15 +2114,16 @@
   async function submitPrompt(baselineText) {
     const logStatus = (msg) => {
       if (socket && socket.readyState === 1) {
-        socket.send(JSON.stringify({ type: 'STATUS', log: msg }));
+        socket.send(JSON.stringify({ type: 'STATUS', log: msg, ...visibilityFields() }));
       }
     };
 
     const didSubmissionStart = () => {
       if (currentAdapter.findStopButton()) return true;
       const curInput = currentAdapter.findInputBox();
+      const curTag = curInput ? curInput.tagName.toLowerCase() : '';
       const curText = curInput
-        ? (curInput.tagName.toLowerCase() === 'textarea' ? curInput.value : curInput.innerText || curInput.textContent || '').trim()
+        ? (curTag === 'textarea' || curTag === 'input' ? curInput.value : curInput.innerText || curInput.textContent || '').trim()
         : '';
       if (curText === '') return true;
       if (typeof baselineText === 'string') {
@@ -1067,11 +2140,11 @@
         const btn = currentAdapter.findSendButton();
         if (btn) {
           logStatus(`submitPrompt: sendBtn found (${btn.getAttribute('aria-label') || btn.className}), disabled=${btn.disabled}, aria-disabled=${btn.getAttribute('aria-disabled')}`);
-          if (btn.getAttribute('aria-disabled') !== 'true' && !btn.disabled) {
+          if (!isElementDisabled(btn)) {
             return btn;
           }
         }
-        await new Promise((r) => setTimeout(r, 300));
+        await bridgeSleep(300);
       }
       const btn = currentAdapter.findSendButton();
       logStatus(`submitPrompt: timeout. sendBtn=${!!btn}, disabled=${btn && btn.disabled}, aria=${btn && btn.getAttribute('aria-disabled')}`);
@@ -1084,6 +2157,12 @@
         sendBtn.setAttribute('aria-disabled', 'false');
       }
       sendBtn.disabled = false;
+      const rootNode = typeof sendBtn.getRootNode === 'function' ? sendBtn.getRootNode() : null;
+      const hostBtn = rootNode && rootNode.host ? rootNode.host : null;
+      if (hostBtn) {
+        if (hostBtn.getAttribute('aria-disabled') === 'true') hostBtn.setAttribute('aria-disabled', 'false');
+        hostBtn.disabled = false;
+      }
       logStatus(`submitPrompt: sendBtn type=${sendBtn.type} form=${!!sendBtn.form} tag=${sendBtn.tagName}`);
       const input = currentAdapter.findInputBox();
       if (input) input.focus();
@@ -1091,7 +2170,7 @@
       // 1. Simulated human pointer click
       logStatus('submitPrompt: clicking send button');
       simulateHumanClick(sendBtn);
-      await new Promise((r) => setTimeout(r, 1200));
+      await bridgeSleep(1200);
       if (didSubmissionStart()) {
         logStatus('submitPrompt: started after simulateHumanClick');
         return true;
@@ -1103,7 +2182,7 @@
       } catch (e) {
         logStatus('submitPrompt: click threw ' + (e && e.message));
       }
-      await new Promise((r) => setTimeout(r, 1000));
+      await bridgeSleep(1000);
       if (didSubmissionStart()) {
         logStatus('submitPrompt: started after sendBtn.click()');
         return true;
@@ -1112,7 +2191,7 @@
       if (sendBtn.form && typeof sendBtn.form.requestSubmit === 'function') {
         try {
           sendBtn.form.requestSubmit(sendBtn);
-          await new Promise((r) => setTimeout(r, 1000));
+          await bridgeSleep(1000);
           if (didSubmissionStart()) {
             logStatus('submitPrompt: started after form.requestSubmit');
             return true;
@@ -1123,7 +2202,7 @@
       // 3. Trusted debugger click (real Blink Input.dispatchMouseEvent)
       try {
         sendBtn.scrollIntoView({ block: 'center', inline: 'center' });
-        await new Promise((r) => setTimeout(r, 80));
+        await bridgeSleep(80);
         const rect = sendBtn.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
           const x = Math.round(rect.left + rect.width / 2);
@@ -1131,7 +2210,7 @@
           logStatus(`submitPrompt: trying trusted click at (${x}, ${y})`);
           const clickRes = await sendRuntimeMessage({ type: 'TRUSTED_CLICK', x, y });
           logStatus(`submitPrompt: trusted click result=${JSON.stringify(clickRes)}`);
-          await new Promise((r) => setTimeout(r, 1200));
+          await bridgeSleep(1200);
           if (didSubmissionStart()) {
             logStatus('submitPrompt: started after trusted click');
             return true;
@@ -1149,7 +2228,7 @@
       logStatus('submitPrompt: trying trusted Enter key');
       const keyRes = await sendRuntimeMessage({ type: 'TRUSTED_KEY' });
       logStatus(`submitPrompt: trusted Enter result=${JSON.stringify(keyRes)}`);
-      await new Promise((r) => setTimeout(r, 1200));
+      await bridgeSleep(1200);
       if (didSubmissionStart()) {
         logStatus('submitPrompt: started after trusted Enter');
         return true;
@@ -1175,10 +2254,28 @@
   // 6. Response Monitor
   // Resolves { ok: true, text } once a new reply has stopped changing, or
   // { ok: false, error } — never the previous reply, never a half-written one.
+  // On Gemini Enterprise the check first refreshes the main-world answer
+  // (async, one in flight at a time): a new turnId / SUCCEEDED state in
+  // the page's own data finishes the reply without waiting for the
+  // streamer animation, the footer or the stop button. Only when the
+  // main-world script does not answer does the DOM/footer/stability
+  // path below run.
   function monitorResponse(initialText, initialCount, opts = {}) {
     const startTimeoutMs = opts.startTimeoutMs || 60000;
     const maxWaitMs = opts.maxWaitMs || 600000;
+    const initialTurnId =
+      opts.initialTurnId === null || opts.initialTurnId === undefined ? null : String(opts.initialTurnId);
     const settleMs = 2000;
+    // Adapters with an explicit completion signal (Enterprise renders the
+    // answer footer only when every part is done) finish as soon as that
+    // signal is present and the text has been stable briefly. A reply can
+    // look stable between parts, so text-settling alone would truncate it.
+    // If the signal never appears, fall back to a longer settle so a missing
+    // footer cannot hang the request.
+    const hasCompletionHook = typeof currentAdapter.isResponseComplete === 'function';
+    const hasMainWorldRefresh = typeof currentAdapter.refreshMainWorldAnswer === 'function';
+    const completeSettleMs = 1000;
+    const noSignalSettleMs = 8000;
 
     return new Promise((resolve) => {
       const t0 = Date.now();
@@ -1186,25 +2283,127 @@
       let lastText = null;
       let lastChange = Date.now();
 
+      let finished = false;
+      let timer = null;
+      let offBridgeTick = () => {};
+      let mutationObserver = null;
+      const observedRoots = new Set();
+      let mutationScheduled = false;
+      let lastRootScanAt = 0;
+
       const finish = (result) => {
-        clearInterval(timer);
+        if (finished) return;
+        finished = true;
+        if (timer) clearInterval(timer);
+        try {
+          offBridgeTick();
+        } catch {}
+        if (mutationObserver) {
+          try {
+            mutationObserver.disconnect();
+          } catch {}
+        }
         resolve(result);
       };
 
-      const timer = setInterval(() => {
+      // One check, driven by BRIDGE_TICK messages, DOM mutations and (as a
+      // fallback) this page's own interval. All timing is Date.now()-based,
+      // so throttled ticks can delay a check but never finish it early.
+      // The Enterprise main-world refresh makes the check async; ticks,
+      // mutations and the interval may fire while one is in flight, in
+      // which case they are dropped and the next trigger retries.
+      let checkInFlight = false;
+      const checkOnce = async () => {
+        let mainFresh = null;
+        if (hasMainWorldRefresh) {
+          try {
+            mainFresh = await currentAdapter.refreshMainWorldAnswer();
+          } catch {
+            mainFresh = null;
+          }
+        }
+
         const now = Date.now();
         const stopBtn = currentAdapter.findStopButton();
         const text = currentAdapter.getLatestResponseText();
         const count = currentAdapter.getResponseCount();
-        const isNew = count > initialCount || (text.length > 0 && text !== initialText);
+
+        const mainAuthoritative = Boolean(mainFresh && mainFresh.found && mainFresh.hasAnswerData);
+        const mainState = mainAuthoritative && typeof mainFresh.state === 'string' ? mainFresh.state : null;
+        const mainTurnId =
+          mainAuthoritative && mainFresh.turnId !== null && mainFresh.turnId !== undefined ? String(mainFresh.turnId) : null;
+        const mainFailed = mainAuthoritative && (Boolean(mainFresh.hasError) || mainState === 'FAILED' || mainState === 'CANCELLED');
+        const mainComplete = mainAuthoritative && mainState === 'SUCCEEDED' && !mainFresh.isPartial && !mainFresh.hasError;
+        const source = mainAuthoritative ? 'answer-data' : 'dom';
+
+        // A new answer is a different turnId than the baseline taken
+        // before submitting; the count/text checks stay as fallback.
+        let isNew;
+        if (mainTurnId !== null && initialTurnId !== null) {
+          isNew = mainTurnId !== initialTurnId || count > initialCount;
+        } else if (mainAuthoritative) {
+          // No baseline turnId (blank chat, or the main-world script only
+          // answered after the baseline was taken): count is the reliable
+          // signal. Comparing main-world raw text against a DOM-extracted
+          // baseline could mistake the previous answer for a new one.
+          isNew = count > initialCount;
+        } else {
+          isNew = count > initialCount || (text.length > 0 && text !== initialText);
+        }
 
         if (now - t0 > maxWaitMs) {
           finish({
             ok: false,
             error: started
               ? `${platform} was still answering after ${Math.round(maxWaitMs / 1000)}s; the partial reply was not used.`
-              : `${platform} did not answer within ${Math.round(maxWaitMs / 1000)}s.`
+              : `${platform} did not answer within ${Math.round(maxWaitMs / 1000)}s.`,
+            source
           });
+          return;
+        }
+
+        if (mainAuthoritative) {
+          if (isNew && mainFailed) {
+            finish({
+              ok: false,
+              error: `${platform} reported an error for this reply (state=${mainState || 'FAILED'}${mainFresh.hasError ? ', hasError' : ''}); the partial reply was not used.`,
+              source
+            });
+            return;
+          }
+          if (!started) {
+            if (stopBtn || isNew) {
+              started = true;
+              lastText = text;
+              lastChange = now;
+              setStatus('busy');
+            } else if (now - t0 > startTimeoutMs) {
+              finish({
+                ok: false,
+                error: `${platform} did not start answering within ${Math.round(startTimeoutMs / 1000)}s (the prompt may not have been sent).`,
+                source
+              });
+              return;
+            } else {
+              return;
+            }
+          }
+          if (isNew && mainComplete) {
+            finish({ ok: true, text: typeof mainFresh.text === 'string' ? mainFresh.text : text, source });
+            return;
+          }
+          if (stopBtn || text !== lastText) {
+            lastText = text;
+            lastChange = now;
+            return;
+          }
+          if (!isNew && now - lastChange >= settleMs * 5) {
+            finish({
+              ok: false,
+              error: `${platform} stopped without a new reply (the page may be showing an error).`,
+              source
+            });
+          }
           return;
         }
 
@@ -1217,7 +2416,8 @@
           } else if (now - t0 > startTimeoutMs) {
             finish({
               ok: false,
-              error: `${platform} did not start answering within ${Math.round(startTimeoutMs / 1000)}s (the prompt may not have been sent).`
+              error: `${platform} did not start answering within ${Math.round(startTimeoutMs / 1000)}s (the prompt may not have been sent).`,
+              source
             });
           }
           return;
@@ -1229,17 +2429,98 @@
           return;
         }
 
-        if (now - lastChange < settleMs) return;
-        if (isNew) {
-          finish({ ok: true, text });
-        } else if (now - lastChange >= settleMs * 5) {
-          finish({ ok: false, error: `${platform} stopped without a new reply (the page may be showing an error).` });
+        const stableForMs = now - lastChange;
+        if (hasCompletionHook) {
+          if (isNew && stableForMs >= completeSettleMs) {
+            let complete = false;
+            try {
+              complete = currentAdapter.isResponseComplete();
+            } catch {}
+            if (complete) {
+              finish({ ok: true, text, source });
+              return;
+            }
+          }
+          if (isNew && stableForMs >= noSignalSettleMs) {
+            finish({ ok: true, text, source });
+            return;
+          }
+          if (!isNew && stableForMs >= settleMs * 5) {
+            finish({ ok: false, error: `${platform} stopped without a new reply (the page may be showing an error).`, source });
+          }
+          return;
         }
-      }, 400);
+
+        if (stableForMs < settleMs) return;
+        if (isNew) {
+          finish({ ok: true, text, source });
+        } else if (stableForMs >= settleMs * 5) {
+          finish({ ok: false, error: `${platform} stopped without a new reply (the page may be showing an error).`, source });
+        }
+      };
+
+      const check = () => {
+        if (finished || checkInFlight) return Promise.resolve();
+        checkInFlight = true;
+        return checkOnce()
+          .catch(() => {
+            // A transient adapter failure must not kill monitoring; the
+            // next tick, mutation or interval pass retries the check.
+          })
+          .finally(() => {
+            checkInFlight = false;
+          });
+      };
+
+      const observeRoots = () => {
+        if (!mutationObserver) return;
+        let roots = [];
+        try {
+          roots = getSearchRoots(document);
+        } catch {
+          return;
+        }
+        for (const root of roots) {
+          if (!root || observedRoots.has(root)) continue;
+          try {
+            mutationObserver.observe(root, { childList: true, characterData: true, subtree: true });
+            observedRoots.add(root);
+          } catch {}
+        }
+        lastRootScanAt = Date.now();
+      };
+
+      offBridgeTick = onBridgeTick(check);
+      timer = setInterval(check, 400);
+
+      if (typeof MutationObserver === 'function') {
+        try {
+          mutationObserver = new MutationObserver(() => {
+            // Pick up shadow roots created since the last scan (at most once
+            // a second), then run one debounced check in a microtask: no
+            // page timer is involved, so hidden tabs still react to DOM
+            // changes as they stream in.
+            if (Date.now() - lastRootScanAt >= 1000) observeRoots();
+            if (mutationScheduled || finished) return;
+            mutationScheduled = true;
+            const run = () => {
+              mutationScheduled = false;
+              check();
+            };
+            if (typeof queueMicrotask === 'function') queueMicrotask(run);
+            else Promise.resolve().then(run);
+          });
+          observeRoots();
+        } catch {
+          mutationObserver = null;
+        }
+      }
     });
   }
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // bridgeSleep (not a bare page timer): ticks end the wait on time in
+  // hidden tabs, while Date.now() keeps durations honest in visible ones.
+  const sleep = (ms) => bridgeSleep(ms);
 
   async function waitFor(check, timeoutMs, intervalMs = 250) {
     const t0 = Date.now();
@@ -1276,11 +2557,36 @@
   const PENDING_KEY = 'geminiBridge.pendingPrompt';
   const NAVIGATING = 'navigating';
 
+  // The bare Enterprise root 404s when signed in; only /home/cid/<cid> pages
+  // are real entry points. Report the current one (no query string) to the
+  // background worker so it can reopen a working URL later.
+  let lastReportedEnterpriseHomeUrl = '';
+  function enterpriseHomeUrl() {
+    if (platform !== 'Gemini Enterprise') return null;
+    const match = location.pathname.match(/^((?:\/u\/\d+)?(?:\/(?:us|eu|global))?\/home\/cid\/[^/]+)/);
+    return match ? `${location.origin}${match[1]}` : null;
+  }
+
+  function reportEnterpriseHomeUrl() {
+    const url = enterpriseHomeUrl();
+    if (!url || url === lastReportedEnterpriseHomeUrl) return;
+    lastReportedEnterpriseHomeUrl = url;
+    sendRuntimeMessage({ type: 'ENTERPRISE_HOME_URL', platform, url }).catch(() => {});
+  }
+
   function samePath(a, b) {
     try {
       const ua = new URL(a, location.origin);
       const ub = new URL(b, location.origin);
-      return ua.origin === ub.origin && ua.pathname.replace(/\/+$/, '') === ub.pathname.replace(/\/+$/, '');
+      if (ua.origin !== ub.origin || ua.pathname.replace(/\/+$/, '') !== ub.pathname.replace(/\/+$/, '')) {
+        return false;
+      }
+      if (useDeepDom && ua.search !== ub.search) {
+        const keys = ['session', 'conversation', 'thread', 'q', 'r'];
+        const hasConvoParam = (u) => keys.some((k) => u.searchParams.has(k));
+        if (hasConvoParam(ua) || hasConvoParam(ub)) return false;
+      }
+      return true;
     } catch {
       return false;
     }
@@ -1291,15 +2597,19 @@
   }
 
   function findConversationLink(url) {
-    let path;
+    let target;
     try {
-      path = new URL(url, location.origin).pathname.replace(/\/+$/, '');
+      target = new URL(url, location.origin);
     } catch {
       return null;
     }
-    for (const a of document.querySelectorAll('a[href]')) {
+    const path = target.pathname.replace(/\/+$/, '');
+    for (const a of domQueryAll('a[href]')) {
       try {
-        if (new URL(a.getAttribute('href'), location.origin).pathname.replace(/\/+$/, '') === path) return a;
+        const candidate = new URL(a.getAttribute('href'), location.origin);
+        if (candidate.pathname.replace(/\/+$/, '') === path && (!useDeepDom || samePath(candidate.href, target.href))) {
+          return a;
+        }
       } catch {}
     }
     return null;
@@ -1376,6 +2686,28 @@
       return;
     }
 
+    signalPromptStart(id);
+
+    // Enterprise page without a chat input (e.g. the 404 at the bare root):
+    // reject promptly instead of hanging on navigation/input waits. A
+    // chat-shaped /home/cid/... URL may just still be mounting its editor,
+    // so it gets the full input wait; the bare-root 404 shape fails fast.
+    if (platform === 'Gemini Enterprise' && !enterpriseChatReady()) {
+      await waitFor(() => currentAdapter.findInputBox(), enterpriseHomeUrl() ? 20000 : 3000);
+      if (!enterpriseChatReady()) {
+        sendToServer({
+          type: 'ERROR',
+          id,
+          message:
+            'Gemini Enterprise is not ready: this page has no chat input (not a chat page). Open the Gemini Enterprise /home/cid/... URL and try again.',
+          url: location.href
+        });
+        signalPromptFinish();
+        setStatus('ready');
+        return;
+      }
+    }
+
     isGenerating = true;
     setStatus('busy');
     try {
@@ -1389,8 +2721,21 @@
       const hasFiles = Array.isArray(filesToAttach) && filesToAttach.length > 0;
       if (hasFiles) await attachFiles(filesToAttach);
 
+      // Baseline before submitting: on Enterprise, refresh the
+      // main-world answer first so its turnId is the reliable
+      // "previous reply" marker (the DOM count/text checks remain as
+      // fallback inside monitorResponse).
+      let baselineMain = null;
+      if (typeof currentAdapter.refreshMainWorldAnswer === 'function') {
+        try {
+          baselineMain = await currentAdapter.refreshMainWorldAnswer();
+        } catch {
+          baselineMain = null;
+        }
+      }
       const baselineText = currentAdapter.getLatestResponseText();
       const baselineCount = currentAdapter.getResponseCount();
+      const baselineTurnId = baselineMain && baselineMain.found ? baselineMain.turnId : null;
       const promptText = msg.text && msg.text.trim() ? msg.text : hasFiles ? 'Please inspect and analyze the attached file.' : '';
       if (!injectPrompt(promptText)) throw new Error(`Failed to inject prompt into ${platform} input element.`);
 
@@ -1407,13 +2752,21 @@
       }
       const result = await monitorResponse(baselineText, baselineCount, {
         startTimeoutMs: msg.startTimeoutMs,
-        maxWaitMs: msg.maxWaitMs
+        maxWaitMs: msg.maxWaitMs,
+        initialTurnId: baselineTurnId
       });
+      if (platform === 'Gemini Enterprise' && result && result.source) {
+        sendToServer({
+          type: 'STATUS',
+          log: `monitorResponse: reply source=${result.source} (${result.source === 'answer-data' ? 'page answer data' : 'DOM extraction'})`
+        });
+      }
       if (!result.ok) throw new Error(result.error);
       sendToServer({ type: 'RESPONSE', id, text: result.text, url: location.href });
     } catch (err) {
       sendToServer({ type: 'ERROR', id, message: String(err && err.message ? err.message : err), url: location.href });
     } finally {
+      signalPromptFinish();
       isGenerating = false;
       setStatus('ready');
     }
@@ -1439,7 +2792,9 @@
   // Replies wait here if the socket drops mid-answer and go out on reconnect.
   const outbox = [];
   function sendToServer(payload) {
-    const data = JSON.stringify(payload);
+    const enriched =
+      payload && payload.type === 'STATUS' && !('visibilityState' in payload) ? { ...payload, ...visibilityFields() } : payload;
+    const data = JSON.stringify(enriched);
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(data);
       return;
@@ -1463,6 +2818,7 @@
   }
 
   function connect() {
+    if (stopped) return;
     if (!isExtensionAlive()) {
       setStatus('disconnected');
       return;
@@ -1489,16 +2845,20 @@
           capabilities: ['threads', 'prompt-ids'],
           platform,
           model: activeModel,
+          ready: enterpriseChatReady(),
           safeMode: safeModeActive,
+          ...visibilityFields(),
           url: window.location.href,
           ...getSessionState()
         })
       );
+      reportEnterpriseHomeUrl();
       flushOutbox();
       resumePendingPrompt();
     };
 
     socket.onclose = () => {
+      if (stopped) return;
       console.log('[Agent Bridge] Disconnected from CLI orchestrator, retrying...');
       setStatus('disconnected');
       socket = null;
@@ -1544,10 +2904,12 @@
       setStatus('disconnected');
       return;
     }
+    reportEnterpriseHomeUrl();
     if (socket && socket.readyState === WebSocket.OPEN) {
       const currentModel = currentAdapter.getModelName();
       const session = getSessionState();
-      const sessionSignature = `${session.signedIn}|${session.account || ''}`;
+      const ready = enterpriseChatReady();
+      const sessionSignature = `${session.signedIn}|${session.account || ''}|${ready}|${document.visibilityState}|${tabFocused()}`;
       if (currentModel !== lastReportedModel || sessionSignature !== lastSessionSignature) {
         lastReportedModel = currentModel;
         lastSessionSignature = sessionSignature;
@@ -1557,7 +2919,10 @@
             type: 'STATUS',
             platform,
             model: currentModel,
+            ready,
             safeMode: safeModeActive,
+            ...visibilityFields(),
+            url: window.location.href,
             ...session
           })
         );
@@ -1565,15 +2930,50 @@
     }
   }, 3000);
 
+  // Tell the bridge whenever this tab's visibility/focus changes, so routing
+  // can prefer the tab the user is actually looking at (and warn before
+  // sending a prompt to a hidden one). Sent as STATUS on focus, blur and
+  // visibilitychange in both directions — also when becoming hidden, which
+  // is the case routing most needs to know about. The server only records
+  // the timestamps (no connect/update log spam for these frames).
+  function reportVisibility() {
+    if (stopped || !socket || socket.readyState !== WebSocket.OPEN) return;
+    try {
+      socket.send(
+        JSON.stringify({
+          type: 'STATUS',
+          platform,
+          model: currentAdapter.getModelName(),
+          ready: enterpriseChatReady(),
+          safeMode: safeModeActive,
+          ...visibilityFields(),
+          url: window.location.href
+        })
+      );
+    } catch {}
+  }
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', reportVisibility);
+    window.addEventListener('blur', reportVisibility);
+  }
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', reportVisibility);
+  }
+
   // Also avoid double-injecting if reloaded cleanly
   if (window.__geminiBridgeCleanup) {
     try { window.__geminiBridgeCleanup(); } catch {}
   }
   window.__geminiBridgeCleanup = () => {
+    signalPromptFinish();
+    teardownEnterpriseMainClient();
+    stopped = true;
     clearInterval(statusTimer);
     try { if (socket) socket.close(); } catch {}
+    socket = null;
     try { badge.remove(); } catch {}
   };
 
+  reportEnterpriseHomeUrl();
   connect();
 })();

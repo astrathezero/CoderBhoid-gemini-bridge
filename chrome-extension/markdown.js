@@ -17,6 +17,7 @@
     'BUTTON',
     'SVG',
     'MAT-ICON',
+    'MD-ICON',
     'STYLE',
     'SCRIPT',
     'NOSCRIPT',
@@ -24,10 +25,32 @@
     'TEXTAREA',
     'INPUT',
     'MODEL-THOUGHTS',
+    'UCS-THINKING',
+    'UCS-REASONING',
+    'UCS-THOUGHTS',
+    'UCS-ACTIVITY-TIMELINE',
+    'UCS-ANSWER-FOOTER',
+    'UCS-SUMMARY-ATTACHMENTS',
+    'UCS-SUGGESTIONS',
     'SOURCES-CAROUSEL-INLINE',
     'SOURCE-FOOTNOTE'
   ]);
-  const SKIP_CLASSES = ['code-block-decoration', 'cdk-visually-hidden', 'sr-only', 'screen-reader-only', 'thoughts-container'];
+  const SKIP_CLASSES = [
+    'code-block-decoration',
+    'cdk-visually-hidden',
+    'sr-only',
+    'screen-reader-only',
+    'thoughts-container',
+    'thinking-group',
+    'suggestions-wrapper',
+    'question-block',
+    'summary-attachments',
+    'answer-footer',
+    'material-icons',
+    'material-symbols-outlined',
+    'material-symbols-rounded',
+    'google-symbols'
+  ];
   const BLOCK_TAGS = new Set([
     'P',
     'DIV',
@@ -72,7 +95,15 @@
   }
 
   function children(node) {
-    return node && node.childNodes ? Array.prototype.slice.call(node.childNodes) : [];
+    if (!node) return [];
+    if (tag(node) === 'SLOT' && typeof node.assignedNodes === 'function') {
+      const assigned = node.assignedNodes({ flatten: true });
+      if (assigned && assigned.length) return Array.prototype.slice.call(assigned);
+    }
+    if (node.shadowRoot && node.shadowRoot.childNodes) {
+      return Array.prototype.slice.call(node.shadowRoot.childNodes);
+    }
+    return node.childNodes ? Array.prototype.slice.call(node.childNodes) : [];
   }
 
   function rawText(node) {
@@ -93,10 +124,34 @@
     return null;
   }
 
+  // Icon-font ligature words (underscore names are not prose) and the
+  // per-part "Gemini replied" header Enterprise puts around each answer part.
+  const LIGATURE_ONLY_RE =
+    /^(keyboard_arrow_up|keyboard_arrow_down|arrow_circle_down|arrow_circle_up|arrow_upward|arrow_downward|content_copy|thumb_up|thumb_down|open_in_new|more_vert|more_horiz)$/i;
+
+  function leafText(node) {
+    const kids = children(node);
+    if (!kids.length || kids.some((k) => k.nodeType !== 3)) return '';
+    return rawText(node).trim();
+  }
+
   function isSkipped(node) {
     if (SKIP_TAGS.has(tag(node))) return true;
     if (attr(node, 'aria-hidden') === 'true' && !findDescendant(node, (n) => tag(n) === 'PRE' || tag(n) === 'CODE')) return true;
-    return SKIP_CLASSES.some((c) => hasClass(node, c));
+    if (SKIP_CLASSES.some((c) => hasClass(node, c))) return true;
+    // Accessibility label appended to links ("opens in a new tab"): keep the link text, drop the label.
+    if (tag(node) === 'SPAN') {
+      const quick = (typeof node.textContent === 'string' ? node.textContent : rawText(node)).trim();
+      if (quick.length <= 32 && /^\(?opens in a new tab\)?$/i.test(quick)) return true;
+    }
+    if (tag(node) !== 'CODE' && tag(node) !== 'PRE') {
+      const quickLeaf = leafText(node);
+      if (quickLeaf && quickLeaf.length <= 32) {
+        if (/^gemini replied[:\s]*$/i.test(quickLeaf)) return true;
+        if (LIGATURE_ONLY_RE.test(quickLeaf)) return true;
+      }
+    }
+    return false;
   }
 
   function cleanLanguage(label) {
@@ -117,7 +172,7 @@
     for (let depth = 0; scope && depth < 4; depth++) {
       const header = findDescendant(scope, (n) => hasClass(n, 'code-block-decoration'));
       if (header) return cleanLanguage(labelText(header));
-      scope = scope.parentNode;
+      scope = scope.parentNode || scope.host;
     }
     return '';
   }
@@ -147,7 +202,7 @@
 
   function isCodeBlock(node) {
     const t = tag(node);
-    if (t === 'PRE' || t === 'CODE-BLOCK') return true;
+    if (t === 'PRE' || t === 'CODE-BLOCK' || t.endsWith('CODE-BLOCK')) return true;
     return false;
   }
 
@@ -196,7 +251,8 @@
     if (t === 'EM' || t === 'I') return inlineWrap('*', inner);
     if (t === 'A') {
       const href = attr(node, 'href');
-      return href && /^https?:/i.test(href) && inner.trim() && inner.trim() !== href ? `[${inner.trim()}](${href})` : inner;
+      const cleanInner = inner.replace(/\s*\(?opens in a new tab\)?\s*/gi, ' ').trim();
+      return href && /^https?:/i.test(href) && cleanInner && cleanInner !== href ? `[${cleanInner}](${href})` : inner;
     }
     const heading = t.match(/^H([1-6])$/);
     if (heading) return `\n\n${'#'.repeat(Number(heading[1]))} ${inner.trim()}\n\n`;

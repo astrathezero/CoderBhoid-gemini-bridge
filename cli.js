@@ -2,8 +2,9 @@
 
 /**
  * Gemini Bridge - CLI Orchestrator and Universal OpenAI-Compatible Proxy
- * Connects to active browser webchat (Gemini, ChatGPT, Claude) via WebSocket on port 8765.
- * Provides OpenAI API proxy (/v1/chat/completions, /v1/models) and interactive agent loop.
+ * Connects to active browser webchat (Gemini, Gemini Enterprise, ChatGPT, Claude) via WebSocket on port 8765.
+ * Provides OpenAI API proxy (/v1/chat/completions, /v1/models), the Anthropic
+ * Messages API (/v1/messages), and interactive agent loop.
  */
 
 const { WebSocketServer } = require('ws');
@@ -16,6 +17,8 @@ const pwa = require('./pwa/server');
 const { parseToolCalls } = require('./lib/toolcalls');
 const promptBuilder = require('./lib/prompt');
 const { ThreadStore } = require('./lib/threads');
+const routing = require('./lib/routing');
+const anthropicApi = require('./lib/anthropic');
 
 const MIME_MAP = {
   // Images
@@ -222,16 +225,28 @@ OPTIONS:
   -h, --help            Show this help manual
 
 ENVIRONMENT:
+  BRIDGE_DEFAULT_PLATFORM   platform for model ids that name none (Gemini,
+                            Gemini Enterprise, ChatGPT, Claude); used when a
+                            tab for it is connected, else the preferred tab
+                            (idle + visible first, then most recently
+                            focused/used), else any connected tab
+  BRIDGE_TAB_WAIT_MS        how long a request waits for the target webchat
+                            tab to (re)connect before failing 503 (default: 10000)
   BRIDGE_THREAD_MODE        same as --thread-mode
   BRIDGE_TOOL_RETRIES       times to ask the webchat to fix an unusable tool call (default: 2)
+  BRIDGE_TOOL_STYLE         prompt wording for tool calls: auto (default; script
+                            for Gemini Enterprise, protocol for the others),
+                            protocol, or script
   BRIDGE_START_TIMEOUT_MS   max wait for the webchat to start answering (default: 60000)
   BRIDGE_MAX_GENERATION_MS  max time for one webchat answer (default: 600000)
   BRIDGE_TOOL_DESC_CHARS    cap per tool description in the prompt, 0 = full (default: 500)
   BRIDGE_PARAM_DESC_CHARS   cap per parameter description, 0 = full (default: 120)
 
 ENDPOINTS:
-  GET  /v1/models             OpenAI-compatible models list
+  GET  /v1/models             OpenAI-compatible models list (Anthropic shape when an anthropic-version header is sent)
   POST /v1/chat/completions   OpenAI-compatible chat completion (streaming & non-streaming, tools)
+  POST /v1/messages           Anthropic Messages API (streaming & non-streaming, tools)
+  POST /v1/messages/count_tokens  Anthropic token-count estimate
   WS   ws://localhost:<port>  Bi-directional communication with Chrome extension
 `);
   process.exit(0);
@@ -269,6 +284,15 @@ const THREAD_MODES = ['auto', 'new', 'current'];
 const requestedThreadMode = (readArg('--thread-mode') || process.env.BRIDGE_THREAD_MODE || 'auto').toLowerCase();
 const THREAD_MODE = THREAD_MODES.includes(requestedThreadMode) ? requestedThreadMode : 'auto';
 const TOOL_RETRIES = envInt('BRIDGE_TOOL_RETRIES', 2);
+const TOOL_STYLE_SETTING = promptBuilder.normalizeToolStyle(process.env.BRIDGE_TOOL_STYLE || 'auto');
+
+/** Prompt style for a platform: BRIDGE_TOOL_STYLE, resolved per platform. */
+function toolStyleForPlatform(platform, requestedStyle) {
+  return promptBuilder.resolveToolStyle({
+    platform,
+    style: requestedStyle !== undefined ? requestedStyle : TOOL_STYLE_SETTING
+  });
+}
 const START_TIMEOUT_MS = envInt('BRIDGE_START_TIMEOUT_MS', 60000);
 const MAX_GENERATION_MS = envInt('BRIDGE_MAX_GENERATION_MS', 600000);
 // Caps for tool descriptions in the prompt (0 = send the full text).
@@ -279,17 +303,21 @@ const TOOL_DOC = {
 // Room for attachments, page navigation and the reconnect that follows it.
 const PROMPT_TIMEOUT_MS = START_TIMEOUT_MS + MAX_GENERATION_MS + 120000;
 
-let activeSocket = null;
-let browserSocket = null;
-let browserCapabilities = [];
-let browserVersion = null;
-// Recent STATUS log lines from the webchat tab (submit steps, navigation), for /api/status.
-const extensionLog = [];
-let pendingPrompt = null; // { id, resolve, reject, timer }
+// Every connected webchat tab, keyed by its socket. Tabs of different
+// platforms coexist: a new tab never displaces another platform's tab, and a
+// socket closing only removes its own record. The "default" tab (used by the
+// CLI loop, the PWA and model ids that name no platform) is derived from
+// these records on demand — see lib/routing.js.
+const tabsBySocket = new Map(); // ws -> tab record
+// Prompts in flight, keyed by prompt id. A prompt survives its tab's socket
+// closing (page navigation for a thread switch): the reopened page answers
+// with the same id on a new socket for the same platform.
+const pendingsById = new Map(); // id -> { id, resolve, reject, timer, ws, platform, sentAt, thread, chars }
 let promptSeq = 0;
-let activePlatform = 'Gemini';
-let activeModel = 'gemini-web';
-const threadStore = new ThreadStore();
+// Recent STATUS log lines from webchat tabs (submit steps, navigation), for /api/status.
+const extensionLog = [];
+const threadStoresByPlatform = new Map(); // platform -> ThreadStore
+const TAB_WAIT_MS = envInt('BRIDGE_TAB_WAIT_MS', 10000);
 
 class BridgeError extends Error {
   constructor(message, status = 502) {
@@ -298,9 +326,187 @@ class BridgeError extends Error {
   }
 }
 
-// What the webchat tab reports about the real Chrome profile it runs in.
-// Only the signed-in flag and a masked account label are stored.
-const sessionInfo = { signedIn: null, account: null, url: null, reportedAt: 0 };
+function threadStoreFor(platform) {
+  const key = routing.normalizePlatformName(platform) || platform || 'Gemini';
+  if (!threadStoresByPlatform.has(key)) threadStoresByPlatform.set(key, new ThreadStore({ platform: key }));
+  return threadStoresByPlatform.get(key);
+}
+
+function allThreadSummaries(limit = 10) {
+  const all = [];
+  for (const store of threadStoresByPlatform.values()) all.push(...store.summary());
+  return all.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
+}
+
+function liveTabs() {
+  return [...tabsBySocket.values()].filter((t) => t.ws && t.ws.readyState === 1);
+}
+
+const HIDDEN_TAB_WARNING = 'target tab is hidden; keep the Gemini Enterprise tab visible (own window) for full speed';
+
+function isHiddenTab(tab) {
+  return Boolean(tab && (tab.visibilityState === 'hidden' || tab.visible === false));
+}
+
+function selectTabFor({ modelId, platformHint } = {}) {
+  const tabs = liveTabs();
+  // Annotate the live records (not copies, so identity checks keep working)
+  // with busy state; routing prefers idle tabs over busy ones.
+  for (const tab of tabs) tab.busy = !!tabInFlight(tab);
+  return routing.selectPlatform({
+    modelId,
+    platformHint,
+    tabs,
+    defaultPlatformEnv: process.env.BRIDGE_DEFAULT_PLATFORM || ''
+  });
+}
+
+/** The tab model-less callers (CLI loop, PWA console, uploads) are sent to. */
+function getDefaultTab() {
+  return selectTabFor({}).tab;
+}
+
+function getTabForPlatform(platform) {
+  return selectTabFor({ platformHint: platform }).tab;
+}
+
+function defaultPlatformName() {
+  const tab = getDefaultTab();
+  return tab ? tab.platform : 'Gemini';
+}
+
+function defaultModelName() {
+  const tab = getDefaultTab();
+  return tab ? tab.model : 'gemini-web';
+}
+
+/** Page URL without query string or fragment (session ids stay out of logs). */
+function stripUrlQuery(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return String(url).split(/[?#]/)[0] || null;
+  }
+}
+
+function tabInFlight(tab) {
+  for (const pending of pendingsById.values()) {
+    if (pending.platform !== tab.platform) continue;
+    if (pending.ws === tab.ws || !tabsBySocket.has(pending.ws)) {
+      const hiddenWarning = pending.hiddenWarning || (isHiddenTab(tab) ? HIDDEN_TAB_WARNING : null);
+      return {
+        id: pending.id,
+        platform: pending.platform,
+        thread: pending.thread,
+        toolStyle: pending.toolStyle || null,
+        style: pending.toolStyle || null,
+        promptChars: pending.chars,
+        waitingMs: Date.now() - pending.sentAt,
+        visibilityState: pending.visibilityState || tab.visibilityState || null,
+        hiddenWarning,
+        warning: hiddenWarning
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Registers or updates the tab behind a content-script socket from its
+ * HELLO/STATUS/FOCUS frames. Returns the tab record, or null for frames that
+ * carry no tab identity yet (log-only STATUS lines before HELLO).
+ */
+function upsertTab(ws, data) {
+  let tab = tabsBySocket.get(ws);
+  const rawPlatform = data.platform || (tab && tab.platform);
+  if (!tab && !rawPlatform) return null;
+  const isNew = !tab;
+  const now = Date.now();
+  if (!tab) {
+    tab = {
+      ws,
+      platform: null,
+      model: null,
+      url: null,
+      session: { signedIn: null, account: null, url: null, reportedAt: 0 },
+      capabilities: [],
+      version: null,
+      ready: null,
+      focused: false,
+      visibilityState: null,
+      busy: false,
+      connectedAt: now,
+      lastSeenAt: now,
+      lastUsedAt: 0,
+      lastFocusedAt: 0,
+      lastLoggedAt: 0,
+      warnedNoThreads: false
+    };
+    tabsBySocket.set(ws, tab);
+  }
+  const prevPlatform = tab.platform;
+  const prevModel = tab.model;
+  tab.platform = routing.normalizePlatformName(rawPlatform) || rawPlatform;
+  if (data.model) tab.model = data.model;
+  if (data.url) tab.url = data.url;
+  tab.lastSeenAt = now;
+  if (data.type === 'HELLO') {
+    tab.capabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
+    tab.version = data.version || null;
+    if (THREAD_MODE !== 'current' && !tab.capabilities.includes('threads') && !tab.warnedNoThreads) {
+      tab.warnedNoThreads = true;
+      console.log(
+        '\x1b[33m[Bridge] This extension build cannot open or switch webchat conversations; using --thread-mode current. Reload the extension to update it.\x1b[0m'
+      );
+    }
+  }
+  if ('signedIn' in data) {
+    tab.session = { signedIn: data.signedIn, account: data.account || null, url: data.url || tab.url, reportedAt: now };
+  }
+  if (data.ready !== undefined) tab.ready = Boolean(data.ready);
+  if (typeof data.visibilityState === 'string' && data.visibilityState) {
+    tab.visibilityState = data.visibilityState;
+  } else if (typeof data.visible === 'boolean') {
+    tab.visibilityState = data.visible ? 'visible' : 'hidden';
+  }
+  if (data.focused === true) {
+    tab.focused = true;
+    tab.lastFocusedAt = now;
+  } else if (data.focused === false) {
+    tab.focused = false;
+  } else if (data.type === 'FOCUS') {
+    tab.focused = true;
+    tab.lastFocusedAt = now;
+  }
+  if (data.log) {
+    extensionLog.push({ at: now, platform: tab.platform, line: String(data.log).slice(0, 300) });
+    if (extensionLog.length > 30) extensionLog.shift();
+    console.log(`\x1b[34m[Extension Log]\x1b[0m ${data.log}`);
+  }
+  // Connects/disconnects and identity changes are logged once per change for
+  // this socket — repeated STATUS frames with the same platform/model, and
+  // other tabs announcing themselves, stay silent.
+  const changed = prevPlatform !== tab.platform || prevModel !== tab.model;
+  if (isNew) {
+    tab.lastLoggedAt = now;
+    console.log(`\n\x1b[32m[Bridge Connected]\x1b[0m Platform: ${tab.platform} | Model: ${tab.model || 'unknown'}`);
+    logActivity('system', { message: `Bridge connected: ${tab.platform} (${tab.model || 'unknown'})` });
+  } else if (changed && now - tab.lastLoggedAt >= 10000) {
+    tab.lastLoggedAt = now;
+    console.log(`\n\x1b[32m[Bridge Updated]\x1b[0m Platform: ${tab.platform} | Model: ${tab.model || 'unknown'}`);
+    logActivity('system', { message: `Bridge updated: ${tab.platform} (${tab.model || 'unknown'})` });
+  }
+  return tab;
+}
+
+function removeTab(ws) {
+  const tab = tabsBySocket.get(ws);
+  if (!tab) return null;
+  tabsBySocket.delete(ws);
+  return tab;
+}
 
 // The extension's background service worker keeps this socket open so the
 // control panel can ask it to open or focus a webchat tab.
@@ -308,7 +514,7 @@ let controllerSocket = null;
 
 function requestExtensionTab(platform) {
   if (!controllerSocket || controllerSocket.readyState !== 1) return false;
-  controllerSocket.send(JSON.stringify({ type: 'OPEN_TAB', platform: platform || activePlatform }));
+  controllerSocket.send(JSON.stringify({ type: 'OPEN_TAB', platform: platform || defaultPlatformName() }));
   return true;
 }
 
@@ -319,9 +525,10 @@ function reloadExtension() {
 }
 
 /* ------------------------------------------------------------------ *
- * Control-panel state: activity feed + a single-flight prompt queue.
- * The extension answers one prompt at a time, so every caller (OpenAI
- * proxy, uploads, WebSocket clients, the PWA) takes a turn.
+ * Control-panel state: activity feed + one single-flight prompt queue
+ * per platform. A tab answers one prompt at a time, so callers for the
+ * same platform (OpenAI proxy, uploads, WebSocket clients, the PWA) take
+ * turns — but a busy Claude tab never blocks Gemini Enterprise.
  * ------------------------------------------------------------------ */
 
 const ACTIVITY_LOG = [];
@@ -339,26 +546,40 @@ function logActivity(type, data = {}) {
   activitySeq++;
 }
 
-let promptChain = Promise.resolve();
-let promptQueueDepth = 0;
+const platformQueues = new Map(); // platform -> { chain, depth }
 
-/** Runs fn after every earlier queued job; the webchat answers one prompt at a time. */
-function runQueued(fn) {
-  promptQueueDepth++;
-  const run = promptChain.then(() => fn());
-  promptChain = run.then(
+function queueForPlatform(platform) {
+  const key = routing.normalizePlatformName(platform) || platform || 'default';
+  if (!platformQueues.has(key)) platformQueues.set(key, { chain: Promise.resolve(), depth: 0 });
+  return platformQueues.get(key);
+}
+
+function totalQueueDepth() {
+  let total = 0;
+  for (const queue of platformQueues.values()) total += queue.depth;
+  return total;
+}
+
+/** Runs fn after every earlier queued job for the same platform. */
+function runQueued(fn, platform) {
+  const queue = queueForPlatform(platform);
+  queue.depth++;
+  const run = queue.chain.then(() => fn());
+  queue.chain = run.then(
     () => {
-      promptQueueDepth--;
+      queue.depth--;
     },
     () => {
-      promptQueueDepth--;
+      queue.depth--;
     }
   );
   return run;
 }
 
-function sendPromptToChromeQueued(promptText, files = []) {
-  return runQueued(() => sendPromptToChrome(promptText, files));
+function sendPromptToChromeQueued(promptText, files = [], options = {}) {
+  const selection = selectTabFor({ modelId: options.modelId, platformHint: options.platform });
+  const key = selection.platform || options.platform || 'default';
+  return runQueued(() => sendPromptToChrome(promptText, files, { ...options, platform: selection.platform || options.platform }), key);
 }
 
 // Tools the built-in REPL agent loop offers, in OpenAI format.
@@ -446,107 +667,200 @@ function queryPhoneSystem1(pathEndpoint, payload) {
 }
 
 let pendingDiagResolver = null;
+let pendingDiagWs = null;
 
 function requestBrowserDiag() {
   return new Promise((resolve, reject) => {
-    const targetWs = browserSocket || activeSocket;
+    const tab = getDefaultTab();
+    const targetWs = tab && tab.ws;
     if (!targetWs || targetWs.readyState !== 1) {
       return reject(new Error('Browser extension is not connected.'));
     }
     const timer = setTimeout(() => {
       if (pendingDiagResolver) {
         pendingDiagResolver = null;
+        pendingDiagWs = null;
         reject(new Error('Diagnostic request timed out'));
       }
     }, 5000);
     pendingDiagResolver = (data) => {
       clearTimeout(timer);
+      pendingDiagWs = null;
       resolve(data);
     };
+    pendingDiagWs = targetWs;
     targetWs.send(JSON.stringify({ type: 'DIAG', id: Date.now() }));
   });
 }
 
 function getBrowserSocket() {
-  const ws = browserSocket || activeSocket;
-  return ws && ws.readyState === 1 ? ws : null;
+  const tab = getDefaultTab();
+  return tab && tab.ws && tab.ws.readyState === 1 ? tab.ws : null;
 }
 
-/** Waits briefly for the webchat tab; it reconnects after every page navigation. */
-async function waitForBrowserSocket(timeoutMs = 15000) {
+/**
+ * Resolves the tab a request belongs to, waiting briefly for it to
+ * (re)connect after a page navigation. An explicitly named platform with no
+ * tab resolves to { tab: null, platform, explicit: true } — never a fallback
+ * tab of another platform.
+ */
+async function waitForResolvedTab({ modelId, platformHint } = {}, timeoutMs = TAB_WAIT_MS) {
+  let selection = selectTabFor({ modelId, platformHint });
+  if (selection.tab) return selection;
   const started = Date.now();
-  let ws = getBrowserSocket();
-  while (!ws && Date.now() - started < timeoutMs) {
-    await new Promise((r) => setTimeout(r, 250));
-    ws = getBrowserSocket();
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 100));
+    selection = selectTabFor({ modelId, platformHint });
+    if (selection.tab) return selection;
   }
-  return ws;
+  return selection;
 }
 
-function notConnectedError() {
+async function waitForBrowserSocket(timeoutMs = 15000, options = {}) {
+  const selection = await waitForResolvedTab(options, timeoutMs);
+  return selection.tab ? selection.tab.ws : null;
+}
+
+/**
+ * Tab resolution for Anthropic requests. Bridge routing ids route exactly
+ * like the OpenAI endpoint (explicit platform or 503). Real Anthropic ids
+ * (claude-* — what Anthropic clients send by default, but not this bridge's
+ * claude-web id) prefer a Claude tab and otherwise fall back to the default
+ * tab instead of 503-ing, so a Claude Code session works against whichever
+ * webchat tab is open.
+ */
+async function waitForAnthropicTab(modelId, timeoutMs = TAB_WAIT_MS) {
+  const evaluate = () => {
+    if (anthropicApi.isRealAnthropicModelId(modelId)) {
+      const claudeSelection = selectTabFor({ modelId });
+      if (claudeSelection.tab) return { ...claudeSelection, anthropicFallback: false, via: 'claude-tab' };
+      const fallback = selectTabFor({});
+      if (fallback.tab) return { ...fallback, anthropicFallback: true, via: 'default-tab' };
+      return { ...claudeSelection, anthropicFallback: false, via: 'missing' };
+    }
+    return { ...selectTabFor({ modelId }), anthropicFallback: false };
+  };
+  let selection = evaluate();
+  if (selection.tab) return selection;
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 100));
+    selection = evaluate();
+    if (selection.tab) return selection;
+  }
+  return selection;
+}
+
+function notConnectedError(platform) {
+  const canonical = routing.normalizePlatformName(platform);
+  if (canonical) return new BridgeError(routing.missingTabMessage(canonical), 503);
   return new BridgeError(
-    `Browser extension is not connected on ws://localhost:${WS_PORT}. Please open ${activePlatform} in Chrome.`,
+    `Browser extension is not connected on ws://localhost:${WS_PORT}. Please open a webchat tab (Gemini, Gemini Enterprise, ChatGPT, or Claude) in Chrome.`,
     503
   );
 }
 
-function settlePending(id, fn) {
-  if (!pendingPrompt) return false;
-  if (id && pendingPrompt.id !== id) return false;
-  const p = pendingPrompt;
-  pendingPrompt = null;
+function settlePending(id, fn, fromWs) {
+  const p = id ? pendingsById.get(id) : [...pendingsById.values()][0];
+  if (!p) return false;
+  if (fromWs) {
+    const fromTab = tabsBySocket.get(fromWs);
+    // A reply is only accepted from the platform the prompt went to; after a
+    // navigation the same platform answers on a fresh socket with the same id.
+    if (fromTab && p.platform && fromTab.platform !== p.platform) return false;
+  }
+  pendingsById.delete(p.id);
   clearTimeout(p.timer);
   fn(p);
   return true;
 }
 
 /**
- * Sends one prompt to the webchat tab and resolves with { text, url }.
+ * Sends one prompt to the resolved webchat tab and resolves with
+ * { text, url, platform, model }.
  * thread: { mode: 'current' } | { mode: 'new' } | { mode: 'continue', url }
+ * Routing is by platform hint / model id (see lib/routing.js); a missing
+ * explicitly named platform is a 503, never another platform's tab.
  */
-async function dispatchPrompt(promptText, files = [], { thread = { mode: 'current' } } = {}) {
-  const targetWs = await waitForBrowserSocket();
-  if (!targetWs) throw notConnectedError();
-
+async function dispatchPrompt(
+  promptText,
+  files = [],
+  { thread = { mode: 'current' }, tab = null, platform = null, modelId = undefined, toolStyle = undefined, style = undefined } = {}
+) {
   const filesArray = Array.isArray(files) ? files : files ? [files] : [];
   const resolvedFiles = filesArray.map((f, idx) => resolveFileItem(f, idx + 1)).filter(Boolean);
-  const id = `p${Date.now().toString(36)}-${++promptSeq}`;
 
+  let target = tab && tab.ws && tab.ws.readyState === 1 && tabsBySocket.get(tab.ws) === tab ? tab : null;
+  if (!target) {
+    const selection = await waitForResolvedTab({ modelId, platformHint: platform || (tab && tab.platform) }, TAB_WAIT_MS);
+    if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
+    target = selection.tab;
+  }
+  target.lastUsedAt = Date.now();
+  const targetHidden = isHiddenTab(target);
+  if (targetHidden) {
+    console.log(`\x1b[33m[Bridge] ${HIDDEN_TAB_WARNING}\x1b[0m`);
+  }
+
+  const id = `p${Date.now().toString(36)}-${++promptSeq}`;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       settlePending(id, (p) =>
         p.reject(new BridgeError(`The webchat did not answer within ${Math.round(PROMPT_TIMEOUT_MS / 1000)}s.`, 504))
       );
     }, PROMPT_TIMEOUT_MS);
-    pendingPrompt = { id, resolve, reject, timer, sentAt: Date.now(), thread: thread.mode, chars: String(promptText || '').length };
+    const pending = {
+      id,
+      platform: target.platform,
+      toolStyle: toolStyleForPlatform(target.platform, toolStyle !== undefined ? toolStyle : style),
+      ws: target.ws,
+      timer,
+      sentAt: Date.now(),
+      thread: thread.mode,
+      chars: String(promptText || '').length,
+      visibilityState: target.visibilityState || null,
+      hiddenWarning: targetHidden ? HIDDEN_TAB_WARNING : null,
+      resolve: (value) => resolve({ platform: target.platform, model: target.model, ...value }),
+      reject
+    };
+    pendingsById.set(id, pending);
 
-    targetWs.send(
-      JSON.stringify({
-        type: 'PROMPT',
-        id,
-        text: promptText,
-        files: resolvedFiles,
-        images: resolvedFiles,
-        safeMode: isSafeMode,
-        thread,
-        startTimeoutMs: START_TIMEOUT_MS,
-        maxWaitMs: MAX_GENERATION_MS
-      })
-    );
+    try {
+      target.ws.send(
+        JSON.stringify({
+          type: 'PROMPT',
+          id,
+          text: promptText,
+          files: resolvedFiles,
+          images: resolvedFiles,
+          safeMode: isSafeMode,
+          thread,
+          startTimeoutMs: START_TIMEOUT_MS,
+          maxWaitMs: MAX_GENERATION_MS
+        })
+      );
+    } catch (err) {
+      settlePending(id, (p) => p.reject(new BridgeError(`Could not send the prompt to ${target.platform}: ${err.message}`, 502)));
+    }
   });
 }
 
-function sendPromptToChrome(promptText, files = []) {
-  return dispatchPrompt(promptText, files).then((r) => r.text);
+function sendPromptToChrome(promptText, files = [], options = {}) {
+  return dispatchPrompt(promptText, files, options).then((r) => r.text);
 }
 
-function effectiveThreadMode() {
+function effectiveThreadMode(tab) {
   // An extension without thread support can only type into the open chat.
-  return browserCapabilities.includes('threads') ? THREAD_MODE : 'current';
+  const target = tab || getDefaultTab();
+  return target && target.capabilities.includes('threads') ? THREAD_MODE : 'current';
 }
 
-function newCallId() {
-  return `call_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+function effectiveThreadModeForPlatform(platform) {
+  return effectiveThreadMode(getTabForPlatform(platform));
+}
+
+function newCallId(prefix = 'call_') {
+  return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
 }
 
 /**
@@ -554,8 +868,16 @@ function newCallId() {
  * full transcript or only the new part, read tool calls back, and ask the
  * webchat to fix tool calls the harness could not use.
  */
-async function completeChat(payload) {
-  if (!getBrowserSocket() && !(await waitForBrowserSocket(10000))) throw notConnectedError();
+async function completeChat(payload, options = {}) {
+  // Route first, then queue on that platform: an id naming a platform with no
+  // tab is a 503 here, never a silent trip to whichever tab answered last.
+  // Callers without a model (the CLI agent loop) land on the default platform.
+  const modelId = options.modelId !== undefined ? options.modelId : payload.model;
+  const selection = await waitForResolvedTab({ modelId, platformHint: options.platform }, TAB_WAIT_MS);
+  if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
+  const platform = selection.platform;
+  const toolStyle = toolStyleForPlatform(platform, options.toolStyle !== undefined ? options.toolStyle : options.style);
+  const store = threadStoreFor(platform);
 
   return runQueued(async () => {
     const messages = Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : [];
@@ -570,15 +892,18 @@ async function completeChat(payload) {
     };
     for (const item of payload.files || payload.images || []) collectFile(item);
 
-    const mode = effectiveThreadMode();
-    const plan = mode === 'auto' ? threadStore.plan(messages, offeredTools) : { mode: mode === 'new' ? 'new' : 'current' };
+    const mode = effectiveThreadModeForPlatform(platform);
+    const plan = mode === 'auto' ? store.plan(messages, offeredTools, platform) : { mode: mode === 'new' ? 'new' : 'current' };
 
     // The full transcript is also what the harness pays for, so usage is estimated from it.
     const fullText = promptBuilder.buildFullPrompt(messages, {
       tools: offeredTools,
       toolChoice,
       toolDoc: TOOL_DOC,
-      collectFile: plan.mode === 'continue' ? null : collectFile
+      collectFile: plan.mode === 'continue' ? null : collectFile,
+      platform,
+      toolStyle,
+      style: toolStyle
     });
     let promptText = fullText;
     let thread = { mode: plan.mode === 'new' ? 'new' : 'current' };
@@ -590,47 +915,57 @@ async function completeChat(payload) {
         collectFile,
         allMessages: messages,
         toolsChanged: plan.toolsChanged,
-        systemMessages: plan.systemMessages
+        systemMessages: plan.systemMessages,
+        platform,
+        toolStyle,
+        style: toolStyle
       });
       thread = { mode: 'continue', url: plan.thread.url || null };
       if (!thread.url) thread = { mode: 'current' };
     }
 
     console.log(
-      `\x1b[90m[OpenAI Proxy] sending ${plan.mode === 'continue' ? 'delta' : 'full transcript'}: ${promptText.length} chars, ${offeredTools.length} tools\x1b[0m`
+      `\x1b[90m[OpenAI Proxy] sending ${plan.mode === 'continue' ? 'delta' : 'full transcript'} (style=${toolStyle}): ${promptText.length} chars, ${offeredTools.length} tools\x1b[0m`
     );
     if (promptText.length > 120000) {
       console.log(
         '\x1b[33m[OpenAI Proxy] Very long prompt. Webchats may refuse or truncate it; disable unused MCP servers or tools in the harness, or lower BRIDGE_TOOL_DESC_CHARS.\x1b[0m'
       );
     }
-    let result = await dispatchPrompt(promptText, files, { thread });
+    let result = await dispatchPrompt(promptText, files, { thread, platform, toolStyle });
     let parsed = parseToolCalls(result.text, parseTools);
     let retries = 0;
     while (parsed.problems.length && retries < TOOL_RETRIES) {
       retries++;
       console.log(`\x1b[33m[Tool Call Fix ${retries}/${TOOL_RETRIES}]\x1b[0m ${parsed.problems.join(' | ')}`);
       logActivity('system', { message: `Asked the webchat to fix its tool call: ${parsed.problems.join(' ')}` });
-      result = await dispatchPrompt(promptBuilder.buildCorrection(parsed.problems, parseTools), [], {
-        thread: { mode: 'current' }
+      result = await dispatchPrompt(promptBuilder.buildCorrection(parsed.problems, parseTools, { platform, toolStyle, style: toolStyle }), [], {
+        thread: { mode: 'current' },
+        platform,
+        toolStyle
       });
       parsed = parseToolCalls(result.text, parseTools);
     }
 
     const toolCalls = parsed.calls.map((c) => ({
-      id: newCallId(),
+      id: newCallId(options.toolCallIdPrefix || 'call_'),
       type: 'function',
       function: { name: c.name, arguments: JSON.stringify(c.arguments) }
     }));
 
     if (plan.mode !== 'current' && mode === 'auto') {
-      threadStore.record(plan, {
+      store.record(plan, {
         url: result.url,
+        platform,
         reply: { ids: toolCalls.map((c) => c.id), text: parsed.content }
       });
     }
 
     return {
+      platform: result.platform || platform,
+      toolStyle,
+      style: toolStyle,
+      model: result.model || (getTabForPlatform(platform) || {}).model || null,
       content: parsed.content,
       toolCalls,
       finishReason: toolCalls.length ? 'tool_calls' : 'stop',
@@ -645,7 +980,7 @@ async function completeChat(payload) {
         total_tokens: Math.ceil(fullText.length / 4) + Math.ceil((result.text || '').length / 4)
       }
     };
-  });
+  }, platform);
 }
 
 async function executeCliTool(call) {
@@ -670,7 +1005,7 @@ async function runAgentLoop(userGoal) {
   const maxTurns = 25;
 
   for (let turn = 1; turn <= maxTurns; turn++) {
-    console.log(`\n\x1b[36m[Turn ${turn}] Routing prompt to ${activePlatform} (${activeModel})...\x1b[0m`);
+    console.log(`\n\x1b[36m[Turn ${turn}] Routing prompt to ${defaultPlatformName()} (${defaultModelName()})...\x1b[0m`);
     let out;
     try {
       out = await completeChat({ messages, tools: CLI_TOOLS });
@@ -768,19 +1103,22 @@ async function handleChatCompletions(req, res) {
   }
 
   const stream = payload.stream === true;
-  const requestedModel = payload.model || activeModel;
+  const requestedModel = payload.model || defaultModelName();
   const completionId = `chatcmpl-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   const created = Math.floor(Date.now() / 1000);
   const toolCount = Array.isArray(payload.tools) ? payload.tools.length : 0;
   const started = Date.now();
 
-  if (!(await waitForBrowserSocket(10000))) {
-    sendJsonError(res, 503, notConnectedError().message);
+  // Resolve the tab before any streaming headers: a model naming a platform
+  // with no tab gets a plain JSON 503, even for streaming requests.
+  const selection = await waitForResolvedTab({ modelId: payload.model }, TAB_WAIT_MS);
+  if (!selection.tab) {
+    sendJsonError(res, 503, selection.explicit ? routing.missingTabMessage(selection.platform) : notConnectedError().message);
     return;
   }
 
   console.log(
-    `\n\x1b[36m[OpenAI Proxy] '${requestedModel}' -> ${activePlatform} (${(payload.messages || []).length} messages, ${toolCount} tools)...\x1b[0m`
+    `\n\x1b[36m[OpenAI Proxy] '${requestedModel}' -> ${selection.platform} (${(payload.messages || []).length} messages, ${toolCount} tools)...\x1b[0m`
   );
 
   // Streaming: answer with headers at once and keep the connection warm, since
@@ -799,10 +1137,10 @@ async function handleChatCompletions(req, res) {
 
   let out;
   try {
-    out = await completeChat(payload);
+    out = await completeChat(payload, { platform: selection.platform, toolStyle: toolStyleForPlatform(selection.platform) });
   } catch (err) {
     if (keepAlive) clearInterval(keepAlive);
-    logActivity('error', { source: requestedModel, message: err.message });
+    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
     if (stream) {
       res.write(`data: ${JSON.stringify({ error: { message: err.message, type: 'bridge_error', code: err.status || 502 } })}\n\n`);
       res.write('data: [DONE]\n\n');
@@ -816,6 +1154,7 @@ async function handleChatCompletions(req, res) {
 
   logActivity('prompt', {
     source: requestedModel,
+    platform: out.platform || selection.platform,
     prompt: out.sentText,
     response: out.rawText,
     elapsedMs: Date.now() - started
@@ -859,40 +1198,295 @@ async function handleChatCompletions(req, res) {
   );
 }
 
+/** OpenAI-shaped model list: one routing id per connected platform, plus legacy aliases. */
+function buildModelList() {
+  const now = Math.floor(Date.now() / 1000);
+  const seen = new Set();
+  const data = [];
+  const addModel = (id, ownedBy) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    data.push({ id, object: 'model', created: now, owned_by: ownedBy });
+  };
+  const ownedBy = { Gemini: 'google', 'Gemini Enterprise': 'google', ChatGPT: 'openai', Claude: 'anthropic' };
+  for (const platform of routing.PLATFORMS) {
+    if (liveTabs().some((t) => t.platform === platform)) {
+      addModel(routing.modelIdForPlatform(platform), ownedBy[platform] || platform.toLowerCase());
+    }
+  }
+  // Legacy aliases keep working (they route to the default platform,
+  // except the ones naming Claude/ChatGPT above).
+  for (const [id, owner] of [
+    ['gemini-4-hydrogen', 'google'],
+    ['hydrogen', 'google'],
+    ['hydrogen-low', 'google'],
+    ['gemini-4-hydrogen-low', 'google'],
+    ['hydrogen-medium', 'google'],
+    ['gemini-4-hydrogen-medium', 'google'],
+    ['hydrogen-high', 'google'],
+    ['gemini-4-hydrogen-high', 'google'],
+    ['gemini-hydrogen', 'google'],
+    ['argon', 'google'],
+    ['gemini-4-argon', 'google'],
+    ['gpt-6.1-sol', 'openai'],
+    ['gpt-6-astra', 'openai'],
+    ['fable-5.5', 'anthropic'],
+    ['fable-5.1', 'anthropic'],
+    ['claude-opus-5-5', 'anthropic'],
+    ['gemini-web', 'google']
+  ]) {
+    addModel(id, owner);
+  }
+  return data;
+}
+
+function wantsAnthropicModels(req) {
+  return !!(req.headers && 'anthropic-version' in req.headers);
+}
+
+function sendAnthropicError(res, status, type, message) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(anthropicApi.anthropicError(type, message)));
+}
+
+/** Anthropic error mapping: 400 invalid, 503 overloaded, everything else (incl. timeouts) api_error/500. */
+function anthropicErrorFor(err) {
+  const status = err && err.status;
+  if (status === 400) return { status: 400, type: 'invalid_request_error' };
+  if (status === 503) return { status: 503, type: 'overloaded_error' };
+  return { status: 500, type: 'api_error' };
+}
+
+async function handleAnthropicMessages(req, res) {
+  let payload;
+  try {
+    payload = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch (err) {
+    sendAnthropicError(res, 400, 'invalid_request_error', `Invalid JSON body: ${err.message}`);
+    return;
+  }
+
+  let translated;
+  try {
+    translated = anthropicApi.translateRequest(payload);
+  } catch (err) {
+    if (err && err.status === 400) {
+      sendAnthropicError(res, 400, 'invalid_request_error', err.message);
+    } else {
+      sendAnthropicError(res, 500, 'api_error', err && err.message ? err.message : 'internal error');
+    }
+    return;
+  }
+  const openAI = translated.payload;
+  if (translated.skippedServerTools.length) {
+    console.log(
+      `\x1b[33m[Anthropic Proxy] ignoring server tool(s) with no input_schema: ${translated.skippedServerTools
+        .map((t) => t.type || t.name || 'unknown')
+        .join(', ')}\x1b[0m`
+    );
+  }
+  if (!openAI.messages.some((m) => m.role !== 'system')) {
+    sendAnthropicError(res, 400, 'invalid_request_error', 'messages must contain at least one user message');
+    return;
+  }
+
+  const requestedModel =
+    typeof payload.model === 'string' && payload.model.trim() ? payload.model : defaultModelName();
+  openAI.model = requestedModel;
+  const stream = payload.stream === true;
+  const messageId = anthropicApi.newMessageId();
+  const inputTokens = anthropicApi.estimateInputTokens(payload);
+  const toolCount = Array.isArray(openAI.tools) ? openAI.tools.length : 0;
+  const started = Date.now();
+
+  // Resolve the tab before any streaming headers: a model naming a platform
+  // with no tab gets a plain JSON 503, even for streaming requests. Real
+  // Anthropic ids (claude-*) fall back to the default tab instead (see
+  // waitForAnthropicTab).
+  const selection = await waitForAnthropicTab(requestedModel);
+  if (!selection.tab) {
+    sendAnthropicError(
+      res,
+      503,
+      'overloaded_error',
+      selection.explicit ? routing.missingTabMessage(selection.platform) : notConnectedError().message
+    );
+    return;
+  }
+
+  console.log(
+    `\n\x1b[36m[Anthropic Proxy] '${requestedModel}' -> ${selection.platform} tab (served by ${selection.platform} tab${
+      selection.anthropicFallback ? ', real Anthropic id with no Claude tab; served by the default tab' : ''
+    }, ${openAI.messages.length} messages, ${toolCount} tools)...\x1b[0m`
+  );
+
+  // Streaming: headers and message_start at once, then a ping every 15s
+  // while the webchat works, so Anthropic clients do not time out.
+  let keepAlive = null;
+  if (stream) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+    const startEvent = anthropicApi.messageStartEvent({ id: messageId, model: requestedModel, inputTokens });
+    res.write(anthropicApi.sse(startEvent.type, startEvent));
+    res.write(anthropicApi.sse('ping', anthropicApi.pingEvent()));
+    keepAlive = setInterval(() => {
+      try {
+        res.write(anthropicApi.sse('ping', anthropicApi.pingEvent()));
+      } catch {}
+    }, 15000);
+    res.on('close', () => {
+      if (keepAlive) clearInterval(keepAlive);
+    });
+  }
+
+  let out;
+  try {
+    out = await completeChat(openAI, {
+      platform: selection.platform,
+      modelId: requestedModel,
+      toolStyle: toolStyleForPlatform(selection.platform),
+      toolCallIdPrefix: 'toolu_'
+    });
+  } catch (err) {
+    if (keepAlive) clearInterval(keepAlive);
+    const mapped = anthropicErrorFor(err);
+    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+    if (stream) {
+      try {
+        res.write(anthropicApi.sse('error', anthropicApi.anthropicError(mapped.type, err.message)));
+      } catch {}
+      res.end();
+    } else {
+      sendAnthropicError(res, mapped.status, mapped.type, err.message);
+    }
+    return;
+  }
+  if (keepAlive) clearInterval(keepAlive);
+
+  logActivity('prompt', {
+    source: requestedModel,
+    platform: out.platform || selection.platform,
+    prompt: out.sentText,
+    response: out.rawText,
+    elapsedMs: Date.now() - started
+  });
+  console.log(
+    `\x1b[90m[Anthropic Proxy] thread=${out.threadMode} tool_calls=${out.toolCalls.length}${out.retries ? ` fixes=${out.retries}` : ''}${
+      out.problems.length ? ` unresolved=${out.problems.length}` : ''
+    }\x1b[0m`
+  );
+
+  const anthropicResponse = anthropicApi.toAnthropicResponse(out, {
+    id: messageId,
+    model: requestedModel,
+    inputTokens,
+    stopSequences: payload.stop_sequences
+  });
+
+  if (stream) {
+    // message_start and the first ping went out already; emit the blocks,
+    // message_delta and message_stop that follow them.
+    const events = anthropicApi.buildStreamEvents(anthropicResponse);
+    try {
+      for (const event of events.slice(2)) {
+        res.write(anthropicApi.sse(event.type, event));
+      }
+    } catch {}
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, { 'Content-Type': 'application/json', 'X-Bridge-Thread': out.threadMode });
+  res.end(JSON.stringify(anthropicResponse));
+}
+
+async function handleAnthropicCountTokens(req, res) {
+  let payload;
+  try {
+    payload = JSON.parse((await readRequestBody(req)) || '{}');
+  } catch (err) {
+    sendAnthropicError(res, 400, 'invalid_request_error', `Invalid JSON body: ${err.message}`);
+    return;
+  }
+  try {
+    anthropicApi.translateRequest(payload);
+  } catch (err) {
+    sendAnthropicError(res, 400, 'invalid_request_error', err.message);
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ input_tokens: anthropicApi.estimateInputTokens(payload) }));
+}
+
 function start() {
   pwa.attach({
-    getState: () => ({
-      connected: !!(browserSocket && browserSocket.readyState === 1),
-      platform: activePlatform,
-      model: activeModel,
-      safeMode: isSafeMode,
-      pending: !!pendingPrompt,
-      threadMode: effectiveThreadMode(),
-      threads: threadStore.summary().slice(0, 10),
-      extensionVersion: browserVersion,
-      capabilities: browserCapabilities,
-      inFlight: pendingPrompt
-        ? {
-            id: pendingPrompt.id,
-            thread: pendingPrompt.thread,
-            promptChars: pendingPrompt.chars,
-            waitingMs: Date.now() - pendingPrompt.sentAt
-          }
-        : null,
-      extensionLog: extensionLog.slice(-12),
-      queueDepth: promptQueueDepth,
-      stagedFiles: Array.from(stagedFiles.entries()).map(([id, f]) => ({ id, name: f.name, size: f.size })),
-      port: WS_PORT,
-      activitySeq,
-      session: sessionInfo,
-      extensionBackground: !!(controllerSocket && controllerSocket.readyState === 1)
-    }),
+    getState: () => {
+      // Top-level fields describe the default tab (for the PWA); `tabs`
+      // lists every connected webchat tab, one entry per socket.
+      const defaultTab = getDefaultTab();
+      const tabs = liveTabs().map((tab) => {
+        const inFlight = tabInFlight(tab);
+        return {
+          platform: tab.platform,
+          model: tab.model,
+          url: stripUrlQuery(tab.url),
+          ready: tab.ready,
+          session: { signedIn: tab.session.signedIn, account: tab.session.account },
+          capabilities: tab.capabilities,
+          version: tab.version,
+          focused: tab.focused,
+          visibilityState: tab.visibilityState || null,
+          visible: tab.visibilityState ? tab.visibilityState === 'visible' : null,
+          connectedAt: tab.connectedAt,
+          lastSeenAt: tab.lastSeenAt,
+          lastUsedAt: tab.lastUsedAt || null,
+          lastFocusedAt: tab.lastFocusedAt || null,
+          inFlight: !!inFlight,
+          pending: inFlight
+        };
+      });
+      const defaultInFlight = defaultTab ? tabInFlight(defaultTab) : null;
+      return {
+        connected: tabs.length > 0,
+        tabs,
+        platform: defaultTab ? defaultTab.platform : 'Gemini',
+        defaultPlatform: defaultTab ? defaultTab.platform : null,
+        model: defaultTab ? defaultTab.model : 'gemini-web',
+        safeMode: isSafeMode,
+        pending: !!defaultInFlight,
+        threadMode: effectiveThreadMode(defaultTab),
+        threads: allThreadSummaries(10),
+        extensionVersion: defaultTab ? defaultTab.version : null,
+        capabilities: defaultTab ? defaultTab.capabilities : [],
+        visibilityState: defaultTab ? defaultTab.visibilityState || null : null,
+        focused: defaultTab ? defaultTab.focused : false,
+        inFlight: defaultInFlight,
+        extensionLog: extensionLog.slice(-12),
+        queueDepth: totalQueueDepth(),
+        stagedFiles: Array.from(stagedFiles.entries()).map(([id, f]) => ({ id, name: f.name, size: f.size })),
+        port: WS_PORT,
+        activitySeq,
+        session: defaultTab
+          ? {
+              signedIn: defaultTab.session.signedIn,
+              account: defaultTab.session.account,
+              url: stripUrlQuery(defaultTab.session.url || defaultTab.url),
+              reportedAt: defaultTab.session.reportedAt
+            }
+          : { signedIn: null, account: null, url: null, reportedAt: 0 },
+        extensionBackground: !!(controllerSocket && controllerSocket.readyState === 1)
+      };
+    },
     getActivity: () => ACTIVITY_LOG.slice(0, 50),
     clearActivity: () => {
       ACTIVITY_LOG.length = 0;
       activitySeq++;
     },
-    sendPrompt: (text, files) => sendPromptToChromeQueued(text, files),
+    sendPrompt: (text, files, options) => sendPromptToChromeQueued(text, files, options),
     openTab: (platform) => requestExtensionTab(platform),
     reloadExtension: () => reloadExtension(),
     getDiag: () => requestBrowserDiag(),
@@ -917,33 +1511,39 @@ function start() {
     if (pwa.handle(req, res, pathname)) return;
 
     if (req.method === 'GET' && pathname === '/v1/models') {
+      const data = buildModelList();
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      const now = Math.floor(Date.now() / 1000);
-      res.end(
-        JSON.stringify({
-          object: 'list',
-          data: [
-            { id: activeModel, object: 'model', created: now, owned_by: activePlatform.toLowerCase() },
-            { id: 'gemini-4-hydrogen', object: 'model', created: now, owned_by: 'google' },
-            { id: 'hydrogen', object: 'model', created: now, owned_by: 'google' },
-            { id: 'hydrogen-low', object: 'model', created: now, owned_by: 'google' },
-            { id: 'gemini-4-hydrogen-low', object: 'model', created: now, owned_by: 'google' },
-            { id: 'hydrogen-medium', object: 'model', created: now, owned_by: 'google' },
-            { id: 'gemini-4-hydrogen-medium', object: 'model', created: now, owned_by: 'google' },
-            { id: 'hydrogen-high', object: 'model', created: now, owned_by: 'google' },
-            { id: 'gemini-4-hydrogen-high', object: 'model', created: now, owned_by: 'google' },
-            { id: 'gemini-hydrogen', object: 'model', created: now, owned_by: 'google' },
-            { id: 'argon', object: 'model', created: now, owned_by: 'google' },
-            { id: 'gemini-4-argon', object: 'model', created: now, owned_by: 'google' },
-            { id: 'gpt-6.1-sol', object: 'model', created: now, owned_by: 'openai' },
-            { id: 'gpt-6-astra', object: 'model', created: now, owned_by: 'openai' },
-            { id: 'fable-5.5', object: 'model', created: now, owned_by: 'anthropic' },
-            { id: 'fable-5.1', object: 'model', created: now, owned_by: 'anthropic' },
-            { id: 'claude-opus-5-5', object: 'model', created: now, owned_by: 'anthropic' },
-            { id: 'gemini-web', object: 'model', created: now, owned_by: 'google' }
-          ]
-        })
-      );
+      if (wantsAnthropicModels(req)) {
+        res.end(JSON.stringify(anthropicApi.toAnthropicModels(data)));
+      } else {
+        res.end(JSON.stringify({ object: 'list', data }));
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && pathname.startsWith('/v1/models/')) {
+      const modelId = decodeURIComponent(pathname.slice('/v1/models/'.length));
+      const found = buildModelList().find((m) => m.id === modelId);
+      const anthropicStyle = wantsAnthropicModels(req);
+      if (found) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(anthropicStyle ? anthropicApi.toAnthropicModel(found) : found));
+        return;
+      }
+      // Real Anthropic ids are accepted by /v1/messages, so an Anthropic-style
+      // lookup for one answers with a model object even though it is not a
+      // bridge routing id in the list above.
+      if (anthropicStyle && anthropicApi.isRealAnthropicModelId(modelId)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(anthropicApi.toAnthropicModel(modelId)));
+        return;
+      }
+      if (anthropicStyle) {
+        sendAnthropicError(res, 404, 'not_found_error', `model: ${modelId}`);
+      } else {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `model not found: ${modelId}`, type: 'invalid_request_error' } }));
+      }
       return;
     }
 
@@ -1017,24 +1617,18 @@ function start() {
           const autoSend = parsedUrl.searchParams.get('send') === 'true' || !!promptParam;
 
           if (autoSend) {
-            const targetWs = browserSocket || activeSocket;
-            if (!targetWs || targetWs.readyState !== 1) {
+            const defaultTab = getDefaultTab();
+            if (!defaultTab) {
               res.writeHead(503, { 'Content-Type': 'application/json' });
-              res.end(
-                JSON.stringify({
-                  error: {
-                    message: `Browser extension is not connected on ws://localhost:${WS_PORT}. Please open ${activePlatform} in Chrome.`
-                  }
-                })
-              );
+              res.end(JSON.stringify({ error: { message: notConnectedError().message } }));
               return;
             }
             console.log(
-              `\n\x1b[35m[HTTP Upload]\x1b[0m Forwarding ${filesToStage.length} attached file(s) to ${activePlatform} (${activeModel})...`
+              `\n\x1b[35m[HTTP Upload]\x1b[0m Forwarding ${filesToStage.length} attached file(s) to ${defaultTab.platform} (${defaultTab.model || 'unknown'})...`
             );
             const promptToSend = promptParam || 'Please inspect and analyze this uploaded file.';
             const uploadStarted = Date.now();
-            const responseText = await sendPromptToChromeQueued(promptToSend, filesToStage);
+            const responseText = await sendPromptToChromeQueued(promptToSend, filesToStage, { platform: defaultTab.platform });
             logActivity('prompt', {
               source: 'upload',
               prompt: `${promptToSend} (${filesToStage.length} file${filesToStage.length === 1 ? '' : 's'})`,
@@ -1066,6 +1660,18 @@ function start() {
       return;
     }
 
+    // Anthropic API style: x-api-key / authorization / anthropic-version /
+    // anthropic-beta headers are accepted and ignored, CORS is set above.
+    if (req.method === 'POST' && pathname === '/v1/messages/count_tokens') {
+      handleAnthropicCountTokens(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/v1/messages') {
+      handleAnthropicMessages(req, res);
+      return;
+    }
+
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'Not found' } }));
   });
@@ -1079,61 +1685,36 @@ function start() {
     ws.on('message', async (message) => {
       try {
         const data = JSON.parse(message);
-        if (data.type === 'HELLO' || data.type === 'STATUS') {
-          const isNewSocket = browserSocket !== ws;
-          const prevPlatform = activePlatform;
-          const prevModel = activeModel;
-          browserSocket = ws;
-          activeSocket = ws;
-          if (data.platform) activePlatform = data.platform;
-          if (data.model) activeModel = data.model;
-          if (data.type === 'HELLO') {
-            browserCapabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
-            browserVersion = data.version || null;
-            if (THREAD_MODE !== 'current' && !browserCapabilities.includes('threads')) {
-              console.log(
-                '\x1b[33m[Bridge] This extension build cannot open or switch webchat conversations; using --thread-mode current. Reload the extension to update it.\x1b[0m'
-              );
-            }
-          }
-          if (typeof data.signedIn === 'boolean' || data.signedIn === null) {
-            sessionInfo.signedIn = data.signedIn;
-            sessionInfo.account = data.account || null;
-            sessionInfo.url = data.url || sessionInfo.url;
-            sessionInfo.reportedAt = Date.now();
-          }
-          if (data.log) {
-            extensionLog.push({ at: Date.now(), line: String(data.log).slice(0, 300) });
-            if (extensionLog.length > 30) extensionLog.shift();
-            console.log(`\x1b[34m[Extension Log]\x1b[0m ${data.log}`);
-          }
-          if (data.type === 'HELLO' || isNewSocket || activePlatform !== prevPlatform || activeModel !== prevModel) {
-            console.log(`\n\x1b[32m[Bridge Connected]\x1b[0m Platform: ${activePlatform} | Model: ${activeModel}`);
-            logActivity('system', { message: `Bridge connected: ${activePlatform} (${activeModel})` });
-          }
-        } else if (data.type === 'DIAG_RESULT' && pendingDiagResolver) {
+        if (data.type === 'HELLO' || data.type === 'STATUS' || data.type === 'FOCUS') {
+          // Content-script tab announcing itself. Each socket keeps its own
+          // record, so tabs of different platforms stay connected side by
+          // side instead of fighting over a single "active" slot.
+          upsertTab(ws, data);
+        } else if (data.type === 'DIAG_RESULT' && pendingDiagResolver && ws === pendingDiagWs) {
           const resolveDiag = pendingDiagResolver;
           pendingDiagResolver = null;
+          pendingDiagWs = null;
           resolveDiag(data.data);
         } else if (data.type === 'BG_PING') {
           /* keepalive from extension background worker */
         } else if (data.type === 'RESPONSE') {
-          const matched = settlePending(data.id, (p) => p.resolve({ text: data.text || '', url: data.url || null }));
+          const matched = settlePending(data.id, (p) => p.resolve({ text: data.text || '', url: data.url || null }), ws);
           if (!matched) console.log(`\x1b[90m[Bridge] Ignored a stale webchat response (${data.id || 'no id'})\x1b[0m`);
         } else if (data.type === 'ERROR') {
           console.error(`\x1b[31m[Extension Error]\x1b[0m ${data.message}`);
-          settlePending(data.id, (p) => p.reject(new BridgeError(data.message, 502)));
+          settlePending(data.id, (p) => p.reject(new BridgeError(data.message, 502)), ws);
         } else if (data.type === 'EXTENSION_BG') {
           controllerSocket = ws;
           ws.send(JSON.stringify({ type: 'BG_ACK', port: WS_PORT }));
-        } else if ((data.type === 'PROMPT' || data.messages) && ws !== browserSocket) {
+        } else if ((data.type === 'PROMPT' || data.messages) && !tabsBySocket.has(ws) && ws !== controllerSocket) {
           // Client calling via WebSocket directly (e.g. ws://localhost:8765)
           const wsStarted = Date.now();
           try {
             if (data.messages) {
-              const out = await completeChat(data);
+              const out = await completeChat(data, { platform: data.platform, modelId: data.model });
               logActivity('prompt', {
                 source: 'websocket',
+                platform: out.platform,
                 prompt: out.sentText,
                 response: out.rawText,
                 elapsedMs: Date.now() - wsStarted
@@ -1143,9 +1724,15 @@ function start() {
               );
             } else {
               const clientFiles = (data.files || data.images || []).map((f, i) => resolveFileItem(f, i + 1)).filter(Boolean);
-              console.log(`\n\x1b[36m[Client WS] Routing request to ${activePlatform} (Attachments: ${clientFiles.length})...\x1b[0m`);
-              const resText = await sendPromptToChromeQueued(data.text || '', clientFiles);
-              logActivity('prompt', { source: 'websocket', prompt: data.text || '', response: resText, elapsedMs: Date.now() - wsStarted });
+              const selection = selectTabFor({ modelId: data.model, platformHint: data.platform });
+              console.log(
+                `\n\x1b[36m[Client WS] Routing request to ${selection.platform || 'default tab'} (Attachments: ${clientFiles.length})...\x1b[0m`
+              );
+              const resText = await sendPromptToChromeQueued(data.text || '', clientFiles, {
+                modelId: data.model,
+                platform: data.platform
+              });
+              logActivity('prompt', { source: 'websocket', platform: selection.platform, prompt: data.text || '', response: resText, elapsedMs: Date.now() - wsStarted });
               ws.send(JSON.stringify({ type: 'RESPONSE', text: resText }));
             }
           } catch (wsErr) {
@@ -1159,11 +1746,16 @@ function start() {
 
     ws.on('close', () => {
       if (ws === controllerSocket) controllerSocket = null;
-      if (ws === browserSocket || ws === activeSocket) {
-        console.log('\n\x1b[31m[Bridge Disconnected]\x1b[0m Browser extension detached.');
-        logActivity('system', { message: 'Bridge disconnected: webchat tab closed or extension reloaded' });
-        browserSocket = null;
-        activeSocket = null;
+      // Only this socket's tab goes away. In-flight prompts stay registered:
+      // if the page navigated (thread switch), the reopened tab answers on a
+      // new socket with the same prompt id; otherwise they time out.
+      const tab = removeTab(ws);
+      if (tab) {
+        const others = liveTabs().filter((t) => t.platform === tab.platform).length;
+        console.log(
+          `\n\x1b[31m[Bridge Disconnected]\x1b[0m Platform: ${tab.platform} tab closed or extension reloaded.${others ? ` (${others} other ${tab.platform} tab(s) still connected)` : ''}`
+        );
+        logActivity('system', { message: `Bridge disconnected: ${tab.platform} tab closed or extension reloaded` });
       }
     });
   });
@@ -1171,11 +1763,12 @@ function start() {
   server.listen(WS_PORT, () => {
     console.log(`\x1b[35m=== Gemini Bridge Orchestrator & Universal Proxy ===\x1b[0m`);
     console.log(`HTTP/OpenAI API: http://localhost:${WS_PORT}/v1`);
+    console.log(`Anthropic API:   POST /v1/messages at http://localhost:${WS_PORT}/v1/messages`);
     console.log(`Control Panel:   http://localhost:${WS_PORT}/  (installable PWA)`);
     console.log(`File Upload:     POST http://localhost:${WS_PORT}/upload, /v1/files`);
     console.log(`WebSocket Bridge: ws://localhost:${WS_PORT}`);
     console.log(`Safety Mode:     ${isSafeMode ? '\x1b[32mEnabled (1500ms pacing + humanized jitter)\x1b[0m' : '\x1b[33mDisabled (--fast active)\x1b[0m'}`);
-    console.log(`Waiting for browser connection (Gemini / ChatGPT / Claude)...`);
+    console.log(`Waiting for browser connection (Gemini / Gemini Enterprise / ChatGPT / Claude)...`);
   });
 
   const rl = readline.createInterface({
@@ -1198,7 +1791,7 @@ function start() {
       process.exit(0);
     }
 
-    if (!activeSocket) {
+    if (!liveTabs().length) {
       console.log('\x1b[33mNotice: Browser extension is not connected yet.\x1b[0m');
       console.log('1. Open Chrome at https://gemini.google.com, https://chatgpt.com, or https://claude.ai');
       console.log('2. Ensure the unpacked Gemini Bridge extension is loaded and active.');
@@ -1250,7 +1843,7 @@ function start() {
 
       console.log(`\x1b[35m[File Upload]\x1b[0m Staging ${fileObj.name} (${fileObj.type}, ${fileObj.size} bytes)...`);
       try {
-        console.log(`\x1b[36m[Turn 1] Uploading to ${activePlatform} (${activeModel}) and submitting prompt...\x1b[0m`);
+        console.log(`\x1b[36m[Turn 1] Uploading to ${defaultPlatformName()} (${defaultModelName()}) and submitting prompt...\x1b[0m`);
         const resText = await sendPromptToChromeQueued(promptText, [fileObj]);
         console.log(`\n\x1b[32m=== Assistant Response ===\x1b[0m\n${resText}\n`);
       } catch (err) {

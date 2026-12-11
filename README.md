@@ -45,7 +45,7 @@ Safety Mode is enabled by default across both the CLI orchestrator and Chrome ex
 
 - **Works with any model selected in the web app**: You choose the model in the UI (like **Gemini 4 Hydrogen (Low / Medium / High)**, **Argon**, **GPT-6.1 Sol**, **GPT-6 Astra**, **Fable 5.5 / 5.1**, or **Claude Opus 5.5**), and the bridge uses it dynamically.
 - **First-class Google Antigravity SDK & PWA support**: Use `LocalOpenAIAgentConfig` to run agentic loops powered by Gemini 4 Hydrogen in your standalone Gemini Chrome PWA or browser tab.
-- **Universal webchat support**: One Chrome extension works across `gemini.google.com`, `chatgpt.com`, and `claude.ai`.
+- **Universal webchat support**: One Chrome extension works across `gemini.google.com`, `vertexaisearch.cloud.google` (Google Gemini Enterprise), `chatgpt.com`, and `claude.ai`.
 - **OpenAI-compatible server**: Drop `http://localhost:8765/v1` into Cursor, Antigravity, OpenClaude, Continue.dev, or the Python OpenAI SDK.
 - **Autonomous terminal loop**: Run commands and edits through the `gemini-bridge>` CLI with markdown tool blocks.
 - **Local tool runner**: Executes shell commands, reads file slices, and writes files safely on your local disk with output limits.
@@ -215,7 +215,7 @@ This is the default and safest method. It uses your real Chrome window with genu
 1. Open Google Chrome and go to `chrome://extensions/`.
 2. Turn on **Developer mode** in the top right corner.
 3. Click **Load unpacked** and select the `chrome-extension/` directory.
-4. Open [Gemini](https://gemini.google.com), [ChatGPT](https://chatgpt.com), or [Claude](https://claude.ai) in a tab and select your preferred model.
+4. Open [Gemini](https://gemini.google.com), [Gemini Enterprise](https://vertexaisearch.cloud.google), [ChatGPT](https://chatgpt.com), or [Claude](https://claude.ai) in a tab and select your preferred model.
 5. Keep this Chrome window open while coding (you can move it to a secondary monitor or background desktop workspace).
 6. The floating badge in the bottom-left will turn green: `Agent Bridge: Ready [Platform: Model | Safe Mode]`.
 
@@ -285,6 +285,58 @@ response = client.chat.completions.create(
 )
 print(response.choices[0].message.content)
 ```
+
+---
+
+## Using with OpenBot / multiple tabs
+
+OpenBot (and any other OpenAI-compatible harness) can use several webchat tabs at once. The requested **model id routes the request to that platform's tab** — tabs no longer fight over a single "active" slot, and a request never lands in the wrong chat.
+
+- **Provider**: base URL `http://localhost:8765/v1`, any API key (e.g. `gemini-bridge`).
+- **Routing ids**: `gemini-enterprise` → the Gemini Enterprise tab, `claude-web` → Claude, `chatgpt-web` → ChatGPT, `gemini-web` → the Gemini tab. `GET /v1/models` lists exactly the ids whose tabs are currently connected (plus the legacy aliases such as `gemini-4-hydrogen`, which keep working).
+- **Default platform**: ids that name no platform (`gemini-4-hydrogen`, `hydrogen`, `argon`, anything unknown) go to the default tab: `BRIDGE_DEFAULT_PLATFORM` when a tab for it is connected (e.g. `BRIDGE_DEFAULT_PLATFORM="Gemini Enterprise" npm start`), else the most recently used or focused tab, else any connected tab. The bridge's own CLI agent loop always uses the default tab.
+- **Missing tab**: if the named platform has no tab open, the request fails with HTTP 503 (`no Gemini Enterprise tab connected; open https://vertexaisearch.cloud.google/<…>/home/cid/<cid> …`) — it never silently falls back to another platform.
+- **Queues are per platform**: one prompt in flight per tab, so a slow tab does not block the others.
+- **Tool-call wording**: `BRIDGE_TOOL_STYLE` selects the prompt style (`auto` by default, or forced `protocol`/`script`); `auto` uses the plain "my local script" wording for Gemini Enterprise tabs and the protocol wording for the others — the chosen style shows in the bridge log and in `/api/status` in-flight prompts.
+- `GET /api/status` lists every connected tab under `tabs` (platform, model, url without query string, `focused`, `visibilityState`, `inFlight`), with the top-level fields still describing the default tab for the PWA.
+- **Hidden tabs are slow**: browsers throttle timers in background tabs, so routing prefers a visible tab and the bridge warns (`target tab is hidden; keep the Gemini Enterprise tab visible (own window) for full speed`) when a prompt still lands in a hidden one — keep the tab you route to visible, ideally in its own window.
+
+---
+
+## Anthropic API style
+
+Clients that speak the Anthropic API work too, through the same pipeline (routing, per-platform queues, threads, the tool-call repair loop) as `/v1/chat/completions`:
+
+- `POST /v1/messages` — Anthropic Messages request/response, including `tool_use`/`tool_result` history, `tools` with `input_schema`, `tool_choice`, `stop_sequences`, system prompts (string or text-block array) and SSE streaming (`message_start`, `ping`, `content_block_*`, `message_delta`, `message_stop`). Server-side Anthropic tools with no `input_schema` (e.g. `web_search_*`, `bash_*`, `text_editor_*`) are ignored and logged; the `x-api-key`, `authorization`, `anthropic-version` and `anthropic-beta` headers are accepted and ignored.
+- `POST /v1/messages/count_tokens` — `{input_tokens}`, a rough chars/4 estimate (the same estimate used for `usage.input_tokens`).
+- `GET /v1/models` and `GET /v1/models/{id}` — answer in Anthropic shape when the request carries an `anthropic-version` header, and keep the OpenAI shape otherwise.
+- Errors use the Anthropic shape (`{type:"error", error:{type, message}}`): `400 invalid_request_error`, `503 overloaded_error` when the tab a model names is not connected, `500 api_error` otherwise.
+
+**Model ids** route exactly like the OpenAI endpoint (`gemini-enterprise`, `claude-web`, …). Real Anthropic ids (`claude-*`, which Anthropic clients send by default) go to the Claude tab when one is connected and otherwise to the default tab rather than failing — the bridge log line says which tab served the request.
+
+### Claude Code and other Anthropic clients
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8765
+export ANTHROPIC_API_KEY=anything
+# then run your Anthropic-SDK / Claude Code client with model gemini-enterprise
+```
+
+```bash
+curl http://localhost:8765/v1/messages \
+  -H "x-api-key: anything" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{
+    "model": "gemini-enterprise",
+    "max_tokens": 1024,
+    "messages": [{ "role": "user", "content": "Say hello" }]
+  }'
+```
+
+### OpenBot with an Anthropic-style provider
+
+In OpenBot, add a provider set to **Anthropic** style with base URL `http://localhost:8765`, any API key (`anything` works), and model `gemini-enterprise` (or `claude-web` for the Claude tab). Tool calls come back as Anthropic `tool_use` blocks and `stop_reason: "tool_use"`, exactly as an Anthropic provider would return them.
 
 ---
 
@@ -482,7 +534,10 @@ The OpenAI API is stateless: a harness resends the whole history every turn. A w
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |
 | `--thread-mode` / `BRIDGE_THREAD_MODE` | `auto` | `auto`, `new` or `current` (see above) |
+| `BRIDGE_DEFAULT_PLATFORM` | _(unset)_ | Default tab for model ids that name no platform: `Gemini`, `Gemini Enterprise`, `ChatGPT` or `Claude` (see "Using with OpenBot / multiple tabs") |
+| `BRIDGE_TAB_WAIT_MS` | `10000` | How long a request waits for its target tab to (re)connect before failing with 503 |
 | `BRIDGE_TOOL_RETRIES` | `2` | Times the bridge asks the webchat to fix an unusable tool call |
+| `BRIDGE_TOOL_STYLE` | `auto` | Prompt wording for tool calls: `auto` (script wording for Gemini Enterprise, protocol wording for the other platforms), or forced `protocol` / `script` |
 | `BRIDGE_START_TIMEOUT_MS` | `60000` | Error out if the webchat has not started answering by then |
 | `BRIDGE_MAX_GENERATION_MS` | `600000` | Error out if one answer takes longer (thinking models can take minutes) |
 | `BRIDGE_TOOL_DESC_CHARS` | `500` | Cap per tool description in the prompt (`0` sends the full text) |
@@ -498,8 +553,10 @@ Failures come back as HTTP errors (`502` from the page, `503` not connected, `50
 
 ### Endpoints
 
-- `GET /v1/models`: Lists active browser models and standard aliases.
+- `GET /v1/models`: Lists active browser models and standard aliases. With an `anthropic-version` header the list (and `GET /v1/models/{id}`) uses the Anthropic model shape instead.
 - `POST /v1/chat/completions`: OpenAI chat completions with `tools`, `tool_choice`, streaming SSE (`stream_options.include_usage` supported) and estimated `usage`. On non-streaming replies the `X-Bridge-Thread` header says whether the request opened a `new` chat, continued one (`continue`) or used the open one (`current`).
+- `POST /v1/messages`: Anthropic Messages API (see "Anthropic API style" above), with streaming SSE, `tool_use`/`tool_result` and Anthropic-shaped errors.
+- `POST /v1/messages/count_tokens`: Anthropic-style token-count estimate (`{input_tokens}`, chars/4).
 - `WS ws://localhost:8765`: Bi-directional bridge socket used by the browser extension.
 
 ### WebSocket Messages

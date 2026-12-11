@@ -1,0 +1,1871 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const EXT_DIR = path.join(__dirname, '..', 'chrome-extension');
+
+test('manifest.json includes vertexaisearch.cloud.google permissions and matches', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+  assert.ok(manifest.host_permissions.includes('https://vertexaisearch.cloud.google/*'));
+  assert.ok(manifest.host_permissions.includes('https://*.vertexaisearch.cloud.google/*'));
+  assert.ok(manifest.content_scripts[0].matches.includes('https://vertexaisearch.cloud.google/*'));
+  assert.ok(manifest.content_scripts[0].matches.includes('https://*.vertexaisearch.cloud.google/*'));
+});
+
+test('manifest.json registers enterprise-main.js as a MAIN-world script for Enterprise hosts only', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+  assert.ok(fs.existsSync(path.join(EXT_DIR, 'enterprise-main.js')));
+  const mainScripts = manifest.content_scripts.filter((s) => s.world === 'MAIN');
+  assert.equal(mainScripts.length, 1);
+  assert.deepEqual(mainScripts[0].js, ['enterprise-main.js']);
+  assert.equal(mainScripts[0].run_at, 'document_idle');
+  for (const match of mainScripts[0].matches) {
+    assert.match(match, /vertexaisearch\.cloud\.google(?:\.com)?/);
+  }
+  assert.ok(mainScripts[0].matches.includes('https://vertexaisearch.cloud.google/*'));
+  assert.ok(mainScripts[0].matches.includes('https://*.vertexaisearch.cloud.google/*'));
+  assert.ok(mainScripts[0].matches.includes('https://vertexaisearch.cloud.google.com/*'));
+  assert.ok(mainScripts[0].matches.includes('https://*.vertexaisearch.cloud.google.com/*'));
+  assert.equal(mainScripts[0].matches.some((m) => m.includes('gemini.google.com') || m.includes('chatgpt') || m.includes('claude')), false);
+});
+
+/* ---------------- background.js harness ---------------- */
+
+function createBackgroundHarness({ stored = {}, existingTabs = [] } = {}) {
+  const code = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
+  const storageData = { ...stored };
+  const createdTabs = [];
+  const updatedTabs = [];
+  const sentTabMessages = [];
+  const intervals = new Map();
+  let nextIntervalId = 1;
+  let runtimeMessageListener = null;
+  let tabUpdatedListener = null;
+  let tabRemovedListener = null;
+
+  const pickStored = (keys) => {
+    const out = {};
+    for (const k of keys) if (Object.prototype.hasOwnProperty.call(storageData, k)) out[k] = storageData[k];
+    return out;
+  };
+
+  const chromeMock = {
+    storage: {
+      local: {
+        get: async (keys) => {
+          if (Array.isArray(keys)) return pickStored(keys);
+          if (typeof keys === 'string') return pickStored([keys]);
+          if (keys && typeof keys === 'object') return { ...keys, ...pickStored(Object.keys(keys)) };
+          return { ...storageData };
+        },
+        set: async (obj) => {
+          Object.assign(storageData, obj);
+        }
+      }
+    },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      onClicked: { addListener: () => {} }
+    },
+    alarms: {
+      get: async () => ({ name: 'bridge-health' }),
+      create: () => {},
+      onAlarm: { addListener: () => {} }
+    },
+    runtime: {
+      getManifest: () => ({ version: '1.2.0' }),
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onMessage: {
+        addListener: (fn) => {
+          runtimeMessageListener = fn;
+        }
+      },
+      reload: () => {}
+    },
+    tabs: {
+      query: async ({ url }) => {
+        if (Array.isArray(url) && url.some((u) => String(u).includes('vertexaisearch'))) {
+          return existingTabs.map((t) => ({ ...t }));
+        }
+        return [{ id: 1, windowId: 10 }];
+      },
+      create: async (opts) => {
+        createdTabs.push(opts);
+        return { id: 99, ...opts };
+      },
+      update: async (id, opts) => {
+        updatedTabs.push({ id, opts });
+      },
+      reload: async () => {},
+      sendMessage: async (tabId, message) => {
+        sentTabMessages.push({ tabId, message });
+      },
+      onUpdated: {
+        addListener: (fn) => {
+          tabUpdatedListener = fn;
+        }
+      },
+      onRemoved: {
+        addListener: (fn) => {
+          tabRemovedListener = fn;
+        }
+      }
+    },
+    windows: {
+      update: async () => {}
+    },
+    debugger: {
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async () => {}
+    }
+  };
+
+  const ctx = {
+    chrome: chromeMock,
+    fetch: async () => {
+      throw new Error('offline');
+    },
+    WebSocket: class {
+      close() {}
+    },
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: (cb, ms) => {
+      const id = nextIntervalId++;
+      intervals.set(id, { cb, ms });
+      return id;
+    },
+    clearInterval: (id) => {
+      intervals.delete(id);
+    },
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    Date,
+    Math,
+    JSON,
+    URL,
+    Object,
+    Array,
+    String,
+    Error
+  };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx);
+
+  return {
+    ctx,
+    storageData,
+    createdTabs,
+    updatedTabs,
+    sentTabMessages,
+    fireIntervals: (ms) => {
+      for (const entry of [...intervals.values()]) {
+        if (entry.ms === ms) entry.cb();
+      }
+    },
+    intervalCount: (ms) => [...intervals.values()].filter((entry) => entry.ms === ms).length,
+    notifyTabRemoved: (tabId) => tabRemovedListener && tabRemovedListener(tabId),
+    sendRuntimeMessage: (message, sender) =>
+      new Promise((resolve) => {
+        runtimeMessageListener(message, sender || { tab: { id: 7, url: 'https://vertexaisearch.cloud.google/us/home/cid/enterprise-123' } }, resolve);
+      }),
+    notifyTabUpdated: (tab) => tabUpdatedListener && tabUpdatedListener(tab.id, { url: tab.url }, tab)
+  };
+}
+
+test('background.js falls back to the Enterprise root when no home URL is stored', async () => {
+  const h = createBackgroundHarness();
+  const res = await h.ctx.openOrFocusWebchat('Gemini Enterprise');
+  assert.equal(res.opened, true);
+  assert.equal(h.createdTabs[0].url, 'https://vertexaisearch.cloud.google/');
+  assert.equal(h.updatedTabs.length, 0);
+});
+
+test('background.js stores the reported Enterprise home URL (query/session stripped) and opens it', async () => {
+  const h = createBackgroundHarness();
+  const reply = await h.sendRuntimeMessage({
+    type: 'ENTERPRISE_HOME_URL',
+    platform: 'Gemini Enterprise',
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/xyz-789/r/session/s1?foo=bar#frag'
+  });
+  assert.equal(reply.ok, true);
+  assert.equal(reply.url, 'https://vertexaisearch.cloud.google/us/home/cid/xyz-789');
+  assert.equal(h.storageData.enterpriseHomeUrl, 'https://vertexaisearch.cloud.google/us/home/cid/xyz-789');
+
+  const res = await h.ctx.openOrFocusWebchat('Gemini Enterprise');
+  assert.equal(res.opened, true);
+  assert.equal(h.createdTabs[0].url, 'https://vertexaisearch.cloud.google/us/home/cid/xyz-789');
+});
+
+test('background.js ignores home URL reports from other hosts', async () => {
+  const h = createBackgroundHarness();
+  const reply = await h.sendRuntimeMessage(
+    { type: 'ENTERPRISE_HOME_URL', platform: 'Gemini Enterprise', url: 'https://example.com/us/home/cid/nope' },
+    { tab: { id: 3, url: 'https://example.com/' } }
+  );
+  assert.equal(reply.ok, false);
+  assert.equal(h.storageData.enterpriseHomeUrl, undefined);
+});
+
+test('background.js moves an existing root (404) Enterprise tab to the stored home URL', async () => {
+  const stored = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123';
+  const h = createBackgroundHarness({
+    stored: { enterpriseHomeUrl: stored },
+    existingTabs: [{ id: 7, windowId: 3, url: 'https://vertexaisearch.cloud.google/' }]
+  });
+  const res = await h.ctx.openOrFocusWebchat('Gemini Enterprise');
+  assert.equal(res.opened, false);
+  assert.equal(h.createdTabs.length, 0);
+  assert.equal(h.updatedTabs.length, 1);
+  assert.equal(h.updatedTabs[0].id, 7);
+  assert.equal(h.updatedTabs[0].opts.url, stored);
+  assert.equal(h.updatedTabs[0].opts.active, true);
+});
+
+test('background.js does not hijack an Enterprise tab already on a conversation', async () => {
+  const h = createBackgroundHarness({
+    stored: { enterpriseHomeUrl: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123' },
+    existingTabs: [{ id: 7, windowId: 3, url: 'https://vertexaisearch.cloud.google/us/home/cid/other-999/r/session/s9' }]
+  });
+  const res = await h.ctx.openOrFocusWebchat('Gemini Enterprise');
+  assert.equal(res.opened, false);
+  assert.equal(h.updatedTabs.length, 1);
+  assert.equal(h.updatedTabs[0].id, 7);
+  assert.equal(h.updatedTabs[0].opts.active, true);
+  assert.equal(h.updatedTabs[0].opts.url, undefined);
+});
+
+test('background.js relays BRIDGE_TICK every 500ms while a prompt is in flight, and stops on finish/close', async () => {
+  const h = createBackgroundHarness();
+  const sender = (id) => ({ tab: { id, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123' } });
+
+  let reply = await h.sendRuntimeMessage({ type: 'BRIDGE_PROMPT_START' }, sender(42));
+  assert.equal(reply.ok, true);
+  assert.equal(h.intervalCount(500), 1, 'one 500ms tick timer for the in-flight tab');
+  h.fireIntervals(500);
+  h.fireIntervals(500);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.sentTabMessages)), [
+    { tabId: 42, message: { type: 'BRIDGE_TICK' } },
+    { tabId: 42, message: { type: 'BRIDGE_TICK' } }
+  ]);
+
+  // A second start for the same tab does not double the relay.
+  await h.sendRuntimeMessage({ type: 'BRIDGE_PROMPT_START' }, sender(42));
+  assert.equal(h.intervalCount(500), 1);
+
+  // Finish stops it.
+  reply = await h.sendRuntimeMessage({ type: 'BRIDGE_PROMPT_FINISH' }, sender(42));
+  assert.equal(reply.ok, true);
+  assert.equal(h.intervalCount(500), 0);
+  h.fireIntervals(500);
+  assert.equal(h.sentTabMessages.length, 2);
+
+  // Closing the tab stops it too, without affecting other tabs' relays.
+  await h.sendRuntimeMessage({ type: 'BRIDGE_PROMPT_START' }, sender(7));
+  await h.sendRuntimeMessage({ type: 'BRIDGE_PROMPT_START' }, sender(9));
+  assert.equal(h.intervalCount(500), 2);
+  h.notifyTabRemoved(7);
+  assert.equal(h.intervalCount(500), 1);
+  h.fireIntervals(500);
+  assert.equal(h.sentTabMessages[h.sentTabMessages.length - 1].tabId, 9);
+});
+
+test('tool protocol states the listed tools ARE connected through the harness', () => {
+  const { toolProtocol, buildDeltaPrompt } = require('../lib/prompt');
+  const tools = [
+    {
+      type: 'function',
+      function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }
+    }
+  ];
+  const text = toolProtocol(tools);
+  assert.match(text, /ARE connected and available through the harness/);
+  assert.match(text, /even if your own environment reports otherwise/);
+  assert.match(text, /tool_call block rather than using your own built-in tools/);
+
+  const delta = buildDeltaPrompt([{ role: 'user', content: 'hi' }], { tools });
+  assert.match(delta, /ARE connected through the harness even if your environment says otherwise/);
+});
+
+/**
+ * Tiny DOM + Shadow DOM test harness for verifying content.js against a
+ * vertexaisearch.cloud.google-style shadow-DOM component tree.
+ */
+function createEnterpriseDomHarness() {
+  const allElements = [];
+
+  class NodeBase {
+    constructor(nodeType) {
+      this.nodeType = nodeType;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.parentElement = null;
+      this._rootNode = null;
+      this._listeners = {};
+    }
+    appendChild(child) {
+      child.parentNode = this;
+      child.parentElement = this.nodeType === 1 ? this : null;
+      child._rootNode = this._rootNode || (this.nodeType === 11 ? this : null);
+      this.childNodes.push(child);
+      return child;
+    }
+    addEventListener(type, fn) {
+      (this._listeners[type] = this._listeners[type] || []).push(fn);
+    }
+    dispatchEvent(evt) {
+      evt.target = evt.target || this;
+      for (const fn of this._listeners[evt.type] || []) fn(evt);
+      return true;
+    }
+    getRootNode() {
+      return this._rootNode || doc;
+    }
+  }
+
+  class Element extends NodeBase {
+    constructor(tagName, attrs = {}) {
+      super(1);
+      this.tagName = tagName.toUpperCase();
+      this.attrs = { ...attrs };
+      this.style = {};
+      this.disabled = Boolean(attrs.disabled);
+      this._value = '';
+      this.shadowRoot = null;
+      this.rect = { left: 10, top: 10, width: 120, height: 36 };
+      allElements.push(this);
+    }
+    get id() {
+      return this.attrs.id || '';
+    }
+    set id(v) {
+      this.attrs.id = v;
+    }
+    get className() {
+      return this.attrs.class || '';
+    }
+    set className(v) {
+      this.attrs.class = v;
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v);
+    }
+    get textContent() {
+      return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+    }
+    set textContent(v) {
+      this.childNodes = v ? [{ nodeType: 3, nodeValue: String(v), parentNode: this }] : [];
+    }
+    get innerText() {
+      return this.textContent;
+    }
+    get outerHTML() {
+      return `<${this.tagName.toLowerCase()}></${this.tagName.toLowerCase()}>`;
+    }
+    get innerHTML() {
+      return '';
+    }
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? String(this.attrs[name]) : null;
+    }
+    setAttribute(name, val) {
+      this.attrs[name] = String(val);
+    }
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name);
+    }
+    getBoundingClientRect() {
+      return this.rect;
+    }
+    focus() {}
+    click() {
+      this.dispatchEvent({ type: 'click', bubbles: true });
+    }
+    remove() {}
+    attachShadow() {
+      const sr = new ShadowRoot(this);
+      this.shadowRoot = sr;
+      return sr;
+    }
+    querySelectorAll(selector) {
+      return matchSelector(this, selector);
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+  }
+
+  class ShadowRoot extends NodeBase {
+    constructor(host) {
+      super(11);
+      this.host = host;
+      this._rootNode = this;
+    }
+    querySelectorAll(selector) {
+      return matchSelector(this, selector);
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    }
+  }
+
+  function collectSubtree(root, out = []) {
+    for (const c of root.childNodes || []) {
+      if (c.nodeType === 1) {
+        out.push(c);
+        collectSubtree(c, out);
+      }
+    }
+    return out;
+  }
+
+  function matchesSimple(el, part) {
+    part = part.trim();
+    if (!part) return false;
+    if (part === '*') return true;
+    const negations = [];
+    const stripped = part.replace(/:not\(([^)]+)\)/g, (_m, inner) => {
+      negations.push(inner.trim());
+      return '';
+    });
+    for (const neg of negations) {
+      if (matchesSimple(el, neg)) return false;
+    }
+    const tagMatch = stripped.match(/^([a-zA-Z0-9_-]+)/);
+    if (tagMatch && el.tagName.toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+    const attrMatches = [...stripped.matchAll(/\[([^\]=*~|^$]+)(?:([*~|^$]?=)"([^"]*)")?(?:\s+i)?\]/g)];
+    for (const m of attrMatches) {
+      const attrName = m[1];
+      const op = m[2];
+      const expected = m[3];
+      const actual = el.getAttribute(attrName);
+      if (!op) {
+        if (actual === null) return false;
+      } else if (op === '=') {
+        if (actual === null || actual.toLowerCase() !== expected.toLowerCase()) return false;
+      } else if (op === '*=') {
+        if (actual === null || !actual.toLowerCase().includes(expected.toLowerCase())) return false;
+      }
+    }
+    if (stripped.includes('.')) {
+      const clsMatch = stripped.match(/\.([a-zA-Z0-9_-]+)/g) || [];
+      for (const c of clsMatch) {
+        const name = c.slice(1);
+        if (!(' ' + el.className + ' ').includes(' ' + name + ' ')) return false;
+      }
+    }
+    return true;
+  }
+
+  function matchSelector(scope, selector) {
+    const nodes = collectSubtree(scope);
+    const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+    const matched = [];
+    for (const el of nodes) {
+      for (const p of parts) {
+        if (p.includes(':has(')) continue;
+        if (p.replace(/\[[^\]]*\]/g, '').includes(' ')) continue;
+        if (matchesSimple(el, p)) {
+          matched.push(el);
+          break;
+        }
+      }
+    }
+    return matched;
+  }
+
+  const body = new Element('body');
+  const docEl = new Element('html');
+  docEl.appendChild(body);
+  const docListeners = {};
+  const doc = {
+    nodeType: 9,
+    documentElement: docEl,
+    body,
+    visibilityState: 'visible',
+    hasFocus: () => true,
+    createElement: (tag) => new Element(tag),
+    querySelectorAll: (sel) => matchSelector(docEl, sel),
+    querySelector: (sel) => matchSelector(docEl, sel)[0] || null,
+    addEventListener: (type, fn) => {
+      (docListeners[type] = docListeners[type] || []).push(fn);
+    },
+    dispatchEvent: (evt) => {
+      for (const fn of docListeners[evt.type] || []) fn(evt);
+      return true;
+    }
+  };
+  return {
+    doc,
+    body,
+    Element,
+    allElements,
+    triggerDocumentEvent: (type) => {
+      for (const fn of docListeners[type] || []) fn({ type });
+    }
+  };
+}
+
+function appendText(el, text) {
+  el.appendChild({ nodeType: 3, nodeValue: text, parentNode: null });
+}
+
+const LONG_PROMPT_LABEL =
+  'Agent task: inspect the files, then stop and wait for the output. Send the result as a new chat message when done.';
+
+/**
+ * Loads content.js against a mock Enterprise page.
+ * withInput=true mirrors the real chat page: ucs-prosemirror-editor in shadow
+ * DOM, mic button sharing the send-button class, ucs-model-selector, and
+ * ucs-results > ucs-conversation. withInput=false is the bare 404 page.
+ */
+function createContentHarness({
+  url = 'https://vertexaisearch.cloud.google/us/home/cid/enterprise-123',
+  withInput = true,
+  selectedModel = 'Gemini 4 Hydrogen',
+  longPromptButton = false,
+  multipart = false,
+  withFooter = true,
+  stubIntervals = false,
+  withMainWorld = false,
+  mainWorldScenario = null,
+  mainWorldTransitionMs = 1500
+} = {}) {
+  const { doc, body, Element, triggerDocumentEvent } = createEnterpriseDomHarness();
+  const mutationObservers = [];
+  class FakeMutationObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.observed = [];
+      this.disconnected = false;
+      mutationObservers.push(this);
+    }
+    observe(target, options) {
+      this.observed.push({ target, options });
+    }
+    disconnect() {
+      this.disconnected = true;
+      this.observed = [];
+    }
+    takeRecords() {
+      return [];
+    }
+  }
+  const windowListeners = {};
+  let runtimeOnMessageListener = null;
+  let intervalStubCalls = 0;
+
+  const ucsApp = new Element('ucs-app');
+  const appShadow = ucsApp.attachShadow();
+  body.appendChild(ucsApp);
+
+  let editor = null;
+  let sendBtn = null;
+  let convShadow = null;
+  let submittedPrompt = '';
+  let footerAppearedAt = null;
+  let secondPartAppearedAt = null;
+  let mainWorldTransitionedAt = null;
+  const multipartTimers = [];
+
+  function buildQuestionBlock(submitted) {
+    const questionBlock = new Element('div', { class: 'question-block' });
+    const qWrap = new Element('div', { class: 'question-wrapper' });
+    const qMd = new Element('ucs-fast-markdown');
+    const qP = new Element('p');
+    qP.textContent = submitted;
+    qMd.appendChild(qP);
+    qWrap.appendChild(qMd);
+    questionBlock.appendChild(qWrap);
+    return questionBlock;
+  }
+
+  // One answer part the way Enterprise nests it: streamer (shadow) >
+  // ucs-response-markdown (shadow, with its own "Gemini replied" header and
+  // icon ligatures) > ucs-fast-markdown (shadow) > markdown document.
+  function buildResponsePart({ paragraph = null, codeText = null } = {}) {
+    const streamer = new Element('ucs-text-streamer');
+    const streamerShadow = streamer.attachShadow();
+    const respMd = new Element('ucs-response-markdown');
+    const respShadow = respMd.attachShadow();
+
+    const header = new Element('div', { class: 'response-header' });
+    header.textContent = 'Gemini replied';
+    respShadow.appendChild(header);
+    const icon = new Element('span');
+    icon.textContent = 'keyboard_arrow_up';
+    respShadow.appendChild(icon);
+    const copyIcon = new Element('span');
+    copyIcon.textContent = 'copy';
+    respShadow.appendChild(copyIcon);
+
+    const fastMd = new Element('ucs-fast-markdown');
+    const fastShadow = fastMd.attachShadow();
+    const mdDoc = new Element('div', { class: 'markdown-document' });
+    if (paragraph) {
+      const p = new Element('p');
+      p.textContent = paragraph;
+      mdDoc.appendChild(p);
+    }
+    if (codeText) {
+      const pre = new Element('pre');
+      const code = new Element('code', { class: 'language-tool_call' });
+      code.textContent = codeText;
+      pre.appendChild(code);
+      mdDoc.appendChild(pre);
+    }
+    fastShadow.appendChild(mdDoc);
+    respShadow.appendChild(fastMd);
+    streamerShadow.appendChild(respMd);
+    return streamer;
+  }
+
+  // Main-world scenario: the rendered DOM stays truncated (the hidden-tab
+  // streamer bug) and no footer ever appears, while ucs-summary.answer
+  // flips partial -> terminal on a timer. Only the page data holds the
+  // complete answer.
+  function renderMainWorldTurn(submitted) {
+    const turn = new Element('div', { class: 'turn last' });
+    turn.appendChild(buildQuestionBlock(submitted));
+
+    const summaryHost = new Element('ucs-summary');
+    summaryHost.currentTurnId = 'turn-main-1';
+    const isMulti = mainWorldScenario === 'multi-segment';
+    const isError = mainWorldScenario === 'error';
+    const isMarkdownFallback = mainWorldScenario === 'markdown-fallback';
+    const isMarkers = mainWorldScenario === 'markers';
+
+    let partialSegments;
+    let finalSegments;
+    let finalState = 'SUCCEEDED';
+    let finalHasError = false;
+    let domParagraph = null;
+    let domCode = null;
+    if (isMulti) {
+      partialSegments = [{ text: 'กำลังตรวจสอบไฟล์…' }];
+      finalSegments = [
+        { text: 'ฉันจะตรวจสอบรายการไฟล์ในโฟลเดอร์ที่กำหนดให้ครับ' },
+        { text: '```tool_call\n{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"}}\n```' }
+      ];
+      domParagraph = 'กำลังตรวจสอบไฟล์…';
+    } else if (isError) {
+      partialSegments = [{ text: 'Working on it' }];
+      finalSegments = [{ text: 'Working on it' }];
+      finalState = 'FAILED';
+      finalHasError = true;
+      domParagraph = 'Working on it';
+    } else if (isMarkers) {
+      partialSegments = [{ text: 'กำลังตรวจสอบไฟล์…' }];
+      finalSegments = [
+        {
+          text: [
+            'ฉันจะตรวจสอบรายการไฟล์ในโฟลเดอร์ที่กำหนดให้ครับ [[section:List files in folder]]',
+            '[[section:Check Disk Usage]]',
+            '',
+            '',
+            '',
+            'เสร็จแล้ว [[citation:1]] ครับ [[note]]'
+          ].join('\n')
+        },
+        {
+          text:
+            '```tool_call\n{"name": "run_shell", "arguments": {"command": "echo [[section:keep]] && ls -la /tmp/demo"}}\n```\n\n```text\nkeep [[section:keep-other]] and [[note]] in fence\n```'
+        }
+      ];
+      domParagraph = 'กำลังตรวจสอบไฟล์…';
+    } else if (isMarkdownFallback) {
+      partialSegments = [];
+      finalSegments = [];
+      domParagraph = 'partial markdown answer';
+      domCode = '{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"';
+    } else {
+      partialSegments = [{ text: '```tool_call\n{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"' }];
+      finalSegments = [{ text: '```tool_call\n{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"}}\n```' }];
+      domCode = '{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"';
+    }
+
+    summaryHost.answer = {
+      state: 'RUNNING',
+      isPartial: true,
+      hasError: false,
+      segments: partialSegments,
+      requestId: 'turn-main-1',
+      name: 'sessions/mock'
+    };
+    const sShadow = summaryHost.attachShadow();
+    const thinking = new Element('details', { class: 'thinking-group' });
+    const thinkingSummary = new Element('summary');
+    thinkingSummary.textContent = 'Show thinking Hide thinking (2s)';
+    thinking.appendChild(thinkingSummary);
+    sShadow.appendChild(thinking);
+
+    const streamer = buildResponsePart({ paragraph: domParagraph, codeText: domCode });
+    let fallbackRespMd = null;
+    if (isMarkdownFallback) {
+      fallbackRespMd = (streamer.shadowRoot.childNodes || []).find((c) => c.tagName === 'UCS-RESPONSE-MARKDOWN') || null;
+      if (fallbackRespMd) {
+        fallbackRespMd.markdown = '```tool_call\n{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"';
+      }
+    }
+    sShadow.appendChild(streamer);
+    turn.appendChild(summaryHost);
+    convShadow.appendChild(turn);
+
+    multipartTimers.push(
+      setTimeout(() => {
+        summaryHost.answer = {
+          state: finalState,
+          isPartial: false,
+          hasError: finalHasError,
+          segments: finalSegments,
+          requestId: 'turn-main-1',
+          name: 'sessions/mock'
+        };
+        if (isMarkdownFallback && fallbackRespMd) {
+          fallbackRespMd.markdown = '```tool_call\n{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"}}\n```';
+        }
+        mainWorldTransitionedAt = Date.now();
+      }, mainWorldTransitionMs)
+    );
+  }
+
+  function renderMultipartTurn(submitted) {
+    const turn = new Element('div', { class: 'turn last' });
+    turn.appendChild(buildQuestionBlock(submitted));
+
+    const summaryHost = new Element('ucs-summary');
+    const sShadow = summaryHost.attachShadow();
+    const thinking = new Element('details', { class: 'thinking-group' });
+    const thinkingSummary = new Element('summary');
+    thinkingSummary.textContent = 'Show thinking Hide thinking (2s)';
+    thinking.appendChild(thinkingSummary);
+    sShadow.appendChild(thinking);
+
+    // Part 1 arrives immediately; part 2 (the tool_call) and the answer
+    // footer arrive seconds later, as they do on the real page.
+    sShadow.appendChild(
+      buildResponsePart({ paragraph: 'ฉันจะตรวจสอบรายการไฟล์ในโฟลเดอร์ที่กำหนดให้ครับ' })
+    );
+    turn.appendChild(summaryHost);
+    convShadow.appendChild(turn);
+
+    multipartTimers.push(
+      setTimeout(() => {
+        sShadow.appendChild(
+          buildResponsePart({
+            codeText: '{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"}}'
+          })
+        );
+        secondPartAppearedAt = Date.now();
+      }, 2500)
+    );
+    multipartTimers.push(
+      setTimeout(() => {
+        const footer = new Element('ucs-answer-footer');
+        footer.textContent = 'FOOTER_MARKER';
+        sShadow.appendChild(footer);
+        footerAppearedAt = Date.now();
+      }, 5000)
+    );
+  }
+
+  function renderTurn(submitted) {
+    if (mainWorldScenario) {
+      renderMainWorldTurn(submitted);
+      return;
+    }
+    if (multipart) {
+      renderMultipartTurn(submitted);
+      return;
+    }
+    const turn = new Element('div', { class: 'turn last' });
+
+    // User question (must never be read as the answer).
+    const questionBlock = new Element('div', { class: 'question-block' });
+    const qWrap = new Element('div', { class: 'question-wrapper' });
+    const qMd = new Element('ucs-fast-markdown');
+    const qP = new Element('p');
+    qP.textContent = submitted;
+    qMd.appendChild(qP);
+    qWrap.appendChild(qMd);
+    questionBlock.appendChild(qWrap);
+    turn.appendChild(questionBlock);
+
+    // Model answer: ucs-summary with thinking/suggestions/footer siblings.
+    const summaryHost = new Element('ucs-summary');
+    const sShadow = summaryHost.attachShadow();
+
+    const thinking = new Element('details', { class: 'thinking-group' });
+    const thinkingSummary = new Element('summary');
+    thinkingSummary.textContent = 'Show thinking Hide thinking (2s)';
+    thinking.appendChild(thinkingSummary);
+    const thinkingBody = new Element('div', { class: 'thinking-group-body' });
+    const timeline = new Element('ucs-activity-timeline');
+    const section = new Element('details', { class: 'section' });
+    const sectionSummary = new Element('summary');
+    sectionSummary.textContent = 'Read Notes File';
+    section.appendChild(sectionSummary);
+    const toolDetails = new Element('details', { class: 'tool-details' });
+    const toolName = new Element('span', { class: 'tool-name' });
+    toolName.textContent = 'Get Environment Status';
+    toolDetails.appendChild(toolName);
+    timeline.appendChild(section);
+    timeline.appendChild(toolDetails);
+    thinkingBody.appendChild(timeline);
+    thinking.appendChild(thinkingBody);
+    sShadow.appendChild(thinking);
+
+    const container = new Element('div', { class: 'summary-container' });
+    const contents = new Element('div', { class: 'summary-contents' });
+    const summaryDiv = new Element('div', { class: 'summary' });
+    const streamer = new Element('ucs-text-streamer');
+    const streamerShadow = streamer.attachShadow();
+    const respMd = new Element('ucs-response-markdown');
+    const respShadow = respMd.attachShadow();
+    const fastMd = new Element('ucs-fast-markdown');
+    const fastShadow = fastMd.attachShadow();
+    const mdDoc = new Element('div', { class: 'markdown-document' });
+
+    const p1 = new Element('p');
+    appendText(p1, 'BRIDGE_OK 42 — see ');
+    const link = new Element('a', { href: 'https://example.com/docs' });
+    appendText(link, 'the docs');
+    const linkLabel = new Element('span', { class: 'accessibility-label' });
+    linkLabel.textContent = 'opens in a new tab';
+    link.appendChild(linkLabel);
+    p1.appendChild(link);
+    appendText(p1, '.');
+    const p2 = new Element('p');
+    p2.textContent = 'I will read the file.';
+    const pre = new Element('pre');
+    const code = new Element('code', { class: 'language-tool_call' });
+    code.textContent = '{"name":"read_file","arguments":{"path":"notes.txt"}}';
+    pre.appendChild(code);
+    mdDoc.appendChild(p1);
+    mdDoc.appendChild(p2);
+    mdDoc.appendChild(pre);
+    fastShadow.appendChild(mdDoc);
+    respShadow.appendChild(fastMd);
+    streamerShadow.appendChild(respMd);
+    summaryDiv.appendChild(streamer);
+    contents.appendChild(summaryDiv);
+    container.appendChild(contents);
+    sShadow.appendChild(container);
+
+    const sugg = new Element('div', { class: 'suggestions-wrapper' });
+    const suggHeader = new Element('h3', { class: 'suggestions-header' });
+    suggHeader.textContent = 'Suggestions';
+    sugg.appendChild(suggHeader);
+    const suggList = new Element('ul');
+    suggList.appendChild(new Element('li'));
+    suggList.appendChild(new Element('li'));
+    sugg.appendChild(suggList);
+    sShadow.appendChild(sugg);
+
+    if (withFooter) {
+      const footer = new Element('ucs-answer-footer');
+      footer.textContent = 'FOOTER_MARKER';
+      sShadow.appendChild(footer);
+      footerAppearedAt = Date.now();
+    }
+    const attachments = new Element('ucs-summary-attachments');
+    attachments.textContent = 'ATTACHMENT_MARKER';
+    sShadow.appendChild(attachments);
+
+    turn.appendChild(summaryHost);
+    convShadow.appendChild(turn);
+  }
+
+  if (withInput) {
+    const searchBar = new Element('ucs-search-bar');
+    const barShadow = searchBar.attachShadow();
+
+    const prosemirrorHost = new Element('ucs-prosemirror-editor');
+    const editorShadow = prosemirrorHost.attachShadow();
+    editor = new Element('div', { role: 'textbox', contenteditable: 'true', 'aria-label': 'Ask Gemini Enterprise', class: 'ProseMirror' });
+    editorShadow.appendChild(editor);
+    barShadow.appendChild(prosemirrorHost);
+
+    // Mic shares the send-button class and comes first in the DOM.
+    const micBtn = new Element('button', { class: 'send-button microphone', 'aria-label': 'Use microphone' });
+    const micIcon = new Element('span');
+    micIcon.textContent = 'mic';
+    micBtn.appendChild(micIcon);
+    barShadow.appendChild(micBtn);
+
+    // While a prompt is submitted Enterprise renders an element whose
+    // aria-label is the whole prompt text. It shares the control classes
+    // here and its label mentions stop/send/new chat, so only the
+    // short-label guard keeps it from being picked as a control.
+    if (longPromptButton) {
+      const promptButton = new Element('button', {
+        class: 'send-button stop-button',
+        'aria-label': LONG_PROMPT_LABEL
+      });
+      barShadow.appendChild(promptButton);
+    }
+
+    sendBtn = new Element('button', { class: 'send-button', 'aria-label': 'Send message' });
+    barShadow.appendChild(sendBtn);
+    appShadow.appendChild(searchBar);
+
+    sendBtn.addEventListener('click', () => {
+      submittedPrompt = editor.textContent;
+      editor.textContent = '';
+      renderTurn(submittedPrompt);
+    });
+
+    const modelSelector = new Element('ucs-model-selector');
+    const modelShadow = modelSelector.attachShadow();
+    const chooseBtn = new Element('button', { 'aria-label': 'Choose model' });
+    chooseBtn.textContent = 'Choose model';
+    modelShadow.appendChild(chooseBtn);
+    const options = new Element('div', { class: 'model-options' });
+    for (const name of ['Auto', 'Gemini 4 Neon', 'Gemini 4 Hydrogen', 'Gemini 4 Carbon']) {
+      const option = new Element('div', { class: 'model-option' });
+      const label = new Element('span');
+      label.textContent = name === selectedModel ? `${name} ` : name;
+      option.appendChild(label);
+      if (name === selectedModel) {
+        const icon = new Element('md-icon', { class: 'model-selected-icon' });
+        icon.textContent = 'check';
+        option.appendChild(icon);
+      }
+      options.appendChild(option);
+    }
+    modelShadow.appendChild(options);
+    appShadow.appendChild(modelSelector);
+
+    const results = new Element('ucs-results');
+    const resultsShadow = results.attachShadow();
+    const conv = new Element('ucs-conversation');
+    convShadow = conv.attachShadow();
+    resultsShadow.appendChild(conv);
+    appShadow.appendChild(results);
+  } else {
+    const notFound = new Element('div');
+    notFound.textContent = '404 Nothing here';
+    appShadow.appendChild(notFound);
+  }
+
+  const sentOverWs = [];
+  const runtimeMessages = [];
+  let wsInstance = null;
+
+  class MockWebSocket {
+    constructor(wsUrl) {
+      this.url = wsUrl;
+      this.readyState = 1;
+      wsInstance = this;
+      setImmediate(() => {
+        if (this.onopen) this.onopen();
+      });
+    }
+    send(data) {
+      sentOverWs.push(JSON.parse(data));
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  MockWebSocket.OPEN = 1;
+
+  const mdModule = require(path.join(EXT_DIR, 'markdown.js'));
+  const locationObj = new URL(url);
+
+  function FakeEvent(type, init = {}) {
+    this.type = type;
+    Object.assign(this, init);
+  }
+  function FakeCustomEvent(type, init = {}) {
+    this.type = type;
+    this.detail = init ? init.detail : undefined;
+    this.bubbles = Boolean(init && init.bubbles);
+    this.cancelable = Boolean(init && init.cancelable);
+  }
+  function FakeInput() {}
+  function FakeTextArea() {}
+
+  // One shared window for the isolated + main-world scripts in this VM:
+  // dispatchEvent delivers synchronously to every listener, as DOM
+  // events do between worlds in a real page.
+  const mockWindow = {
+    location: locationObj,
+    addEventListener: (type, fn) => {
+      (windowListeners[type] = windowListeners[type] || []).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      if (!windowListeners[type]) return;
+      windowListeners[type] = windowListeners[type].filter((f) => f !== fn);
+    },
+    dispatchEvent: (event) => {
+      if (!event || !event.type) return false;
+      if (!event.target) {
+        try {
+          event.target = mockWindow;
+        } catch {}
+      }
+      for (const fn of [...(windowListeners[event.type] || [])]) fn(event);
+      return true;
+    },
+    innerWidth: 1280,
+    innerHeight: 800,
+    screenX: 0,
+    screenY: 0,
+    getSelection: () => ({ removeAllRanges: () => {}, addRange: () => {} })
+  };
+  mockWindow.CustomEvent = FakeCustomEvent;
+
+  const ctx = {
+    window: mockWindow,
+    document: doc,
+    location: locationObj,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    chrome: {
+      runtime: {
+        id: 'test-ext',
+        sendMessage: (payload, cb) => {
+          runtimeMessages.push(payload);
+          if (typeof cb === 'function') cb({ ok: true });
+        },
+        onMessage: {
+          addListener: (fn) => {
+            runtimeOnMessageListener = fn;
+          }
+        }
+      }
+    },
+    MutationObserver: FakeMutationObserver,
+    queueMicrotask,
+    WebSocket: MockWebSocket,
+    Event: FakeEvent,
+    CustomEvent: FakeCustomEvent,
+    InputEvent: FakeEvent,
+    FocusEvent: FakeEvent,
+    MouseEvent: FakeEvent,
+    PointerEvent: FakeEvent,
+    KeyboardEvent: FakeEvent,
+    HTMLInputElement: FakeInput,
+    HTMLTextAreaElement: FakeTextArea,
+    globalThis: null,
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    setTimeout,
+    clearTimeout,
+    // stubIntervals simulates a throttled hidden tab: page intervals are
+    // registered but never fire, so only BRIDGE_TICK / mutations can drive
+    // waiters and the response monitor.
+    setInterval: stubIntervals
+      ? () => {
+          intervalStubCalls++;
+          return 0;
+        }
+      : setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    URL,
+    Array,
+    Set,
+    Map,
+    Promise,
+    Object,
+    String,
+    Boolean,
+    Number,
+    Error
+  };
+  ctx.globalThis = ctx;
+  ctx.globalThis.__geminiBridgeMarkdown = mdModule;
+
+  const contentCode = fs.readFileSync(path.join(EXT_DIR, 'content.js'), 'utf8');
+  vm.createContext(ctx);
+  vm.runInContext(contentCode, ctx);
+  if (withMainWorld) {
+    // Loaded after content.js on purpose: the isolated script's startup
+    // probe has already missed, so the ready announcement (and the
+    // per-request re-probe) is what must connect them.
+    const mainCode = fs.readFileSync(path.join(EXT_DIR, 'enterprise-main.js'), 'utf8');
+    vm.runInContext(mainCode, ctx);
+  }
+
+  function findBadgeText() {
+    const stack = [...(body.childNodes || [])];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node && node.nodeType === 1 && node.id === 'gemini-agent-bridge-badge') return node.textContent;
+      if (node && node.childNodes) stack.push(...node.childNodes);
+    }
+    return '';
+  }
+
+  return {
+    sentOverWs,
+    runtimeMessages,
+    doc,
+    mutationObservers,
+    intervalStubCalls: () => intervalStubCalls,
+    sendBridgeTick: () => {
+      if (runtimeOnMessageListener) runtimeOnMessageListener({ type: 'BRIDGE_TICK' }, {}, () => {});
+    },
+    triggerMutations: () => {
+      for (const obs of mutationObservers) {
+        if (!obs.disconnected) obs.callback([], obs);
+      }
+    },
+    triggerDocumentEvent,
+    triggerWindowEvent: (type) => {
+      for (const fn of windowListeners[type] || []) fn({ type });
+    },
+    getWs: () => wsInstance,
+    submittedPrompt: () => submittedPrompt,
+    badgeText: findBadgeText,
+    footerAppearedAt: () => footerAppearedAt,
+    secondPartAppearedAt: () => secondPartAppearedAt,
+    mainWorldTransitionedAt: () => mainWorldTransitionedAt,
+    cleanup: () => {
+      multipartTimers.forEach((t) => clearTimeout(t));
+      if (ctx.window.__geminiBridgeCleanup) ctx.window.__geminiBridgeCleanup();
+    }
+  };
+}
+
+async function waitFor(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return predicate();
+}
+
+const EXPECTED_ENTERPRISE_REPLY =
+  'BRIDGE_OK 42 — see [the docs](https://example.com/docs).\n\n' +
+  'I will read the file.\n\n' +
+  '```tool_call\n{"name":"read_file","arguments":{"path":"notes.txt"}}\n```';
+
+const EXPECTED_MULTIPART_REPLY =
+  'ฉันจะตรวจสอบรายการไฟล์ในโฟลเดอร์ที่กำหนดให้ครับ\n\n' +
+  '```tool_call\n{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"}}\n```';
+
+const EXPECTED_MAIN_WORLD_REPLY = '```tool_call\n{"name": "run_shell", "arguments": {"command": "ls -la /tmp/demo"}}\n```';
+
+function sourceLogs(harness) {
+  return harness.sentOverWs.filter(
+    (m) => m.type === 'STATUS' && typeof m.log === 'string' && m.log.includes('reply source=')
+  );
+}
+
+test('content.js extracts only the ucs-summary answer (fence intact, no thinking/suggestions/link labels)', async () => {
+  const h = createContentHarness();
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = h.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.ok(hello, 'HELLO frame should be sent');
+    assert.equal(hello.platform, 'Gemini Enterprise');
+    assert.equal(hello.model, 'Gemini 4 Hydrogen');
+    assert.equal(hello.ready, true);
+    assert.equal(hello.signedIn, true);
+
+    const homeReport = h.runtimeMessages.find((m) => m.type === 'ENTERPRISE_HOME_URL');
+    assert.ok(homeReport, 'content script should report the Enterprise home URL to the background worker');
+    assert.equal(homeReport.url, 'https://vertexaisearch.cloud.google/us/home/cid/enterprise-123');
+
+    await h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-ent-1', text: 'Hello Enterprise', safeMode: false, thread: { mode: 'new' } })
+    });
+
+    assert.equal(h.submittedPrompt(), 'Hello Enterprise', 'send must click the real send button, not the microphone');
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.ok(response, 'RESPONSE frame should be sent');
+    assert.equal(response.id, 'p-ent-1');
+    assert.equal(response.text, EXPECTED_ENTERPRISE_REPLY);
+    assert.doesNotMatch(response.text, /Show thinking|Hide thinking|Read Notes File|Get Environment Status|Suggestions|FOOTER_MARKER|ATTACHMENT_MARKER|opens in a new tab/);
+    // No main-world script loaded in this harness: the DOM path is used
+    // and exactly one STATUS line per prompt says so.
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=dom/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js ignores a long prompt aria-label containing "stop" and still completes quickly', async () => {
+  const h = createContentHarness({ longPromptButton: true });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    await h.getWs().onmessage({
+      data: JSON.stringify({
+        type: 'PROMPT',
+        id: 'p-long-stop',
+        text: LONG_PROMPT_LABEL,
+        safeMode: false,
+        thread: { mode: 'new' }
+      })
+    });
+    const elapsed = Date.now() - start;
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.ok(response, 'RESPONSE frame should be sent despite the stop-word prompt label');
+    assert.equal(response.id, 'p-long-stop');
+    assert.equal(response.text, EXPECTED_ENTERPRISE_REPLY);
+    assert.ok(elapsed < 6000, `reply should complete quickly once the answer + footer are there, took ${elapsed}ms`);
+    assert.equal(h.submittedPrompt(), LONG_PROMPT_LABEL);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js joins multi-part answers and does not finish before the answer footer', async () => {
+  const h = createContentHarness({ multipart: true });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({
+        type: 'PROMPT',
+        id: 'p-multipart',
+        text: 'List the files in /tmp/demo',
+        safeMode: false,
+        thread: { mode: 'new' }
+      })
+    });
+
+    const sawSecondPart = await waitFor(() => h.secondPartAppearedAt() !== null, 8000);
+    assert.ok(sawSecondPart, 'second answer part should appear a few seconds after the first');
+    // Part 2 is in but the footer is not: settling on part 1 (or on part 1+2
+    // by timer) here would hand the harness a truncated reply.
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.equal(h.footerAppearedAt(), null);
+    assert.equal(
+      h.sentOverWs.some((m) => m.type === 'RESPONSE'),
+      false,
+      'must not finish before the answer footer appears'
+    );
+
+    let responseAt = null;
+    const sawResponse = await waitFor(() => {
+      const found = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+      if (found) {
+        responseAt = Date.now();
+        return true;
+      }
+      return false;
+    }, 10000);
+    assert.ok(sawResponse, 'RESPONSE frame should be sent after the footer');
+    await promptPromise;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.id, 'p-multipart');
+    assert.equal(response.text, EXPECTED_MULTIPART_REPLY);
+    assert.doesNotMatch(response.text, /Gemini replied|keyboard_arrow_up|FOOTER_MARKER|Show thinking/);
+    assert.ok(
+      responseAt >= h.footerAppearedAt() - 100,
+      `response at ${responseAt} must not precede the footer at ${h.footerAppearedAt()}`
+    );
+    assert.ok(Date.now() - start >= 4000, 'multi-part reply should wait for the delayed footer');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js falls back to the 8s settle when the answer footer never appears', async () => {
+  const h = createContentHarness({ withFooter: false });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    await h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-no-footer', text: 'Hello Enterprise', safeMode: false, thread: { mode: 'new' } })
+    });
+    const elapsed = Date.now() - start;
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.ok(response, 'RESPONSE frame should be sent by the missing-footer fallback');
+    assert.equal(response.id, 'p-no-footer');
+    assert.equal(response.text, EXPECTED_ENTERPRISE_REPLY);
+    assert.ok(elapsed >= 8000, `fallback should wait ~8s of stability, took ${elapsed}ms`);
+    assert.ok(elapsed < 16000, `fallback should not hang, took ${elapsed}ms`);
+    assert.equal(h.footerAppearedAt(), null);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js reports "Gemini Enterprise (Auto)" when Auto is the selected model', async () => {
+  const h = createContentHarness({ selectedModel: 'Auto' });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = h.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.ok(hello, 'HELLO frame should be sent');
+    assert.equal(hello.model, 'Gemini Enterprise (Auto)');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js is not ready on an Enterprise page without an input box and rejects prompts', async () => {
+  const h = createContentHarness({ url: 'https://vertexaisearch.cloud.google/', withInput: false });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = h.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.ok(hello, 'HELLO frame should be sent');
+    assert.equal(hello.platform, 'Gemini Enterprise');
+    assert.equal(hello.ready, false);
+
+    const badge = h.badgeText();
+    assert.match(badge, /Not ready/);
+    assert.match(badge, /not a chat page/);
+    assert.match(badge, /\/home\/cid\//);
+
+    await h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-404', text: 'Hello?', safeMode: false, thread: { mode: 'current' } })
+    });
+
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR' && m.id === 'p-404');
+    assert.ok(error, 'prompt on a non-chat page should be rejected with an ERROR frame');
+    assert.match(error.message, /not ready/);
+    assert.match(error.message, /not a chat page/);
+    assert.match(error.message, /\/home\/cid\//);
+    assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js monitorResponse completes via BRIDGE_TICK/mutations when page intervals never fire (throttled hidden tab)', async () => {
+  const h = createContentHarness({ stubIntervals: true });
+  const driver = setInterval(() => {
+    h.sendBridgeTick();
+    h.triggerMutations();
+  }, 100);
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-throttled', text: 'Hello Enterprise', safeMode: false, thread: { mode: 'new' } })
+    });
+
+    const sawResponse = await waitFor(() => h.sentOverWs.some((m) => m.type === 'RESPONSE'), 10000);
+    assert.ok(sawResponse, 'RESPONSE should arrive driven only by BRIDGE_TICK messages and mutations');
+    await promptPromise;
+    const elapsed = Date.now() - start;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.ok(response, 'RESPONSE frame should be sent in a throttled tab');
+    assert.equal(response.id, 'p-throttled');
+    assert.equal(response.text, EXPECTED_ENTERPRISE_REPLY);
+    assert.ok(elapsed >= 1000, `must not finish before the settle window elapses (Date.now-based), took ${elapsed}ms`);
+    assert.ok(h.intervalStubCalls() >= 2, 'page intervals were registered but never fired (status + monitor)');
+    assert.ok(h.mutationObservers.length >= 1, 'a MutationObserver should watch the conversation while monitoring');
+    assert.ok(h.mutationObservers.some((o) => o.disconnected), 'observer disconnected after finishing');
+
+    const signalTypes = h.runtimeMessages.map((m) => m.type);
+    assert.ok(signalTypes.includes('BRIDGE_PROMPT_START'), 'content script told the background worker the prompt started');
+    assert.ok(signalTypes.includes('BRIDGE_PROMPT_FINISH'), 'content script told the background worker the prompt finished');
+    assert.ok(
+      signalTypes.indexOf('BRIDGE_PROMPT_START') < signalTypes.indexOf('BRIDGE_PROMPT_FINISH'),
+      'start signal precedes finish signal'
+    );
+  } finally {
+    clearInterval(driver);
+    h.cleanup();
+  }
+});
+
+test('content.js reports visibilityState and focused on HELLO and on visibilitychange/focus/blur', async () => {
+  const h = createContentHarness();
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = h.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.equal(hello.visibilityState, 'visible');
+    assert.equal(hello.focused, true);
+
+    const lastStatus = () => [...h.sentOverWs].reverse().find((m) => m.type === 'STATUS');
+
+    h.doc.visibilityState = 'hidden';
+    h.doc.hasFocus = () => false;
+    h.triggerDocumentEvent('visibilitychange');
+    assert.equal(lastStatus().visibilityState, 'hidden');
+    assert.equal(lastStatus().focused, false);
+
+    h.doc.visibilityState = 'visible';
+    h.triggerWindowEvent('blur');
+    assert.equal(lastStatus().visibilityState, 'visible');
+    assert.equal(lastStatus().focused, false);
+
+    h.doc.hasFocus = () => true;
+    h.triggerWindowEvent('focus');
+    assert.equal(lastStatus().visibilityState, 'visible');
+    assert.equal(lastStatus().focused, true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+/* ---------- enterprise-main.js (page data) ---------- */
+
+test('enterprise-main.js answers getLatestAnswer from the last ucs-summary and ignores channel-less requests', () => {
+  const { doc, body, Element } = createEnterpriseDomHarness();
+  const listeners = {};
+  const events = [];
+  function FakeCustomEvent(type, init = {}) {
+    this.type = type;
+    this.detail = init ? init.detail : undefined;
+  }
+  const locationObj = new URL('https://vertexaisearch.cloud.google/us/home/cid/enterprise-123');
+  const win = {
+    location: locationObj,
+    addEventListener: (type, fn) => {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      if (!listeners[type]) return;
+      listeners[type] = listeners[type].filter((f) => f !== fn);
+    },
+    dispatchEvent: (event) => {
+      events.push(event);
+      for (const fn of [...(listeners[event.type] || [])]) fn(event);
+      return true;
+    }
+  };
+  const ctx = {
+    window: win,
+    document: doc,
+    location: locationObj,
+    CustomEvent: FakeCustomEvent,
+    Event: FakeCustomEvent,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    URL,
+    Array,
+    Set,
+    Map,
+    Promise,
+    Object,
+    String,
+    Boolean,
+    Number,
+    Error
+  };
+  ctx.globalThis = ctx;
+
+  const app = new Element('ucs-app');
+  const appShadow = app.attachShadow();
+  body.appendChild(app);
+
+  function addSummary(turnId, answer, markdowns) {
+    const host = new Element('ucs-summary');
+    host.currentTurnId = turnId;
+    host.answer = answer;
+    const shadow = host.attachShadow();
+    for (const md of markdowns) {
+      const streamer = new Element('ucs-text-streamer');
+      const streamerShadow = streamer.attachShadow();
+      const respMd = new Element('ucs-response-markdown');
+      respMd.markdown = md;
+      streamerShadow.appendChild(respMd);
+      shadow.appendChild(streamer);
+    }
+    appShadow.appendChild(host);
+    return host;
+  }
+
+  addSummary(
+    'turn-old',
+    { state: 'SUCCEEDED', isPartial: false, hasError: false, segments: [{ text: 'old answer' }], requestId: 'turn-old' },
+    ['old markdown']
+  );
+  // Latest turn: segments empty, so text must fall back to each
+  // ucs-response-markdown's `markdown` property, in order.
+  addSummary(
+    'turn-new',
+    { state: 'SUCCEEDED', isPartial: false, hasError: false, segments: [], requestId: 'req-new' },
+    ['First part', '```tool_call\n{"name":"run_shell","arguments":{"command":"ls"}}\n```']
+  );
+
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(EXT_DIR, 'enterprise-main.js'), 'utf8'), ctx);
+
+  const readyEvents = () => events.filter((e) => e.type === 'gemini-bridge:enterprise-main:ready');
+  const responseEvents = () => events.filter((e) => e.type === 'gemini-bridge:enterprise-main:latestAnswer');
+  assert.equal(readyEvents().length, 1, 'main script announces itself on load');
+  const channelId = readyEvents()[0].detail.channelId;
+  assert.equal(typeof channelId, 'string');
+  assert.ok(channelId.length > 0);
+
+  // Requests without the channel id (or with a wrong one) are ignored.
+  win.dispatchEvent(
+    new FakeCustomEvent('gemini-bridge:enterprise-main:getLatestAnswer', { detail: { requestId: 'bad-1' } })
+  );
+  win.dispatchEvent(
+    new FakeCustomEvent('gemini-bridge:enterprise-main:getLatestAnswer', {
+      detail: { channelId: 'not-the-channel', requestId: 'bad-2' }
+    })
+  );
+  assert.equal(responseEvents().length, 0);
+
+  win.dispatchEvent(
+    new FakeCustomEvent('gemini-bridge:enterprise-main:getLatestAnswer', {
+      detail: { channelId, requestId: 'good-1', action: 'getLatestAnswer' }
+    })
+  );
+  assert.equal(responseEvents().length, 1);
+  const detail = responseEvents()[0].detail;
+  assert.equal(detail.requestId, 'good-1');
+  assert.equal(detail.channelId, channelId);
+  assert.equal(detail.found, true);
+  assert.equal(detail.turnId, 'turn-new', 'currentTurnId wins over answer.requestId');
+  assert.equal(detail.state, 'SUCCEEDED');
+  assert.equal(detail.isPartial, false);
+  assert.equal(detail.hasError, false);
+  assert.equal(detail.hasAnswerData, true);
+  assert.equal(detail.summaryCount, 2);
+  assert.equal(detail.text, 'First part\n\n```tool_call\n{"name":"run_shell","arguments":{"command":"ls"}}\n```');
+
+  // A probe re-announces the same channel (first-contact handshake for a
+  // content script that loaded after the main-world one).
+  win.dispatchEvent(new FakeCustomEvent('gemini-bridge:enterprise-main:probe', { detail: { source: 'test' } }));
+  assert.equal(readyEvents().length, 2);
+  assert.equal(readyEvents()[1].detail.channelId, channelId);
+});
+
+test('enterprise-main.js strips internal [[...]] markers from segments outside fences, never inside fences', () => {
+  const { doc, body, Element } = createEnterpriseDomHarness();
+  const listeners = {};
+  const events = [];
+  function FakeCustomEvent(type, init = {}) {
+    this.type = type;
+    this.detail = init ? init.detail : undefined;
+  }
+  const locationObj = new URL('https://vertexaisearch.cloud.google/us/home/cid/enterprise-123');
+  const win = {
+    location: locationObj,
+    addEventListener: (type, fn) => {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      if (!listeners[type]) return;
+      listeners[type] = listeners[type].filter((f) => f !== fn);
+    },
+    dispatchEvent: (event) => {
+      events.push(event);
+      for (const fn of [...(listeners[event.type] || [])]) fn(event);
+      return true;
+    }
+  };
+  const ctx = {
+    window: win,
+    document: doc,
+    location: locationObj,
+    CustomEvent: FakeCustomEvent,
+    Event: FakeCustomEvent,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    URL,
+    Array,
+    Set,
+    Map,
+    Promise,
+    Object,
+    String,
+    Boolean,
+    Number,
+    Error
+  };
+  ctx.globalThis = ctx;
+
+  const app = new Element('ucs-app');
+  const appShadow = app.attachShadow();
+  body.appendChild(app);
+
+  const segment = [
+    '',
+    '[[section:Opening]]',
+    'Opening prose [[section:List files in folder]] continues here.',
+    '[[section:Check Disk Usage]]',
+    'Middle line with [[citation:7]] and [[note]] inline.',
+    '',
+    '',
+    '',
+    '',
+    'After blanks.',
+    '```tool_call',
+    '{"name":"run_shell","arguments":{"command":"echo [[section:keep]]"}}',
+    '',
+    '',
+    '```',
+    '```text',
+    'other fence [[section:keep-other]] stays',
+    '```',
+    '~~~',
+    'tilde fence [[section:keep-tilde]] stays',
+    '~~~',
+    'Closing prose [[section:Done]]tail.',
+    '[[trailing-marker]]',
+    '   '
+  ].join('\n');
+  const host = new Element('ucs-summary');
+  host.currentTurnId = 'turn-markers';
+  host.answer = {
+    state: 'SUCCEEDED',
+    isPartial: false,
+    hasError: false,
+    segments: [{ text: segment }],
+    requestId: 'turn-markers'
+  };
+  appShadow.appendChild(host);
+  const hostShadow = host.attachShadow();
+  const fallbackRespMd = new Element('ucs-response-markdown');
+  fallbackRespMd.markdown =
+    'Fallback [[section:From Markdown]] prose.\n```tool_call\n{"name":"x","arguments":{"command":"echo [[section:keep]]"}}\n```';
+  hostShadow.appendChild(fallbackRespMd);
+
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(EXT_DIR, 'enterprise-main.js'), 'utf8'), ctx);
+
+  const ready = events.find((e) => e.type === 'gemini-bridge:enterprise-main:ready');
+  assert.ok(ready, 'main script announces itself on load');
+  const channelId = ready.detail.channelId;
+
+  win.dispatchEvent(
+    new FakeCustomEvent('gemini-bridge:enterprise-main:getLatestAnswer', {
+      detail: { channelId, requestId: 'markers-1', action: 'getLatestAnswer' }
+    })
+  );
+  const responses = events.filter((e) => e.type === 'gemini-bridge:enterprise-main:latestAnswer');
+  assert.equal(responses.length, 1);
+  const expected = [
+    'Opening prose continues here.',
+    'Middle line with and inline.',
+    '',
+    'After blanks.',
+    '```tool_call',
+    '{"name":"run_shell","arguments":{"command":"echo [[section:keep]]"}}',
+    '',
+    '',
+    '```',
+    '```text',
+    'other fence [[section:keep-other]] stays',
+    '```',
+    '~~~',
+    'tilde fence [[section:keep-tilde]] stays',
+    '~~~',
+    'Closing prose tail.'
+  ].join('\n');
+  assert.equal(responses[0].detail.text, expected);
+  const fenceBody = responses[0].detail.text
+    .split('```tool_call\n')[1]
+    .split('\n```')[0];
+  assert.deepEqual(JSON.parse(fenceBody), {
+    name: 'run_shell',
+    arguments: { command: 'echo [[section:keep]]' }
+  });
+
+  // The markdown-property fallback (segments empty) is stripped too.
+  host.answer = { state: 'SUCCEEDED', isPartial: false, hasError: false, segments: [], requestId: 'turn-markers' };
+  win.dispatchEvent(
+    new FakeCustomEvent('gemini-bridge:enterprise-main:getLatestAnswer', {
+      detail: { channelId, requestId: 'markers-2', action: 'getLatestAnswer' }
+    })
+  );
+  const fallbackResponses = events.filter(
+    (e) => e.type === 'gemini-bridge:enterprise-main:latestAnswer' && e.detail.requestId === 'markers-2'
+  );
+  assert.equal(fallbackResponses.length, 1);
+  assert.equal(
+    fallbackResponses[0].detail.text,
+    'Fallback prose.\n```tool_call\n{"name":"x","arguments":{"command":"echo [[section:keep]]"}}\n```'
+  );
+});
+
+test('content.js uses the main-world answer.data when the DOM still shows a truncated tool_call', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'truncated-success',
+    withFooter: false,
+    mainWorldTransitionMs: 1500
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-main-1', text: 'List /tmp/demo', safeMode: false, thread: { mode: 'new' } })
+    });
+
+    let responseAt = null;
+    const sawResponse = await waitFor(() => {
+      const found = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+      if (found) {
+        responseAt = Date.now();
+        return true;
+      }
+      return false;
+    }, 10000);
+    assert.ok(sawResponse, 'RESPONSE should arrive from page data even though the DOM stays truncated');
+    await promptPromise;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.id, 'p-main-1');
+    assert.equal(response.text, EXPECTED_MAIN_WORLD_REPLY);
+    const fenceBody = response.text.replace(/^```tool_call\n/, '').replace(/\n```$/, '');
+    assert.deepEqual(JSON.parse(fenceBody), { name: 'run_shell', arguments: { command: 'ls -la /tmp/demo' } });
+    assert.equal(h.footerAppearedAt(), null, 'completion did not wait for an answer footer');
+    assert.ok(h.mainWorldTransitionedAt() !== null, 'answer flipped partial -> SUCCEEDED');
+    assert.ok(responseAt >= h.mainWorldTransitionedAt() - 100, 'must not finish on the partial answer');
+    assert.ok(Date.now() - start < 8000, 'must not fall through to the 8s DOM settle');
+
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js (main world) joins multi-segment answers in order', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'multi-segment',
+    withFooter: false,
+    mainWorldTransitionMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-main-multi', text: 'List the files in /tmp/demo', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawResponse = await waitFor(() => h.sentOverWs.some((m) => m.type === 'RESPONSE'), 10000);
+    assert.ok(sawResponse);
+    await promptPromise;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.id, 'p-main-multi');
+    assert.equal(response.text, EXPECTED_MULTIPART_REPLY);
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js (main world) strips internal markers from answer-data prose but keeps fences byte-exact', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'markers',
+    withFooter: false,
+    mainWorldTransitionMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-main-markers', text: 'List the files in /tmp/demo', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawResponse = await waitFor(() => h.sentOverWs.some((m) => m.type === 'RESPONSE'), 10000);
+    assert.ok(sawResponse);
+    await promptPromise;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.id, 'p-main-markers');
+    const expected = [
+      'ฉันจะตรวจสอบรายการไฟล์ในโฟลเดอร์ที่กำหนดให้ครับ',
+      '',
+      'เสร็จแล้ว ครับ',
+      '',
+      '```tool_call',
+      '{"name": "run_shell", "arguments": {"command": "echo [[section:keep]] && ls -la /tmp/demo"}}',
+      '```',
+      '',
+      '```text',
+      'keep [[section:keep-other]] and [[note]] in fence',
+      '```'
+    ].join('\n');
+    assert.equal(response.text, expected);
+    const fenceBody = response.text.replace(/^[\s\S]*?```tool_call\n/, '').split('\n```')[0];
+    assert.deepEqual(JSON.parse(fenceBody), {
+      name: 'run_shell',
+      arguments: { command: 'echo [[section:keep]] && ls -la /tmp/demo' }
+    });
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js (main world) falls back to ucs-response-markdown.markdown when segments are empty', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'markdown-fallback',
+    withFooter: false,
+    mainWorldTransitionMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-main-md', text: 'List /tmp/demo', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawResponse = await waitFor(() => h.sentOverWs.some((m) => m.type === 'RESPONSE'), 10000);
+    assert.ok(sawResponse);
+    await promptPromise;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.id, 'p-main-md');
+    assert.equal(response.text, EXPECTED_MAIN_WORLD_REPLY);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js (main world) returns an error result, not a hang, when the answer hasError', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'error',
+    withFooter: false,
+    mainWorldTransitionMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-main-error', text: 'Say something', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawError = await waitFor(() => h.sentOverWs.some((m) => m.type === 'ERROR' && m.id === 'p-main-error'), 10000);
+    assert.ok(sawError, 'ERROR frame should arrive instead of hanging on the failed answer');
+    await promptPromise;
+    const elapsed = Date.now() - start;
+
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR' && m.id === 'p-main-error');
+    assert.match(error.message, /reported an error/);
+    assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
+    assert.ok(elapsed < 8000, `error should finish promptly, took ${elapsed}ms`);
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});

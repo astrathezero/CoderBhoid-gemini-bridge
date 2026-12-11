@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Gemini Bridge - Universal Webchat Agent Bridge",
   "version": "1.2.0",
-  "description": "Bi-directional WebSocket harness bridge for Gemini, ChatGPT, and Claude web sessions",
+  "description": "Bi-directional WebSocket harness bridge for Gemini, Gemini Enterprise (vertexaisearch.cloud.google), ChatGPT, and Claude web sessions",
   "permissions": [
     "activeTab",
     "alarms",
@@ -11,6 +11,9 @@
   ],
   "host_permissions": [
     "https://gemini.google.com/*",
+    "https://vertexaisearch.cloud.google/*",
+    "https://*.vertexaisearch.cloud.google/*",
+    "https://vertexaisearch.cloud.google.com/*",
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
     "https://claude.ai/*",
@@ -27,12 +30,26 @@
     {
       "matches": [
         "https://gemini.google.com/*",
+        "https://vertexaisearch.cloud.google/*",
+        "https://*.vertexaisearch.cloud.google/*",
+        "https://vertexaisearch.cloud.google.com/*",
         "https://chatgpt.com/*",
         "https://chat.openai.com/*",
         "https://claude.ai/*"
       ],
       "js": ["markdown.js", "content.js"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://vertexaisearch.cloud.google/*",
+        "https://*.vertexaisearch.cloud.google/*",
+        "https://vertexaisearch.cloud.google.com/*",
+        "https://*.vertexaisearch.cloud.google.com/*"
+      ],
+      "js": ["enterprise-main.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
     }
   ]
 }
