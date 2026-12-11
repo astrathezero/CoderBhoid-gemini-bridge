@@ -1,66 +1,40 @@
 <div align="center">
   <h1>Gemini Bridge</h1>
-  <p><strong>Universal Webchat Harness and OpenAI Proxy for Local Developer Agents</strong></p>
-  <p>Developer: <strong>Bhoid</strong> (<a href="https://github.com/CoderBhoid">@CoderBhoid</a> · <a href="https://bhoid.sednium.com">bhoid.sednium.com</a>)</p>
+  <p><strong>Universal Webchat Harness, OpenAI &amp; Anthropic API Proxy, and Multi-Tab Agent Bridge</strong></p>
   <p>
-    <a href="https://github.com/CoderBhoid/gemini-bridge"><img src="https://img.shields.io/badge/version-1.0.0-EC5E27?style=for-the-badge" alt="Version" /></a>
-    <a href="https://github.com/CoderBhoid/gemini-bridge/stargazers"><img src="https://img.shields.io/badge/stars-give%20a%20star-yellow?style=for-the-badge&logo=github" alt="GitHub Stars" /></a>
-    <a href="https://bhoid.sednium.com"><img src="https://img.shields.io/badge/website-bhoid.sednium.com-7C3AED?style=for-the-badge" alt="Website" /></a>
+    Forked from <a href="https://github.com/CoderBhoid/gemini-bridge"><strong>CoderBhoid/gemini-bridge</strong></a> by <strong>Bhoid</strong> (<a href="https://github.com/CoderBhoid">@CoderBhoid</a>)<br />
+    Extended by <strong>AstraTheZero</strong> (<a href="https://github.com/astrathezero">@astrathezero</a>)
+  </p>
+  <p>
+    <a href="https://github.com/astrathezero/CoderBhoid-gemini-bridge"><img src="https://img.shields.io/badge/extension-v1.2.0-EC5E27?style=for-the-badge" alt="Extension Version" /></a>
+    <a href="https://github.com/CoderBhoid/gemini-bridge"><img src="https://img.shields.io/badge/upstream-CoderBhoid%2Fgemini--bridge-7C3AED?style=for-the-badge&logo=github" alt="Upstream" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License" /></a>
-    <a href="mailto:bhoid@sednium.com"><img src="https://img.shields.io/badge/contact-bhoid%40sednium.com-blue?style=for-the-badge" alt="Contact Email" /></a>
+    <img src="https://img.shields.io/badge/tests-152%20passing-brightgreen?style=for-the-badge" alt="Tests" />
   </p>
 </div>
 
 ---
 
-Gemini Bridge connects local coding agents to active browser sessions on Google Gemini, ChatGPT, and Claude. It lets you use web interfaces directly from your terminal or IDE, executes local developer tools (`run_command`, `read_file`, `write_file`), and exposes a local OpenAI-compatible API on `http://localhost:8765/v1`.
+**Gemini Bridge** connects local AI coding agents and developer harnesses (OpenCode, Paseo, OpenBot, Claude Code, Cursor, Google Antigravity, Continue.dev, or any OpenAI / Anthropic SDK) to your active, signed-in browser sessions on **Google Gemini Enterprise**, **Google Gemini**, **ChatGPT**, and **Claude**.
 
-You can also use your Android phone as a **Pocket Server running Laya for System 1 models**. Laya runs on-device via [Oorty](https://github.com/Sednium-Technologies/OORTY) ([APK releases](https://github.com/Sednium-Technologies/OORTY/releases)) or standalone Termux to handle fast-path gating, safety checks, and token reducing before prompts ever reach your cloud webchat session.
-
----
-
-## 🛡️ Visible Browser Tab Mode (Recommended for Account Safety)
-
-Running Gemini Bridge with a normal, visible Chrome tab is the **strongly recommended setup** for zero ban risk and complete peace of mind.
-
-### Why visible tab mode protects your account
-1. **Authentic browser session**: Uses your regular logged-in Google, OpenAI, or Anthropic account session with standard cookies and security tokens.
-2. **Real hardware fingerprint**: Runs with your genuine graphics card driver, authentic Canvas rendering, WebGL context, audio stack, and genuine screen resolution.
-3. **Legitimate extension runtime**: Executes as a standard Manifest V3 content script inside Chrome, indistinguishable from normal extension activity (like Grammarly or Vimium).
-4. **Zero automation flags**: Avoids all `navigator.webdriver` flags, automated testing attributes, and headless browser markers that anti-bot services (Cloudflare, reCAPTCHA Enterprise, Arkose) look for.
-
-### Why you should keep Chrome open
-For maximum safety, keep Chrome running with your webchat tab open. You do not need to actively watch it—it can sit on a secondary monitor or in a background workspace while you code. Keeping the window alive ensures the browser maintains active render frames and authentic user presence.
-
-### Built-in Human Safety Mode
-Safety Mode is enabled by default across both the CLI orchestrator and Chrome extension:
-- **Randomized paste jitter**: Waits a random delay between 1200ms and 2400ms before sending text to the chat input (never 0ms instant submissions).
-- **Simulated pointer events**: Dispatches full `pointerdown`, `mousedown`, `pointerup`, `mouseup`, and `click` sequences with simulated client coordinates instead of raw programmatic clicks.
-- **Reading pace pause**: Enforces a 1500ms human reading pace pause before sending subsequent automated tool prompts.
-- **Token flood protection**: Restricts tool outputs in `tools.js` to 50 lines and 2000 characters so rolling token buckets do not exhaust.
+It exposes both an **OpenAI-compatible API** (`/v1/chat/completions`) and an **Anthropic Messages API** (`/v1/messages`) on `http://localhost:8765`, handles full agent tool-call loops over webchat, keeps multiple platform tabs connected at once, redacts secrets before prompts leave your machine, and ships with an installable **PWA Control Panel** and a **Paseo Planner–Coder Relay**.
 
 ---
 
-## What It Does
+## What's New in This Fork
 
-- **Works with any model selected in the web app**: You choose the model in the UI (like **Gemini 4 Hydrogen (Low / Medium / High)**, **Argon**, **GPT-6.1 Sol**, **GPT-6 Astra**, **Fable 5.5 / 5.1**, or **Claude Opus 5.5**), and the bridge uses it dynamically.
-- **First-class Google Antigravity SDK & PWA support**: Use `LocalOpenAIAgentConfig` to run agentic loops powered by Gemini 4 Hydrogen in your standalone Gemini Chrome PWA or browser tab.
-- **Universal webchat support**: One Chrome extension works across `gemini.google.com`, `vertexaisearch.cloud.google` (Google Gemini Enterprise), `chatgpt.com`, and `claude.ai`.
-- **OpenAI-compatible server**: Drop `http://localhost:8765/v1` into Cursor, Antigravity, OpenClaude, Continue.dev, or the Python OpenAI SDK.
-- **Autonomous terminal loop**: Run commands and edits through the `gemini-bridge>` CLI with markdown tool blocks.
-- **Local tool runner**: Executes shell commands, reads file slices, and writes files safely on your local disk with output limits.
-- **Headless background daemon**: Run Chrome invisibly in RAM without an open browser window cluttering your desktop.
-- **Android Pocket Server offload**: Turn your Android phone into a pocket server running Laya for fast-path System 1 token reduction and safety gating.
+This repository builds on [Bhoid's original Gemini Bridge](https://github.com/CoderBhoid/gemini-bridge) (CLI orchestrator, Chrome MV3 extension, Human Safety Mode, native file uploads, Antigravity `/hydrogen` skill, and Android Oorty/Laya offload) and adds a substantial set of production features for agentic coding workflows:
 
----
-
-## Tech Stack
-
-- **CLI Server**: Node.js HTTP and WebSocket (`ws`) server exposing `/v1/chat/completions` and `/v1/models`.
-- **Browser Extension**: Manifest V3 content script running DOM adapters for Gemini, ChatGPT, and Claude, plus a background service worker that watches bridge health.
-- **Control Panel**: installable PWA served by the same Node process at `/`, with an SSE status feed and a prompt console.
-- **Tool Engine**: Local child process runner and atomic file system utilities.
-- **Phone Microservice**: Lightweight Node.js server running in Termux over ADB reverse.
+| Area | What Was Added |
+| --- | --- |
+| **Google Gemini Enterprise** | Full support for `vertexaisearch.cloud.google` — Shadow DOM adapter, MAIN-world answer-data reader (`enterprise-main.js` reading `ucs-summary.answer`), per-request model switching (`gemini-enterprise-neon`, `carbon`, `hydrogen`, `argon`, `flash`, `3.1-pro`, `auto`), stale-answer protection, background-tab `BRIDGE_TICK` keep-alive, and fast-fail policy-block detection (`ucs-banned-answer` + Thai/English refusals). |
+| **Anthropic Messages API** | Native `POST /v1/messages`, `POST /v1/messages/count_tokens`, and Anthropic-shaped `GET /v1/models` — works out of the box with Claude Code, Anthropic SDKs, and Anthropic-style providers (streaming SSE, `tool_use`/`tool_result`, `tool_choice`, `stop_sequences`). |
+| **Multi-Tab Routing & Queues** | Keep Gemini Enterprise, Gemini, ChatGPT, and Claude tabs connected simultaneously (`lib/routing.js`). Requests route strictly by model ID with per-platform queues and visible-idle tab preference — tabs never fight over a single slot. |
+| **Agent Harness Tool Loops** | Full tool-call round trip (`lib/prompt.js`, `lib/toolcalls.js`, `lib/threads.js`, `chrome-extension/markdown.js`): DOM-to-Markdown extraction preserving code fences & backslashes, multi-call parsing, schema validation with automatic self-repair retries, per-conversation thread tracking (`--thread-mode auto`), `script` vs `protocol` prompt framing, and fast single-DOM-update injection for large MCP tool lists. |
+| **Secret Redaction** | Automatic redaction (`lib/redact.js`) of passwords, API keys, Bearer tokens, JWTs, PEM private keys, cloud/GitHub/Slack/Telegram tokens, and URL credentials in tool results and text attachments before reaching webchat, while leaving code identifiers and placeholders intact. |
+| **Installable PWA Control Panel** | Live dashboard served at `http://localhost:8765/` (`pwa/`) with SSE status feed, prompt console, file attachment staging, activity feed, masked session indicator, and an MV3 background worker (`background.js`) with `ON`/`IDLE`/`OFF` toolbar badge and one-click tab focus/open. |
+| **Paseo Planner–Coder Relay** | `npm run relay` (`scripts/relay.js`, `lib/relay.js`) automates a two-agent workflow: Gemini Enterprise plans in read-only mode (saved to `.bridge/plans/`), a fast coder agent implements in build mode, and an optional `--review` loop checks the diff and `--test` results. |
+| **Automated Test Suite** | 152 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
 
 ---
 
@@ -68,246 +42,128 @@ Safety Mode is enabled by default across both the CLI orchestrator and Chrome ex
 
 ```mermaid
 flowchart TD
-    Client[Cursor / Google Antigravity / Python SDK] -->|POST /v1/chat/completions| CLI[CLI Orchestrator :8765]
-    Terminal[Terminal User] -->|Prompt| CLI
-    PWA[Control Panel PWA /] -->|/api/status, /api/prompt| CLI
-    Ext2[Extension background.js] -->|health poll every 60s| CLI
+    OpenAI[OpenAI SDK / Cursor / OpenCode / OpenBot / Antigravity] -->|POST /v1/chat/completions| CLI[Bridge Server :8765]
+    Anthropic[Claude Code / Anthropic SDK] -->|POST /v1/messages| CLI
+    Relay[Paseo Relay CLI] -->|preflight & Paseo agents| CLI
+    Terminal[Interactive CLI] -->|gemini-bridge>| CLI
+    PWA[Control Panel PWA /] -->|/api/status, /api/events, /api/prompt| CLI
+    BG[Extension background.js] -->|health poll + BRIDGE_TICK| CLI
 
-    subgraph Phone [Phone System 1 via ADB :8000]
+    subgraph Core [cli.js + lib/]
+        Route[Multi-Tab Routing & Queues]
+        Threads[Thread Store & Delta Prompts]
+        Redact[Secret Redaction]
+        Repair[Tool-Call Parser & Self-Repair]
+    end
+
+    CLI --- Core
+
+    subgraph Phone [Optional: Phone System 1 via ADB :8000]
         Risk[Safety Filter /risk]
         Prune[Token Pruner /prune]
     end
 
-    CLI <-->|Optional Check| Phone
-    CLI <-->|WebSocket ws://localhost:8765| Ext[Chrome Extension content.js]
+    CLI <-->|Optional Offload| Phone
+    CLI <-->|WebSocket ws://localhost:8765| Ext[Chrome Extension content.js + markdown.js]
 
-    subgraph Browsers [Active Visible Chrome Tab or PWA]
-        Gemini[Google Gemini / PWA (Gemini 4 Hydrogen)]
-        ChatGPT[ChatGPT]
-        Claude[Claude]
+    subgraph Browsers [Active Chrome Tabs / PWA]
+        Ent[Gemini Enterprise + enterprise-main.js]
+        Gem[Google Gemini]
+        GPT[ChatGPT]
+        Cla[Claude]
     end
 
-    Ext <-->|DOM Adapter| Gemini
-    Ext <-->|DOM Adapter| ChatGPT
-    Ext <-->|DOM Adapter| Claude
+    Ext <-->|Shadow DOM & Main World| Ent
+    Ext <-->|DOM Adapter| Gem
+    Ext <-->|DOM Adapter| GPT
+    Ext <-->|DOM Adapter| Cla
 
     CLI --> Tools[Local Tools: run_command, read_file, write_file]
 ```
 
 ---
 
-## Control Panel (Installable PWA)
-
-The bridge ships a small dashboard served by the same process, on the same port as the OpenAI proxy:
-
-```bash
-npm start
-# then open http://localhost:8765/
-```
-
-Chrome shows an install icon in the address bar. Installing gives it its own window, an icon, and an offline app shell.
-
-**Division of labour**
-
-| Layer | Role |
-| --- | --- |
-| `pwa/` dashboard | The screen: status, console, activity feed, attachments |
-| `cli.js` | The worker: queue, OpenAI proxy, file staging, state |
-| `chrome-extension/` | The hands: drives the signed-in Gemini/ChatGPT/Claude tab |
-
-**What the panel does**
-
-- Live bridge state over server-sent events (`/api/events`), no polling loop in your head
-- **Console**: send a prompt straight to the webchat tab and read the answer, with timing
-- **Attach**: hand a file to the tab through the same staging path as `/upload`
-- **Activity**: the last 60 prompts that came from the SDK, `/upload`, a WebSocket client, or the console
-- Shows `GET /v1/models`-style platform and model, safety mode, uptime, queue depth, staged files
-
-**API used by the panel** (plain JSON, same origin)
-
-| Route | Method | Purpose |
-| --- | --- | --- |
-| `/api/status` | GET | bridge state snapshot |
-| `/api/events` | GET | SSE stream: `status` events every 2s |
-| `/api/prompt` | POST | `{ "text": "...", "files": [...] }` → `{ text, elapsedMs }` |
-| `/api/open-tab` | POST | ask the extension to focus or open the webchat tab |
-| `/api/activity` | GET | recent activity, newest first |
-| `/api/activity/clear` | POST | empty the feed |
-
-Prompts are serialized: the extension answers one at a time, so every caller (SDK, upload, WebSocket, panel) now takes a turn instead of overwriting the pending response.
-
-**Session: it uses the real Chrome profile**
-
-The panel does not copy Gemini cookies — it cannot, and it does not need to. Cookies for `gemini.google.com` are HttpOnly and scoped to that origin, so a page on `localhost:8765` can never read them, and embedding the webchat in an iframe is blocked by `X-Frame-Options` / CSP.
-
-What the bridge does instead:
-
-- `content.js` runs inside the tab, in the signed-in Chrome profile, so every prompt goes through that real session.
-- The tab reports `signedIn` plus a masked account label (`al***@example.com`) every few seconds. The panel shows it in the **Session** row and never stores cookies, tokens, or the full address.
-- The extension background worker keeps a WebSocket to `cli.js`, so **Open webchat tab** focuses the existing Gemini tab or opens one in the same profile — same login, no second sign-in. The button is greyed out until the worker connects.
-
-If you point the bridge at a different profile (`--user-data-dir`), that profile has its own cookies: sign in there once and the panel reports that account instead.
-
-
-**Background worker in the extension**
-
-`chrome-extension/background.js` is an MV3 service worker that keeps an eye on the server even when no webchat tab is open:
-
-- wakes on a `chrome.alarms` tick every 60 seconds and calls `/api/status`
-- paints the toolbar badge: **ON** (bridge live), **IDLE** (server up, no webchat tab), **OFF** (server down)
-- clicking the icon opens the control panel
-- optional: reopen the webchat tab when it was closed (off by default, 5 minute cooldown)
-
-To enable auto-reopen, open `chrome://extensions`, click **service worker** on Gemini Bridge, and run:
-
-```js
-chrome.storage.local.set({ autoReopen: true, platform: 'Gemini' });
-```
-
-After editing the extension, press **Reload** on `chrome://extensions`. The content script and the panel keep working the same way; only the badge and the auto-reopen toggle are new.
-
-**Regenerating icons**
-
-```bash
-node scripts/make-pwa-icons.js
-```
-
----
-
 ## Quick Start
 
-### 🤖 One-Click Setup Prompt for Coding Agents (Cursor / Antigravity / Claude Code / Windsurf)
-If you use an AI coding assistant, paste this prompt into your agent to set up the safe, visible tab mode and verify everything automatically:
+### Prerequisites
+- **Node.js 18+** (uses built-in `node:test` runner for tests)
+- **Google Chrome** (or Chromium-based browser)
 
-> **Copy-paste this prompt into your AI agent:**
-> ```text
-> Set up Gemini Bridge as my local OpenAI-compatible provider with maximum account safety:
-> 1. Clone https://github.com/CoderBhoid/gemini-bridge into my workspace and run `npm install`.
-> 2. Start the bridge service in the background with safety mode enabled: `npm start` (or `node cli.js --safe`) listening on port 8765.
-> 3. Ask me which webchat interface I want to use:
->    - Google Gemini (Browser tab or installed Chrome PWA with Gemini 4 Hydrogen Low / Medium / High, or Argon)
->    - ChatGPT (chatgpt.com with GPT-6.1 Sol / GPT-6 Astra)
->    - Claude (claude.ai with Claude Opus 5.5 / Sonnet)
-> 4. Instruct me to:
->    - Load the unpacked extension from `chrome-extension/` in Chrome at `chrome://extensions`.
->    - Open my chosen webchat or PWA, and pick ANY model I prefer in that interface.
->    - Keep the browser/PWA window open (on a secondary monitor or background workspace) for 100% account safety and zero ban risk.
-> 5. Wait for me to open the interface, then query `http://localhost:8765/v1/models` to confirm the extension has attached (badge turns green: "● Agent Bridge: Ready") and detect the active model (e.g. `gemini-4-hydrogen` or `gemini-web`).
-> 6. Configure this agent / workspace to use base URL `http://localhost:8765/v1` (API key: `gemini-bridge`), send a test completion to verify, and confirm when ready.
-> 7. (Optional - For Google Antigravity users): Install the `/hydrogen` slash command by copying `skills/hydrogen` to `~/.gemini/config/skills/hydrogen` so I can query Hydrogen on demand anytime with `/hydrogen <prompt>`.
-> ```
-
----
-
-### Manual Setup
-
-### 1. Install Dependencies
+### 1. Clone and Install
 ```bash
-git clone https://github.com/CoderBhoid/gemini-bridge.git
-cd gemini-bridge
+git clone https://github.com/astrathezero/CoderBhoid-gemini-bridge.git
+cd CoderBhoid-gemini-bridge
 npm install
 ```
 
-### 2. Choose How to Run the Browser
+### 2. Load the Chrome Extension (Visible Tab Mode — Recommended)
+Using a normal, visible Chrome tab is the recommended setup: it uses your genuine signed-in session, real hardware fingerprint, and standard Manifest V3 content script with zero `navigator.webdriver` automation flags.
 
-#### Method A: Visible Tab Mode (Strongly Recommended for Account Safety)
-This is the default and safest method. It uses your real Chrome window with genuine session tokens and zero headless flags.
-1. Open Google Chrome and go to `chrome://extensions/`.
-2. Turn on **Developer mode** in the top right corner.
+1. Open `chrome://extensions/` in Google Chrome.
+2. Enable **Developer mode** (top-right toggle).
 3. Click **Load unpacked** and select the `chrome-extension/` directory.
-4. Open [Gemini](https://gemini.google.com), [Gemini Enterprise](https://vertexaisearch.cloud.google), [ChatGPT](https://chatgpt.com), or [Claude](https://claude.ai) in a tab and select your preferred model.
-5. Keep this Chrome window open while coding (you can move it to a secondary monitor or background desktop workspace).
-6. The floating badge in the bottom-left will turn green: `Agent Bridge: Ready [Platform: Model | Safe Mode]`.
+4. Open one or more supported webchats and sign in:
+   - **Gemini Enterprise**: `https://vertexaisearch.cloud.google/<…>/home/cid/<cid>`
+   - **Google Gemini**: `https://gemini.google.com`
+   - **ChatGPT**: `https://chatgpt.com`
+   - **Claude**: `https://claude.ai`
+5. Keep the browser window open (a secondary monitor or separate window works well; avoid hiding active tabs behind others for best speed).
 
-#### Method B: Headless Background Mode (Experimental / Higher Risk)
-> ⚠️ **Warning**: Headless mode strips GPU contexts and sets automation indicators (`navigator.webdriver`) that can trigger CAPTCHAs, bot challenges, or account flags. For daily development on your personal account, use Method A (Visible Tab Mode) above.
+> **Built-in Human Safety Mode (enabled by default):** Adds randomized paste jitter (1200–2400 ms), simulated pointer/mouse event sequences, a 1500 ms reading-pace pause between automated tool turns, and output capping in `tools.js` (50 lines / 2000 chars). Pass `--fast` to disable pacing delays.
 
-If you understand the risks and want to run Chrome in the background without open windows:
-1. Run one-time setup to log into your account:
-   ```bash
-   npm run headless:login
-   # Or: ./launch-headless.sh --login https://gemini.google.com
-   ```
-2. Close the browser window once logged in.
-3. Start the headless background daemon anytime:
-   ```bash
-   npm run headless
-   ```
-   Chrome will run silently in the background, attach to the bridge, and process agent prompts.
-
-### 3. Connect Android Phone via Oorty (Pocket Server Laya Offload)
-To prevent token exhaustion and stop webchat rate limits from dying early:
-1. Download and install **[Oorty Mobile](https://github.com/Sednium-Technologies/OORTY/releases)** (APK available from the [Sednium-Technologies/OORTY](https://github.com/Sednium-Technologies/OORTY) repository) on your Android device. Oorty acts as an on-device model supervisor and pocket server.
-2. Inside Oorty, enable the **Laya server** on port 8000.
-   *(Alternatively, if you don't have the Oorty app, run the bundled script in Termux: `bash phone-bridge/termux_setup.sh`)*.
-3. Connect your phone via USB and run:
-   ```bash
-   bash phone-bridge/adb_connect.sh
-   ```
-   This establishes a zero-latency reverse proxy on port 8000 (`localhost:8000`).
-4. **System 1 Token Reducing**: Laya runs as a local on-device filter on your phone:
-   - **Output Pruning (`/prune`)**: Automatically trims verbose build logs and repetitive terminal lines before they get sent to the webchat, preserving up to 90% of your input tokens.
-   - **Destructive Command Risk Gate (`/risk`)**: Checks commands locally for dangerous shell operations before execution.
-   *If the phone or Oorty is not running, Gemini Bridge gracefully bypasses offload with zero delay.*
-
-### 4. Start the Agent Loop
+### 3. Start the Bridge Server
 ```bash
 npm start
+# Or with custom options:
+node cli.js --port 8765 --thread-mode auto
 ```
-Enter your goal at the `gemini-bridge>` prompt:
+
+Once running:
+- **Control Panel PWA**: `http://localhost:8765/`
+- **OpenAI API Base URL**: `http://localhost:8765/v1`
+- **Anthropic API Base URL**: `http://localhost:8765`
+- **Interactive CLI**: type directly at the `gemini-bridge>` prompt
+
+<details>
+<summary><strong>Alternative: Headless Background Mode (Experimental / Higher Risk)</strong></summary>
+
+> **Warning:** Headless Chrome strips GPU contexts and exposes automation markers (`navigator.webdriver`) that can trigger CAPTCHAs or account challenges. Prefer Visible Tab Mode for daily use.
+
+```bash
+# One-time login
+npm run headless:login
+
+# Run headless daemon
+npm run headless
 ```
-gemini-bridge> inspect package.json and add a test script
-```
+</details>
 
 ---
 
-## Client Integration
+## Multi-Tab Routing & Gemini Enterprise Models
 
-Gemini Bridge exposes an OpenAI-compatible API at `http://localhost:8765/v1`.
+Multiple webchat tabs can stay connected at the same time. The requested **model ID** routes each request to its matching platform tab with its own independent queue:
 
-### Cursor / Antigravity / Continue.dev
-- **Base URL**: `http://localhost:8765/v1`
-- **API Key**: Any placeholder (e.g. `sk-gemini-bridge`)
-- **Model**: Any model active in your webchat tab (detected dynamically via `/v1/models`), or `gemini-web`
+| Model ID | Target Platform | Behavior |
+| --- | --- | --- |
+| `gemini-enterprise`, `vertex` | Gemini Enterprise | Uses whatever model is currently selected in the Enterprise tab |
+| `gemini-enterprise-<variant>`, `vertex-<variant>` | Gemini Enterprise | Selects that model in `ucs-model-selector` before sending |
+| `gemini-web` | Google Gemini | Routes to `gemini.google.com` tab |
+| `chatgpt-web`, `gpt-*` | ChatGPT | Routes to `chatgpt.com` tab |
+| `claude-web`, `claude-*`, `opus`, `sonnet`, `fable` | Claude | Routes to `claude.ai` tab (real `claude-*` IDs on `/v1/messages` fall back to the default tab if no Claude tab is open) |
+| Unqualified / legacy aliases (`gemini-4-hydrogen`, `argon`, etc.) | Default tab | Uses `BRIDGE_DEFAULT_PLATFORM` if connected, else best visible/idle/recent tab |
 
-### Python OpenAI Client
-```python
-from openai import OpenAI
+- **No silent cross-platform fallback:** If an explicit platform has no tab open, the request fails with **HTTP 503** (and a hint URL to open). Requests never land in the wrong platform.
+- **Per-platform queues:** One prompt in flight per tab — a slow tab never blocks other platforms.
+- **Visible tabs preferred:** Routing picks idle visible tabs over hidden ones. If a request lands on a hidden tab, the bridge logs a warning and the background worker sends `BRIDGE_TICK` every 500 ms so throttled browser timers keep progressing.
 
-client = OpenAI(
-    base_url="http://localhost:8765/v1",
-    api_key="gemini-bridge"
-)
+### Gemini Enterprise Model Variants
 
-response = client.chat.completions.create(
-    model="argon",
-    messages=[{"role": "user", "content": "Write a short bash script to check disk usage."}]
-)
-print(response.choices[0].message.content)
-```
+Requesting a `gemini-enterprise-<variant>` ID automatically clicks the matching `md-menu-item` inside `ucs-model-selector` before injecting the prompt (skipped if already active). Unknown variants fail fast with the list of models available on the page, and threads are isolated per requested variant.
 
----
-
-## Using with OpenBot / multiple tabs
-
-OpenBot (and any other OpenAI-compatible harness) can use several webchat tabs at once. The requested **model id routes the request to that platform's tab** — tabs no longer fight over a single "active" slot, and a request never lands in the wrong chat.
-
-- **Provider**: base URL `http://localhost:8765/v1`, any API key (e.g. `gemini-bridge`).
-- **Routing ids**: `gemini-enterprise` → the Gemini Enterprise tab, `claude-web` → Claude, `chatgpt-web` → ChatGPT, `gemini-web` → the Gemini tab. `GET /v1/models` lists exactly the ids whose tabs are currently connected (plus the legacy aliases such as `gemini-4-hydrogen`, which keep working).
-- **Default platform**: ids that name no platform (`gemini-4-hydrogen`, `hydrogen`, `argon`, anything unknown) go to the default tab: `BRIDGE_DEFAULT_PLATFORM` when a tab for it is connected (e.g. `BRIDGE_DEFAULT_PLATFORM="Gemini Enterprise" npm start`), else the most recently used or focused tab, else any connected tab. The bridge's own CLI agent loop always uses the default tab.
-- **Missing tab**: if the named platform has no tab open, the request fails with HTTP 503 (`no Gemini Enterprise tab connected; open https://vertexaisearch.cloud.google/<…>/home/cid/<cid> …`) — it never silently falls back to another platform.
-- **Queues are per platform**: one prompt in flight per tab, so a slow tab does not block the others.
-- **Tool-call wording**: `BRIDGE_TOOL_STYLE` selects the prompt style (`auto` by default, or forced `protocol`/`script`); `auto` uses the plain "my local script" wording for Gemini Enterprise tabs and the protocol wording for the others — the chosen style shows in the bridge log and in `/api/status` in-flight prompts.
-- `GET /api/status` lists every connected tab under `tabs` (platform, model, url without query string, `focused`, `visibilityState`, `inFlight`), with the top-level fields still describing the default tab for the PWA.
-- **Hidden tabs are slow**: browsers throttle timers in background tabs, so routing prefers a visible tab and the bridge warns (`target tab is hidden; keep the Gemini Enterprise tab visible (own window) for full speed`) when a prompt still lands in a hidden one — keep the tab you route to visible, ideally in its own window.
-
-### Gemini Enterprise model ids
-
-A `gemini-enterprise-<variant>` model id (also `vertex-<variant>`) routes to the Gemini Enterprise tab **and selects that model in the tab before the prompt is sent** — the extension clicks the matching `md-menu-item` in `ucs-model-selector` (already selected: no click) and reports the new model. An unknown variant fails the request with the list of models the page offers; a prompt is never sent under a different model silently. Switching the variant starts a fresh webchat conversation (threads are keyed by the requested model, never mixed), and the server console logs the pick per request, e.g. `model: Gemini 4 Neon (requested neon)`.
-
-| Model id | Model selected in the Enterprise tab |
-| :--- | :--- |
-| `gemini-enterprise` | No change (whatever the tab has selected) |
+| Model ID | Selected in Gemini Enterprise Tab |
+| --- | --- |
+| `gemini-enterprise` | Current selection (no switch) |
 | `gemini-enterprise-neon` | Gemini 4 Neon |
 | `gemini-enterprise-carbon` | Gemini 4 Carbon |
 | `gemini-enterprise-hydrogen` | Gemini 4 Hydrogen |
@@ -317,31 +173,60 @@ A `gemini-enterprise-<variant>` model id (also `vertex-<variant>`) routes to the
 | `gemini-enterprise-3.5-flash` | Gemini 3.5 Flash |
 | `gemini-enterprise-3.1-pro` | Gemini 3.1 Pro · Preview |
 
-`GET /v1/models` (OpenAI shape, and Anthropic shape with an `anthropic-version` header) lists `gemini-enterprise-neon`, `gemini-enterprise-carbon`, `gemini-enterprise-hydrogen`, `gemini-enterprise-argon`, and `gemini-enterprise-auto` alongside the plain `gemini-enterprise` id.
+---
 
-**OpenAI API:**
+## API Usage
+
+### OpenAI-Compatible API (`/v1/chat/completions`)
+
+Works with Cursor, OpenCode, OpenBot, Continue.dev, Google Antigravity, and the OpenAI SDK.
+
+- **Base URL**: `http://localhost:8765/v1`
+- **API Key**: any non-empty string (e.g. `gemini-bridge`)
+- **Models**: check `GET http://localhost:8765/v1/models`
 
 ```bash
 curl http://localhost:8765/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-enterprise-carbon",
-    "messages": [{ "role": "user", "content": "Say hello" }]
+    "model": "gemini-enterprise-neon",
+    "messages": [{ "role": "user", "content": "Summarize this repo architecture." }]
   }'
 ```
 
 ```python
-response = client.chat.completions.create(
-    model="gemini-enterprise-neon",  # selects Gemini 4 Neon in the tab first
-    messages=[{"role": "user", "content": "Write a short bash script to check disk usage."}]
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://localhost:8765/v1",
+    api_key="gemini-bridge",
 )
+
+response = client.chat.completions.create(
+    model="gemini-enterprise-carbon",
+    messages=[{"role": "user", "content": "Write a short bash script to check disk usage."}],
+)
+print(response.choices[0].message.content)
 ```
 
-**Anthropic API** (same ids, `/v1/messages`):
+### Anthropic Messages API (`/v1/messages`)
+
+Clients that speak the Anthropic API go through the exact same pipeline (multi-tab routing, per-platform queues, threads, secret redaction, and tool-call self-repair).
+
+- `POST /v1/messages` — supports system prompts (string or block array), `tools` (`input_schema`), `tool_choice`, `stop_sequences`, `tool_use`/`tool_result` history, base64 image blocks, and SSE streaming (`message_start`, `ping`, `content_block_*`, `message_delta`, `message_stop`). Server-side tools without `input_schema` (e.g. `web_search_*`) are skipped and logged.
+- `POST /v1/messages/count_tokens` — returns `{ "input_tokens": <chars/4 estimate> }`.
+- `GET /v1/models` and `GET /v1/models/{id}` — automatically return Anthropic format when an `anthropic-version` header is present.
+- Errors use Anthropic's `{ "type": "error", "error": { "type", "message" } }` shape (`400 invalid_request_error`, `503 overloaded_error`, `500 api_error`).
+
+**Claude Code / Anthropic SDK:**
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8765
+export ANTHROPIC_API_KEY=gemini-bridge
+```
 
 ```bash
 curl http://localhost:8765/v1/messages \
-  -H "x-api-key: anything" \
+  -H "x-api-key: gemini-bridge" \
   -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
   -d '{
@@ -351,367 +236,214 @@ curl http://localhost:8765/v1/messages \
   }'
 ```
 
-**Paseo / opencode** (provider/model naming, as in the relay below):
+---
 
-```bash
-# opencode through Paseo, planner on Gemini 4 Carbon:
-paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise-carbon "plan the migration"
+## Agent Harnesses, Threads & Secret Redaction
 
-# relay planner on a named variant:
-npm run relay -- "add a --json flag" --planner opencode/gemini-bridge/gemini-enterprise-neon --plan-only
-```
+### Tool-Call Round Trips
+Webchats have no native function-calling API, so Gemini Bridge translates tool loops cleanly in text:
+
+1. **Prompt serialization (`lib/prompt.js`):** Formats the offered `tools` schema and conversation history (including prior assistant tool calls and tool outputs). `BRIDGE_TOOL_STYLE=auto` uses plain "local script" wording for Gemini Enterprise tabs (which avoids agent-harness refusals) and protocol wording for other platforms.
+2. **Markdown extraction (`chrome-extension/markdown.js` & `enterprise-main.js`):** Reads replies directly from Gemini Enterprise's `ucs-summary.answer` data in the MAIN world (with DOM-to-Markdown fallback), keeping code fences and backslashes byte-exact and stripping internal `[[section:...]]` markers outside fences.
+3. **Parsing & Self-Repair (`lib/toolcalls.js`):** Converts `` ```tool_call `` blocks into OpenAI `tool_calls` or Anthropic `tool_use` blocks. If a block has invalid JSON, an unknown tool name, or missing required arguments, the bridge asks the webchat to fix it (up to `BRIDGE_TOOL_RETRIES`, default `2`) before returning anything to the harness.
+4. **Large MCP prompts:** Prompts over 40 lines / 4,000 chars are injected in a single DOM update instead of `execCommand('insertText')`, preventing tab freezes even with 90+ MCP tools. Tool and parameter descriptions are capped via `BRIDGE_TOOL_DESC_CHARS` (default `500`) and `BRIDGE_PARAM_DESC_CHARS` (default `120`).
+
+### Conversation Threads (`--thread-mode`)
+- **`auto` (default):** Maps each harness conversation to its own webchat thread (`lib/threads.js`). The first turn (or an edited/side request) opens a new chat with the full transcript; subsequent turns switch back to that chat and send **only the new messages (delta)**.
+- **`new`:** Opens a fresh webchat conversation for every request.
+- **`current`:** Sends everything into whichever chat is currently open.
+
+### Secret Redaction & Policy Blocks (`lib/redact.js`)
+Before any prompt reaches a webchat, the bridge redacts secrets inside tool results and attached text files, replacing values with `[REDACTED]` while preserving keys and structure:
+- Sensitive keys (`password`, `secret`, `token`, `api_key`, `authorization`, `cookie`, `session`, etc.) in JSON, `.env`, YAML, and nested string literals — whole-key matched, never mangling source-code identifiers, `process.env.*`, booleans, or `<placeholder>` / `${VAR}` templates.
+- `Bearer` tokens, JWTs, PEM private key blocks, AWS/Google/GitHub/OpenAI/Slack/Telegram token patterns, and passwords in `scheme://user:pass@host` URLs.
+- Disable with `BRIDGE_REDACT_SECRETS=0`.
+- If Gemini Enterprise still blocks a prompt (`ucs-banned-answer` / `CUSTOMER_POLICY_VIOLATION` / security-policy refusal in English or Thai), the bridge fails fast with **HTTP 400** (`content_policy`) instead of waiting for timeout or returning refusal text as a normal reply.
 
 ---
 
-## Anthropic API style
+## Control Panel (Installable PWA)
 
-Clients that speak the Anthropic API work too, through the same pipeline (routing, per-platform queues, threads, the tool-call repair loop) as `/v1/chat/completions`:
+Served on the same port as the API at **`http://localhost:8765/`** (installable from Chrome's address bar).
 
-- `POST /v1/messages` — Anthropic Messages request/response, including `tool_use`/`tool_result` history, `tools` with `input_schema`, `tool_choice`, `stop_sequences`, system prompts (string or text-block array) and SSE streaming (`message_start`, `ping`, `content_block_*`, `message_delta`, `message_stop`). Server-side Anthropic tools with no `input_schema` (e.g. `web_search_*`, `bash_*`, `text_editor_*`) are ignored and logged; the `x-api-key`, `authorization`, `anthropic-version` and `anthropic-beta` headers are accepted and ignored.
-- `POST /v1/messages/count_tokens` — `{input_tokens}`, a rough chars/4 estimate (the same estimate used for `usage.input_tokens`).
-- `GET /v1/models` and `GET /v1/models/{id}` — answer in Anthropic shape when the request carries an `anthropic-version` header, and keep the OpenAI shape otherwise.
-- Errors use the Anthropic shape (`{type:"error", error:{type, message}}`): `400 invalid_request_error`, `503 overloaded_error` when the tab a model names is not connected, `500 api_error` otherwise.
+| Layer | Role |
+| --- | --- |
+| `pwa/` | Dashboard UI: live status, prompt console, file attachment, activity feed (last 60 prompts) |
+| `cli.js` | HTTP/WS server, routing, queues, OpenAI & Anthropic proxies, file staging |
+| `chrome-extension/` | Content scripts, MAIN-world Enterprise reader, and MV3 background worker |
 
-**Model ids** route exactly like the OpenAI endpoint (`gemini-enterprise`, `gemini-enterprise-neon`, `claude-web`, … — Enterprise variant ids select that model in the tab, see "Gemini Enterprise model ids" above). Real Anthropic ids (`claude-*`, which Anthropic clients send by default) go to the Claude tab when one is connected and otherwise to the default tab rather than failing — the bridge log line says which tab served the request.
+- **Real Chrome session, zero cookie copying:** `content.js` runs inside your signed-in Chrome profile and reports only `signedIn` plus a masked label (e.g. `al***@example.com`). Cookies and tokens are never read or stored by the server.
+- **Toolbar badge (`background.js`):** Polls `/api/status` every 60 s via `chrome.alarms` and displays **`ON`** (bridge live), **`IDLE`** (server up, no tab), or **`OFF`** (server down). Clicking the icon opens the Control Panel.
+- **Optional auto-reopen:** In `chrome://extensions` → **service worker** console, run `chrome.storage.local.set({ autoReopen: true, platform: 'Gemini' })`.
+- **Regenerate icons:** `npm run icons`
 
-### Claude Code and other Anthropic clients
-
-```bash
-export ANTHROPIC_BASE_URL=http://localhost:8765
-export ANTHROPIC_API_KEY=anything
-# then run your Anthropic-SDK / Claude Code client with model gemini-enterprise
-```
-
-```bash
-curl http://localhost:8765/v1/messages \
-  -H "x-api-key: anything" \
-  -H "anthropic-version: 2023-06-01" \
-  -H "content-type: application/json" \
-  -d '{
-    "model": "gemini-enterprise",
-    "max_tokens": 1024,
-    "messages": [{ "role": "user", "content": "Say hello" }]
-  }'
-```
-
-### OpenBot with an Anthropic-style provider
-
-In OpenBot, add a provider set to **Anthropic** style with base URL `http://localhost:8765`, any API key (`anything` works), and model `gemini-enterprise` (or `claude-web` for the Claude tab). Tool calls come back as Anthropic `tool_use` blocks and `stop_reason: "tool_use"`, exactly as an Anthropic provider would return them.
+**Control Panel JSON/SSE routes:**
+`GET /api/status` · `GET /api/events` (SSE) · `POST /api/prompt` · `POST /api/open-tab` · `GET /api/activity` · `POST /api/activity/clear`
 
 ---
 
-## 📎 Native File and Binary Upload (Simulated Attachments)
+## Relay: Planner–Coder Workflow with Paseo
 
-Gemini Bridge supports **native file attachments** directly into active webchat sessions (Gemini, ChatGPT, Claude) exactly like clicking the attach/upload button in the browser:
-
-### 1. Interactive CLI Terminal (`gemini-bridge>`)
-Upload any local binary file, PDF, image, spreadsheet, or code file directly from the terminal prompt:
-```bash
-# Upload a file with custom prompt
-gemini-bridge> /upload /path/to/financial_report.pdf Summarize the key findings from this PDF
-
-# Or attach an image or data file
-gemini-bridge> /upload ./diagram.png What architecture is depicted here?
-```
-
-### 2. HTTP Upload Endpoints
-Upload files via `curl` or HTTP requests:
-```bash
-# Upload and stage a file (OpenAI-compatible /v1/files or /upload)
-curl -F "file=@./document.pdf" http://localhost:8765/upload
-
-# Upload and immediately send to the active webchat with a prompt:
-curl -F "file=@./photo.png" "http://localhost:8765/upload?prompt=Describe+this+image"
-```
-
-### 3. OpenAI / Antigravity API (`/v1/chat/completions`)
-Pass file paths, data URLs, or binary objects directly in your completions payload:
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:8765/v1", api_key="gemini-bridge")
-
-# Using top-level files array:
-response = client.chat.completions.create(
-    model="gemini-4-hydrogen",
-    messages=[{"role": "user", "content": "Please analyze this attached document."}],
-    extra_body={"files": ["/path/to/local/data.csv"]}
-)
-
-# Or standard multimodal image_url:
-response = client.chat.completions.create(
-    model="gemini-4-hydrogen",
-    messages=[
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "What is in this image?"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
-            ]
-        }
-    ]
-)
-```
-
-### 4. CLI Python Helper (`query_hydrogen.py`)
-```bash
-python3 skills/hydrogen/scripts/query_hydrogen.py --file path/to/document.pdf "Summarize this PDF"
-```
-
-### Supported File Types
-- **Documents & Text**: `.pdf`, `.txt`, `.md`, `.csv`, `.tsv`, `.rtf`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.ppt`, `.pptx`
-- **Images**: `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.svg`, `.bmp`
-- **Code & Data**: `.json`, `.xml`, `.yaml`, `.py`, `.js`, `.ts`, `.html`, `.css`, `.sh`, `.sql`, etc.
-- **Archives & Media**: `.zip`, `.tar`, `.gz`, `.mp3`, `.wav`, `.mp4`
-
----
-
-## Using Gemini 4 Hydrogen with Google Antigravity & PWAs
-
-Gemini Bridge provides first-class support for **Gemini 4 Hydrogen** and the **Google Antigravity SDK** (`google-antigravity`), allowing you to harness Google's frontier Hydrogen model for autonomous developer workflows straight from your personal web session or standalone Chrome Progressive Web App (PWA).
-
-### 1. Running Gemini 4 Hydrogen in the Gemini Chrome PWA
-
-For a distraction-free, dedicated agent environment, run Gemini as an installed Chrome PWA:
-
-1. In Google Chrome, navigate to [gemini.google.com](https://gemini.google.com).
-2. Install Gemini as a PWA:
-   - Click the **Install** icon in the Chrome address bar, or
-   - Click the three-dot menu (**⋮**) → **Save and share** → **Install page as app...** (or **Install Google Gemini**).
-3. In the standalone PWA window, select **Gemini 4 Hydrogen** (choose between **Hydrogen Low**, **Hydrogen Medium**, or **Hydrogen High** depending on your reasoning depth requirement).
-4. The Gemini Bridge extension automatically attaches to the PWA window. The floating badge in the bottom-left updates to:
-   ```text
-   Agent Bridge: Ready [Gemini: Hydrogen Medium | Safe Mode]
-   ```
-5. Keep the PWA window open (or minimized to a secondary workspace) to maintain active session presence without headless automation flags.
-
-### 2. Connecting Google Antigravity via `LocalOpenAIAgentConfig`
-
-Google Antigravity connects directly to Gemini Bridge on `http://localhost:8765/v1` using its built-in `LocalOpenAIAgentConfig`.
-
-A complete, ready-to-run script is provided in [`examples/antigravity_agent.py`](examples/antigravity_agent.py).
-
-#### Prerequisites
-```bash
-pip install google-antigravity
-```
-
-#### Quick Integration Example
-```python
-import asyncio
-from google.antigravity import Agent
-from google.antigravity.connections.local.local_openai_connection_config import (
-    LocalOpenAIAgentConfig,
-)
-from google.antigravity.hooks import policy
-
-async def main():
-    # Connect Antigravity to Gemini Bridge running on localhost:8765
-    # The .lightweight() preset trims system prompts and scopes tools for webchat
-    config = (
-        LocalOpenAIAgentConfig(
-            model="gemini-4-hydrogen",
-            base_url="http://localhost:8765/v1",
-            api_key="gemini-bridge",
-            workspaces=["."],
-            policies=[policy.allow_all()],
-        )
-        .lightweight()
-    )
-
-    async with Agent(config) as agent:
-        response = await agent.chat("Analyze package.json and propose performance optimizations.")
-        async for token in response:
-            print(token, end="", flush=True)
-
-if __name__ == "__main__":
-    asyncio.run(main())
-```
-
-### 3. Separation of Concerns: Antigravity Policies vs. PWA Inference
-
-When paired with Gemini Bridge, the system cleanly separates reasoning from local execution:
-
-- **Google Antigravity SDK (Local Host & Workspace):**
-  - Manages the agent loop, workspace isolation, and state machine.
-  - Enforces local file, shell, and security policies (e.g., `policy.allow_all()` or workspace root constraints).
-  - Executes local tools, reads files, and runs shell commands safely on your local machine.
-
-- **Gemini 4 Hydrogen in Gemini PWA (Inference Engine):**
-  - Handles reasoning, code comprehension, and tool call generation.
-  - Generates streaming responses with frontier Hydrogen reasoning capabilities.
-  - Leverages your authentic Google account session with zero headless browser markers or ban risk.
-
-- **Context Optimization via `.lightweight()`:**
-  - Calling `.lightweight()` on `LocalOpenAIAgentConfig` strips redundant system instruction bloat and focuses the tool catalog.
-  - This preserves webchat rolling context limits and ensures long multi-turn sessions remain fast and responsive.
-
-### 4. Interactive Antigravity Slash Command (`/hydrogen`)
-
-Gemini Bridge includes a pre-built Antigravity skill in `skills/hydrogen/` that gives you a native `/hydrogen` slash command inside the Antigravity chat window:
-
-1. Install the skill:
-   ```bash
-   mkdir -p ~/.gemini/config/skills/hydrogen
-   cp -r skills/hydrogen/* ~/.gemini/config/skills/hydrogen/
-   ```
-2. In your Antigravity chat canvas, type:
-   ```text
-   /hydrogen what's the cleanest way to implement this in Rust?
-   ```
-3. Antigravity will route your query to your active Gemini PWA, retrieve Hydrogen's response, and display it directly in the chat window.
-
----
-
-## Managing Token Limits and Quotas
-
-If you notice message limits ending quickly during long agent runs:
-
-1. **Understand Context Accumulation**: In webchat interfaces, each turn retains previous message history. A 10-turn conversation with large terminal outputs can send over 40,000 tokens on every turn.
-2. **Reset Threads for New Tasks**: Open a fresh chat session for a new task rather than letting one thread grow indefinitely.
-3. **Use Fast Models for Tool Execution**: Select lighter, fast models for repetitive terminal loops. Switch to **Argon**, **GPT-6.1 Sol**, or **Fable 5.5** when you need heavy architecture planning.
-4. **Oorty Laya Offload**: Turning on the Laya server from Oorty on your phone automatically prunes verbose logs before they reach the webchat.
-
----
-
-## Agent Harnesses and Tool Calls
-
-Agent harnesses (OpenBot, Antigravity, Continue, any OpenAI SDK loop) can send `tools` to `/v1/chat/completions`. The webchat has no native function calling, so the bridge does it in text:
-
-1. **Request in.** The bridge writes the tool list and a short protocol into the prompt and asks the model to reply with ```` ```tool_call ```` blocks holding `{"name": ..., "arguments": {...}}`. Earlier assistant tool calls and `role: "tool"` results from the history are written back in the same form, with the tool name and call id.
-2. **Reply out.** The extension reads the reply from the page's DOM as markdown, so code blocks keep their exact text (backslashes in Windows paths included). The bridge turns each `tool_call` block into an OpenAI `tool_calls` entry (several blocks give several calls) and returns `finish_reason: "tool_calls"`.
-3. **Self-repair.** If a block is not valid JSON, names a tool the harness did not offer, or misses a required argument, the bridge sends the problem back to the webchat and asks for the call again (up to `BRIDGE_TOOL_RETRIES`, default 2) before the harness sees anything.
-
-### One webchat conversation per harness conversation
-
-The OpenAI API is stateless: a harness resends the whole history every turn. A webchat conversation keeps everything it has already seen. With `--thread-mode auto` (the default) the bridge remembers which webchat conversation answered which history:
-
-- **First turn, or a request that does not continue a known conversation** (a side request such as "write a title", an edited or compacted history): the extension opens a **new chat** and the bridge sends the full transcript.
-- **Next turn of a known conversation**: the extension switches back to that chat (sidebar link, or a page load to its URL) and the bridge sends **only the new messages**, usually the tool results.
-
-`--thread-mode new` opens a new chat for every request and always sends the full transcript. `--thread-mode current` types everything into whatever chat is open (the behaviour before threads). An extension build without thread support is treated as `current`.
-
-| Setting | Default | Meaning |
-| :--- | :--- | :--- |
-| `--thread-mode` / `BRIDGE_THREAD_MODE` | `auto` | `auto`, `new` or `current` (see above) |
-| `BRIDGE_DEFAULT_PLATFORM` | _(unset)_ | Default tab for model ids that name no platform: `Gemini`, `Gemini Enterprise`, `ChatGPT` or `Claude` (see "Using with OpenBot / multiple tabs") |
-| `BRIDGE_TAB_WAIT_MS` | `10000` | How long a request waits for its target tab to (re)connect before failing with 503 |
-| `BRIDGE_TOOL_RETRIES` | `2` | Times the bridge asks the webchat to fix an unusable tool call |
-| `BRIDGE_TOOL_STYLE` | `auto` | Prompt wording for tool calls: `auto` (script wording for Gemini Enterprise, protocol wording for the other platforms), or forced `protocol` / `script` |
-| `BRIDGE_START_TIMEOUT_MS` | `60000` | Error out if the webchat has not started answering by then |
-| `BRIDGE_MAX_GENERATION_MS` | `600000` | Error out if one answer takes longer (thinking models can take minutes) |
-| `BRIDGE_TOOL_DESC_CHARS` | `500` | Cap per tool description in the prompt (`0` sends the full text) |
-| `BRIDGE_PARAM_DESC_CHARS` | `120` | Cap per parameter description in tool schemas (`0` = full) |
-| `BRIDGE_REDACT_SECRETS` | on | Redact secrets in tool results/attachments before they reach the webchat (`0` disables) |
-
-Harnesses with MCP servers can send a hundred tools; the first prompt of a conversation then runs to tens of thousands of characters. The extension writes long prompts into the input box in one DOM update (typing them with `execCommand` froze the tab for minutes), and the bridge logs the size of every prompt it sends. If a webchat refuses a prompt that long, turn off MCP servers the agent does not need in the harness, or lower `BRIDGE_TOOL_DESC_CHARS`.
-
-Failures come back as HTTP errors (`502` from the page, `503` not connected, `504` timeout), never as the previous reply. Streaming requests get their headers at once and a keepalive comment every 10 s while the webchat works.
-
-### Secret redaction
-
-Tool results (and textual attachments) can carry file contents with logins and keys in them — for example a project doc with a plaintext `"password"` — and those must never reach the webchat: Gemini Enterprise refuses the whole prompt with a security-policy violation. Before a prompt is sent, the bridge therefore replaces secret values in tool results and attached text files with `[REDACTED]`, keeping the key and structure. Covered: JSON/`KEY=value`/YAML pairs for sensitive keys (`password`, `secret`, `token`, `api_key`, `authorization`, `cookie`, `session`, …), `Bearer` tokens, JWTs, PEM private keys, and the usual AWS/Google/GitHub/OpenAI/Slack/Telegram token shapes, plus passwords in `https://user:pass@host` URLs. Placeholders such as `<token>` or `${VAR}` are left alone. Each request that redacted something logs `[Bridge] redacted N secret(s)`; set `BRIDGE_REDACT_SECRETS=0` to turn redaction off.
-
-If Gemini Enterprise still answers with its security-policy refusal (remaining credentials or personal data in the prompt), the bridge does not return that text as a reply: both APIs answer with an HTTP `400` error of type `content_policy` explaining that the prompt was blocked by the Gemini Enterprise security policy, likely because tool output contained credentials or personal data.
-
----
-
-## Relay: Enterprise plans, a coder agent implements (Paseo)
-
-`npm run relay` automates the hand-off between two [Paseo](https://paseo.dev) agents: the planner (Gemini Enterprise through this bridge, in read-only plan mode) reads the project and writes a plan, you approve it, and the coder agent (a fast coding model) implements it. With `--review`, the planner then reviews the diff — and the test result, if you pass one — and sends fixes back to the coder until it approves or the rounds run out.
+`npm run relay` automates the hand-off between two [Paseo](https://paseo.dev) agents:
+1. **Planner** (default: Gemini Enterprise through this bridge, in read-only `plan` mode) inspects the repo and writes a plan, saved to `.bridge/plans/<timestamp>.md`.
+2. **Coder** (default: a fast coding model in `build` mode) implements the approved plan.
+3. **Review loop (optional `--review`):** The planner reviews the `git diff` (and `--test` output) and sends fixes back to the coder until `APPROVED` or `--rounds` is reached.
 
 ```bash
-npm run relay -- "<task, any language>" [options]
-```
-
-A gemini-bridge planner first checks `GET /api/status` on the bridge and fails clearly when the server is down or no Gemini Enterprise tab is connected. The plan is saved to `.bridge/plans/<timestamp>.md` in the project (and `.bridge/` is added to `.gitignore`) before anything is sent to the coder. Paseo is invoked with argument arrays only — never a shell string — and the binary comes from `$PASEO_BIN` (default `paseo`). Ctrl-C stops the running agent with `paseo stop`.
-
-| Flag | Default | Meaning |
-| :--- | :--- | :--- |
-| `--cwd <dir>` | current directory | Project the agents work in |
-| `--planner <provider/model>` | `opencode/gemini-bridge/gemini-enterprise` | Planner agent (plan mode, read-only) |
-| `--coder <provider/model>` | `opencode/opencode-go/muse-ember-1.1-free` | Coder agent (build mode, edits files) |
-| `--bridge <url>` | `http://localhost:8765` | Bridge base URL for the `/api/status` preflight |
-| `--yes` | off | Send the plan to the coder without asking |
-| `--plan-only` | off | Stop after saving and printing the plan |
-| `--review` | off | Planner reviews the diff after coding; `CHANGES` sends fixes to the coder |
-| `--rounds <n>` | `1` | Maximum review rounds with `--review` |
-| `--timeout <dur>` | `15m` | Paseo `--wait-timeout` for each run |
-| `--test "<cmd>"` | — | Command run in `--cwd` before each review; its exit code and tail output go to the planner |
-
-Examples:
-
-```bash
-# Plan only: Gemini Enterprise reads the project and writes the plan; nothing is coded yet
+# Plan only (read-only)
 npm run relay -- "add a --json flag to the status command" --plan-only
 
-# Full run: plan, then the coder implements it without asking first
-npm run relay -- "fix the flaky upload test" --yes
+# Plan with a specific Gemini Enterprise variant, then auto-approve coding
+npm run relay -- "fix the flaky upload test" --planner opencode/gemini-bridge/gemini-enterprise-carbon --yes
 
-# With review loop and tests: the planner checks the diff (and npm test) and sends fixes back
+# Full run with automated test & review loop
 npm run relay -- "add dark mode" --review --rounds 2 --test "npm test"
 ```
 
-The run ends with a summary: planner and coder agent ids, the reviewer verdict, changed files (`git status --short`), and the plan path. Inspect either agent any time with `paseo logs <id>` or `paseo attach <id>`.
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--cwd <dir>` | current directory | Target repository directory |
+| `--planner <provider/model>` | `opencode/gemini-bridge/gemini-enterprise` | Planner agent (read-only plan mode) |
+| `--coder <provider/model>` | `opencode/opencode-go/muse-ember-1.1-free` | Coder agent (build mode) |
+| `--bridge <url>` | `http://localhost:8765` | Bridge URL for `/api/status` preflight |
+| `--yes` | off | Skip interactive plan approval |
+| `--plan-only` | off | Stop after saving and printing the plan |
+| `--review` | off | Run planner diff-review loop after coding |
+| `--rounds <n>` | `1` | Max review rounds with `--review` |
+| `--timeout <dur>` | `15m` | Paseo `--wait-timeout` per agent run |
+| `--test "<cmd>"` | — | Command run in `--cwd` before each review |
 
 ---
 
-## API & Protocol Reference
+## Native File & Binary Uploads
 
-### Endpoints
+Attach local PDFs, images, spreadsheets, archives, or code files directly to active webchat sessions:
 
-- `GET /v1/models`: Lists active browser models and standard aliases. With an `anthropic-version` header the list (and `GET /v1/models/{id}`) uses the Anthropic model shape instead.
-- `POST /v1/chat/completions`: OpenAI chat completions with `tools`, `tool_choice`, streaming SSE (`stream_options.include_usage` supported) and estimated `usage`. On non-streaming replies the `X-Bridge-Thread` header says whether the request opened a `new` chat, continued one (`continue`) or used the open one (`current`).
-- `POST /v1/messages`: Anthropic Messages API (see "Anthropic API style" above), with streaming SSE, `tool_use`/`tool_result` and Anthropic-shaped errors.
-- `POST /v1/messages/count_tokens`: Anthropic-style token-count estimate (`{input_tokens}`, chars/4).
-- `WS ws://localhost:8765`: Bi-directional bridge socket used by the browser extension.
-
-### WebSocket Messages
-
-| Message | Origin | Purpose |
-| :--- | :--- | :--- |
-| `HELLO` | Browser → CLI | Reports platform, model, URL and `capabilities` (`threads`, `prompt-ids`) on connection. |
-| `STATUS` | Browser → CLI | Fires when you switch models in the web UI; also carries extension log lines. |
-| `PROMPT` | CLI → Browser | `{ id, text, files, thread: { mode: "new" \| "continue" \| "current", url }, desiredModel?, startTimeoutMs, maxWaitMs }`: opens or switches the chat, selects `desiredModel` in a Gemini Enterprise tab when one was requested (`gemini-enterprise-carbon` → `"carbon"`), injects the prompt and submits it. |
-| `RESPONSE` | Browser → CLI | `{ id, text, url, model }`: the finished reply as markdown, the conversation URL it lives at, and the model the tab is now on. |
-| `ERROR` | Browser → CLI | `{ id, message }`: the prompt could not be sent, never started, or ran past its time limit. |
+- **Interactive CLI:** `gemini-bridge> /upload ./report.pdf Summarize the key findings`
+- **HTTP upload:** `curl -F "file=@./photo.png" "http://localhost:8765/upload?prompt=Describe+this"` (or stage via `POST /v1/files` / `POST /upload`)
+- **OpenAI API:** Pass `extra_body={"files": ["/path/to/data.csv"]}` or standard multimodal `image_url` data URLs
+- **Anthropic API:** Pass base64 `image` content blocks in `messages`
+- **Control Panel PWA:** Attach files directly in the web console
 
 ---
 
-## Support & Community
+## Additional Integrations
 
-If Gemini Bridge helps your workflow or research, give the project a star on GitHub! It helps other developers find the project.
+### Google Antigravity SDK & `/hydrogen` Skill
+- Ready-to-run `LocalOpenAIAgentConfig` example in [`examples/antigravity_agent.py`](examples/antigravity_agent.py).
+- Bundled `/hydrogen` slash command skill in [`skills/hydrogen/`](skills/hydrogen/) (`cp -r skills/hydrogen/* ~/.gemini/config/skills/hydrogen/`).
 
-- **Star the Repo**: [GitHub Repository](https://github.com/CoderBhoid/gemini-bridge)
-- **Report Bugs**: Open an issue on GitHub or email `bhoid@sednium.com`.
-- **Contributions**: Pull requests for new webchat DOM adapters or tools are welcome.
+### Android Pocket Server Offload (Oorty / Laya)
+Optionally offload System 1 log pruning (`/prune`) and destructive-command risk gating (`/risk`) to an Android phone running [Oorty](https://github.com/Sednium-Technologies/OORTY) (Laya server on port `8000`) or Termux (`bash phone-bridge/termux_setup.sh`), bridged via USB with `bash phone-bridge/adb_connect.sh`. If no phone server is reachable, the bridge bypasses it with zero delay.
 
 ---
 
-## Authors & Credits
+## CLI Flags & Environment Variables
 
-- **Developer**: **Bhoid** ([@CoderBhoid](https://github.com/CoderBhoid) · [bhoid.sednium.com](https://bhoid.sednium.com))
-- **Contact & Support**: [bhoid@sednium.com](mailto:bhoid@sednium.com)
+### CLI Flags (`node cli.js [options]`)
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-p, --port <number>` | `8765` | HTTP proxy, PWA, and WebSocket server port |
+| `--safe` | enabled | Enable humanized pacing and jitter delays |
+| `--fast` | off | Disable safety pacing delays |
+| `--thread-mode <mode>` | `auto` | Conversation mapping: `auto`, `new`, or `current` |
+| `-t, --test` | — | Verify syntax/config and exit |
+| `-h, --help` | — | Show CLI help |
+
+### Environment Variables
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` / `WS_PORT` | `8765` | Server port (overridden by `--port`) |
+| `BRIDGE_DEFAULT_PLATFORM` | _(unset)_ | Default tab for unqualified model IDs (`Gemini`, `Gemini Enterprise`, `ChatGPT`, `Claude`) |
+| `BRIDGE_THREAD_MODE` | `auto` | Same as `--thread-mode` (`auto`, `new`, `current`) |
+| `BRIDGE_TOOL_STYLE` | `auto` | Tool-call prompt wording: `auto` (`script` for Enterprise, `protocol` for others), `script`, or `protocol` |
+| `BRIDGE_TOOL_RETRIES` | `2` | Self-repair attempts for malformed tool calls |
+| `BRIDGE_TAB_WAIT_MS` | `10000` | Wait time for target tab to (re)connect before HTTP 503 |
+| `BRIDGE_START_TIMEOUT_MS` | `60000` | Timeout waiting for webchat to start answering |
+| `BRIDGE_MAX_GENERATION_MS` | `600000` | Max wait for one complete answer (10 min for thinking models) |
+| `BRIDGE_TOOL_DESC_CHARS` | `500` | Max chars per tool description in prompt (`0` = full) |
+| `BRIDGE_PARAM_DESC_CHARS` | `120` | Max chars per parameter description in prompt (`0` = full) |
+| `BRIDGE_REDACT_SECRETS` | `1` (on) | Redact secrets in tool results/attachments (`0` disables) |
+| `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
+| `PASEO_BIN` | `paseo` | Paseo executable path used by `npm run relay` |
+
+---
+
+## API & WebSocket Reference
+
+### HTTP Endpoints
+- `GET /` — Installable Control Panel PWA
+- `GET /v1/models`, `GET /v1/models/{id}` — Active models & variants (OpenAI shape, or Anthropic shape with `anthropic-version` header)
+- `POST /v1/chat/completions` — OpenAI Chat Completions (tools, streaming SSE, `usage`, `X-Bridge-Thread` header)
+- `POST /v1/messages` — Anthropic Messages API (tools, streaming SSE, Anthropic error shapes)
+- `POST /v1/messages/count_tokens` — Token-count estimate (`chars / 4`)
+- `POST /upload`, `POST /v1/files` — Stage or immediately send file attachments
+- `GET /api/status`, `GET /api/events`, `POST /api/prompt`, `POST /api/open-tab`, `GET /api/activity`, `POST /api/activity/clear` — Control Panel API
+
+### WebSocket (`ws://localhost:8765`)
+| Message | Direction | Purpose |
+| --- | --- | --- |
+| `HELLO` | Browser → CLI | Reports platform, model, URL, visibility/focus state, and `capabilities` (`threads`, `prompt-ids`) |
+| `STATUS` | Browser → CLI | Model switch notifications, visibility updates, and extension log lines |
+| `PROMPT` | CLI → Browser | `{ id, text, files, thread, desiredModel?, startTimeoutMs, maxWaitMs }` |
+| `RESPONSE` | Browser → CLI | `{ id, text, url, model }` — finished markdown reply, conversation URL, and active model |
+| `ERROR` | Browser → CLI | `{ id, message, code? }` — send failure, timeout, or `content_policy` block |
+
+---
+
+## Project Structure & Testing
+
+```text
+├── cli.js                    # HTTP/WebSocket server, OpenAI & Anthropic proxy, interactive CLI
+├── tools.js                  # Local CLI tool runner (run_command, read_file, write_file)
+├── lib/
+│   ├── anthropic.js          # Anthropic Messages API translator & SSE serializer
+│   ├── prompt.js             # Prompt builder (script & protocol styles, delta prompts)
+│   ├── redact.js             # Secret redaction engine
+│   ├── relay.js              # Paseo planner–coder relay logic
+│   ├── routing.js            # Multi-tab router & Gemini Enterprise variant parser
+│   ├── threads.js            # Conversation-to-webchat thread store
+│   └── toolcalls.js          # Tool-call parser, validator & self-repair
+├── chrome-extension/         # MV3 extension (manifest.json, background.js, content.js, markdown.js, enterprise-main.js)
+├── pwa/                      # Installable Control Panel server & static assets
+├── scripts/                  # relay.js, make-pwa-icons.js, ask_hydrogen.py
+├── test/                     # 152 unit & integration tests (node:test)
+├── phone-bridge/             # Optional Android Termux / ADB offload scripts
+├── skills/hydrogen/          # Google Antigravity /hydrogen skill
+└── examples/                 # Antigravity SDK integration example
+```
+
+Run the full test suite:
+```bash
+npm test
+```
+
+---
+
+## Credits & Attribution
+
+- **Original Project & Creator:** **Bhoid** ([@CoderBhoid](https://github.com/CoderBhoid) · [bhoid.sednium.com](https://bhoid.sednium.com) · `bhoid@sednium.com`) — creator of the original [**CoderBhoid/gemini-bridge**](https://github.com/CoderBhoid/gemini-bridge), which established the WebSocket webchat bridge, Chrome extension architecture, Human Safety Mode, file attachment simulation, Antigravity integration, and Android Oorty/Laya offload.
+- **Fork Maintainer & Extensions:** **AstraTheZero** ([@astrathezero](https://github.com/astrathezero)) — [astrathezero/CoderBhoid-gemini-bridge](https://github.com/astrathezero/CoderBhoid-gemini-bridge) (Gemini Enterprise support, Anthropic Messages API, multi-tab routing, agent tool-call round trips, secret redaction, PWA Control Panel, Paseo relay, and test suite).
 
 ---
 
 ## Code of Conduct
 
-This project is governed by the [Contributor Covenant](CODE_OF_CONDUCT.md), version 2.1. By participating, you agree to uphold this standard. Report any issues to [bhoid@sednium.com](mailto:bhoid@sednium.com).
+This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md) v2.1.
 
 ---
 
-## ⚠️ Disclaimer & Terms of Service
+## Disclaimer & Terms of Service
 
-- **Educational & Research Use**: Gemini Bridge is an independent developer experiment exploring browser DOM adapters and local agent workflows. It is provided strictly for educational and personal testing purposes.
-- **Third-Party Terms of Service**: Automating web chat interfaces may violate or conflict with the Terms of Service of Google (Gemini), OpenAI (ChatGPT), or Anthropic (Claude), which typically require using their official developer APIs for programmatic access. Using automation on web accounts carries inherent risks, including rate limits, CAPTCHA challenges, or account restrictions.
-- **No Affiliation**: This project is not affiliated, endorsed, sponsored, or supported by Google, OpenAI, Anthropic, or any of their subsidiaries. All trademarks, service marks, and brand names belong to their respective owners.
-- **Limitation of Liability**: This tool is provided "as is" without warranty of any kind. The author(s) and contributor(s) are not responsible or liable for any account actions, bans, service disruptions, or ToS violations resulting from the use of this project. You use this software entirely at your own discretion and risk.
+- **Educational & Research Use:** Gemini Bridge is an independent developer tool for exploring browser DOM adapters and local agent workflows, provided for educational and personal testing purposes.
+- **Third-Party Terms of Service:** Automating webchat interfaces may conflict with the Terms of Service of Google (Gemini / Vertex AI Search), OpenAI (ChatGPT), or Anthropic (Claude). Use carries inherent risks including rate limits, CAPTCHAs, or account restrictions.
+- **No Affiliation:** Not affiliated with, endorsed by, or supported by Google, OpenAI, or Anthropic.
+- **Limitation of Liability:** Provided "as is" without warranty of any kind. You use this software entirely at your own risk.
 
 ---
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for the full license text.
+Licensed under the **MIT License** — see [LICENSE](LICENSE).
 
-Copyright (c) 2026 **Bhoid (CoderBhoid)**.
+Original work Copyright (c) 2026 **Bhoid (CoderBhoid)**. Fork modifications Copyright (c) 2026 **AstraTheZero**.
