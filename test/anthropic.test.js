@@ -511,8 +511,10 @@ test('anthropic messages end to end against a fake webchat tab', { timeout: 6000
   assert.deepEqual(r.json.content, [{ type: 'text', text: 'hello from the webchat' }]);
   assert.equal(r.json.stop_reason, 'end_turn');
   assert.equal(r.json.stop_sequence, null);
-  assert.ok(r.json.usage.input_tokens > 0);
-  assert.ok(r.json.usage.output_tokens > 0);
+  // A fresh conversation kept for continuation is reported as cache write.
+  const u = r.json.usage;
+  assert.ok(u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens > 0, JSON.stringify(u));
+  assert.ok(u.output_tokens > 0);
   const plainPrompt = tab.prompts[tab.prompts.length - 1].text;
   assert.match(plainPrompt, /Be brief\./);
   assert.match(plainPrompt, /Say hello/);

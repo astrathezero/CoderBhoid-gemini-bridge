@@ -20,6 +20,7 @@ const { ThreadStore } = require('./lib/threads');
 const routing = require('./lib/routing');
 const anthropicApi = require('./lib/anthropic');
 const redactModule = require('./lib/redact');
+const usageLib = require('./lib/usage');
 const redactSecrets = redactModule.redactSecrets;
 const isRedactEnabled = redactModule.isRedactEnabled;
 
@@ -249,12 +250,15 @@ ENVIRONMENT:
   BRIDGE_PARAM_DESC_CHARS   cap per parameter description, 0 = full (default: 120)
   BRIDGE_REDACT_SECRETS     redact secrets in tool results/attachments before
                             they reach the webchat (default: on, 0 = off)
+  BRIDGE_USAGE_LOG          JSONL file for estimated token usage per request
+                            (default: .bridge/usage.jsonl, 0 = off)
 
 ENDPOINTS:
   GET  /v1/models             OpenAI-compatible models list (Anthropic shape when an anthropic-version header is sent)
   POST /v1/chat/completions   OpenAI-compatible chat completion (streaming & non-streaming, tools)
   POST /v1/messages           Anthropic Messages API (streaming & non-streaming, tools)
   POST /v1/messages/count_tokens  Anthropic token-count estimate
+  GET  /v1/usage              Estimated token totals (input, output, cache read/write) since start
   WS   ws://localhost:<port>  Bi-directional communication with Chrome extension
 `);
   process.exit(0);
@@ -671,6 +675,13 @@ function reloadExtension() {
 
 const ACTIVITY_LOG = [];
 let activitySeq = 0;
+
+// Estimated token usage per request: running totals plus one JSON line per
+// request in BRIDGE_USAGE_LOG (default .bridge/usage.jsonl; 0/off disables).
+const usageRecorder = new usageLib.UsageRecorder({
+  filePath: usageLib.resolveLogPath(process.env.BRIDGE_USAGE_LOG, path.join(__dirname, '.bridge', 'usage.jsonl')),
+  onError: (err) => console.log(`\x1b[33m[Usage] could not write the usage log, keeping totals in memory only: ${err.message}\x1b[0m`)
+});
 
 function logActivity(type, data = {}) {
   const entry = { type, at: Date.now(), ...data };
@@ -1150,6 +1161,8 @@ async function completeChat(payload, options = {}) {
         '\x1b[33m[OpenAI Proxy] Very long prompt. Webchats may refuse or truncate it; disable unused MCP servers or tools in the harness, or lower BRIDGE_TOOL_DESC_CHARS.\x1b[0m'
       );
     }
+    const fixPrompts = [];
+    const replies = [];
     let result = await dispatchPrompt(promptText, files, {
       thread,
       platform,
@@ -1158,6 +1171,7 @@ async function completeChat(payload, options = {}) {
       desiredModel,
       suppressModelLog: true
     });
+    replies.push(result.text || '');
     throwIfPolicyRefusal(result.text, platform);
     let parsed = parseToolCalls(result.text, parseTools);
     let retries = 0;
@@ -1165,7 +1179,9 @@ async function completeChat(payload, options = {}) {
       retries++;
       console.log(`\x1b[33m[Tool Call Fix ${retries}/${TOOL_RETRIES}]\x1b[0m ${parsed.problems.join(' | ')}`);
       logActivity('system', { message: `Asked the webchat to fix its tool call: ${parsed.problems.join(' ')}` });
-      result = await dispatchPrompt(promptBuilder.buildCorrection(parsed.problems, parseTools, { platform, toolStyle, style: toolStyle }), [], {
+      const fixPrompt = promptBuilder.buildCorrection(parsed.problems, parseTools, { platform, toolStyle, style: toolStyle });
+      fixPrompts.push(fixPrompt);
+      result = await dispatchPrompt(fixPrompt, [], {
         thread: { mode: 'current' },
         platform,
         toolStyle,
@@ -1173,6 +1189,7 @@ async function completeChat(payload, options = {}) {
         desiredModel,
         suppressModelLog: true
       });
+      replies.push(result.text || '');
       throwIfPolicyRefusal(result.text, platform);
       parsed = parseToolCalls(result.text, parseTools);
     }
@@ -1183,7 +1200,8 @@ async function completeChat(payload, options = {}) {
       function: { name: c.name, arguments: JSON.stringify(c.arguments) }
     }));
 
-    if (plan.mode !== 'current' && mode === 'auto') {
+    const threadRecorded = plan.mode !== 'current' && mode === 'auto';
+    if (threadRecorded) {
       store.record(plan, {
         url: result.url,
         platform,
@@ -1191,6 +1209,27 @@ async function completeChat(payload, options = {}) {
         reply: { ids: toolCalls.map((c) => c.id), text: parsed.content }
       });
     }
+
+    const tokenUsage = usageLib.computeUsage({
+      fullText,
+      sentText: promptText,
+      threadMode: plan.mode,
+      recorded: threadRecorded,
+      fixPrompts,
+      replies
+    });
+    const servedModel = result.model || (getTabForPlatform(platform) || {}).model || null;
+    usageRecorder.record({
+      source: options.source || 'unknown',
+      platform: result.platform || platform,
+      model: (typeof modelId === 'string' && modelId) || servedModel || null,
+      served_model: servedModel,
+      thread: plan.mode,
+      fixes: retries,
+      tool_calls: toolCalls.length,
+      usage: tokenUsage
+    });
+    console.log(`\x1b[90m[Usage] ${usageLib.formatUsageLine(tokenUsage)}\x1b[0m`);
 
     return {
       platform: result.platform || platform,
@@ -1208,11 +1247,8 @@ async function completeChat(payload, options = {}) {
       redactedSecrets: redactedSecretsCount,
       sentText: promptText,
       rawText: result.text,
-      usage: {
-        prompt_tokens: Math.ceil(fullText.length / 4),
-        completion_tokens: Math.ceil((result.text || '').length / 4),
-        total_tokens: Math.ceil(fullText.length / 4) + Math.ceil((result.text || '').length / 4)
-      }
+      tokenUsage,
+      usage: usageLib.toOpenAIUsage(tokenUsage)
     };
   }, platform);
 }
@@ -1242,7 +1278,7 @@ async function runAgentLoop(userGoal) {
     console.log(`\n\x1b[36m[Turn ${turn}] Routing prompt to ${defaultPlatformName()} (${defaultModelName()})...\x1b[0m`);
     let out;
     try {
-      out = await completeChat({ messages, tools: CLI_TOOLS });
+      out = await completeChat({ messages, tools: CLI_TOOLS }, { source: 'cli' });
     } catch (err) {
       console.error(`\x1b[31m[Bridge Error]\x1b[0m ${err.message}`);
       return;
@@ -1374,7 +1410,7 @@ async function handleChatCompletions(req, res) {
 
   let out;
   try {
-    out = await completeChat(payload, { platform: selection.platform, toolStyle: toolStyleForPlatform(selection.platform) });
+    out = await completeChat(payload, { platform: selection.platform, toolStyle: toolStyleForPlatform(selection.platform), source: 'openai' });
   } catch (err) {
     if (keepAlive) clearInterval(keepAlive);
     logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
@@ -1597,7 +1633,8 @@ async function handleAnthropicMessages(req, res) {
       platform: selection.platform,
       modelId: requestedModel,
       toolStyle: toolStyleForPlatform(selection.platform),
-      toolCallIdPrefix: 'toolu_'
+      toolCallIdPrefix: 'toolu_',
+      source: 'anthropic'
     });
   } catch (err) {
     if (keepAlive) clearInterval(keepAlive);
@@ -1634,6 +1671,7 @@ async function handleAnthropicMessages(req, res) {
     inputTokens,
     stopSequences: payload.stop_sequences
   });
+  if (out.tokenUsage) anthropicResponse.usage = usageLib.toAnthropicUsage(out.tokenUsage);
 
   if (stream) {
     // message_start and the first ping went out already; emit the blocks,
@@ -1757,6 +1795,12 @@ function start() {
 
     // PWA control panel: static app shell + /api/* routes on the same port.
     if (pwa.handle(req, res, pathname)) return;
+
+    if (req.method === 'GET' && (pathname === '/v1/usage' || pathname === '/usage')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(usageRecorder.summary()));
+      return;
+    }
 
     if (req.method === 'GET' && pathname === '/v1/models') {
       const data = buildModelList();
@@ -1968,7 +2012,7 @@ function start() {
           const wsStarted = Date.now();
           try {
             if (data.messages) {
-              const out = await completeChat(data, { platform: data.platform, modelId: data.model, desiredModel: data.desiredModel });
+              const out = await completeChat(data, { platform: data.platform, modelId: data.model, desiredModel: data.desiredModel, source: 'websocket' });
               logActivity('prompt', {
                 source: 'websocket',
                 platform: out.platform,

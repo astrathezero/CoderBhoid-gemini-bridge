@@ -557,6 +557,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_TOOL_DESC_CHARS` | `500` | Max chars per tool description in prompt (`0` = full) |
 | `BRIDGE_PARAM_DESC_CHARS` | `120` | Max chars per parameter description in prompt (`0` = full) |
 | `BRIDGE_REDACT_SECRETS` | `1` (on) | Redact secrets in tool results/attachments (`0` disables) |
+| `BRIDGE_USAGE_LOG` | `.bridge/usage.jsonl` | Per-request token usage log, one JSON line each (`0` disables) |
 | `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
 | `PASEO_BIN` | `paseo` | Paseo executable path used by `npm run relay` |
 
@@ -570,6 +571,21 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 - `POST /v1/chat/completions` — OpenAI Chat Completions (tools, streaming SSE, `usage`, `X-Bridge-Thread` header)
 - `POST /v1/messages` — Anthropic Messages API (tools, streaming SSE, Anthropic error shapes)
 - `POST /v1/messages/count_tokens` — Token-count estimate (`chars / 4`)
+- `GET /v1/usage` — Token totals since start, overall and per platform/model
+
+### Token usage
+
+Webchats report no token counts, so every number is an estimate (`chars / 4`). Each request records:
+
+| Field | Meaning |
+|---|---|
+| `input_tokens` | Transcript tokens neither cached nor cache-written |
+| `cache_read_input_tokens` | Transcript the webchat already held when the bridge continued a thread (sent as a delta, not again) |
+| `cache_creation_input_tokens` | Transcript sent to open a new thread the bridge will continue later |
+| `output_tokens` | Reply tokens, tool-call fix replies included |
+| `sent_tokens` | What actually went to the webchat, fix prompts included |
+
+The three input fields add up to the full transcript. Responses carry them in the API's own shape: Anthropic `usage` (also in the streaming `message_delta`), and OpenAI `usage.prompt_tokens_details.cached_tokens`. Every request is appended to `BRIDGE_USAGE_LOG`; in Docker it lands in `deploy/bridge-data/usage.jsonl`.
 - `POST /upload`, `POST /v1/files` — Stage or immediately send file attachments
 - `GET /api/status`, `GET /api/events`, `POST /api/prompt`, `POST /api/open-tab`, `GET /api/activity`, `POST /api/activity/clear` — Control Panel API
 

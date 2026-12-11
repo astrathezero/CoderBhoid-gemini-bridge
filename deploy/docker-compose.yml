@@ -15,6 +15,7 @@ services:
       - "127.0.0.1:${BRIDGE_PORT:-8765}:8765"  # OpenAI + Anthropic API, WS & PWA
     volumes:
       - ./chrome-data:/app/chrome-data              # persistent logged-in Chrome profile (gitignored)
+      - ./bridge-data:/app/.bridge                  # usage.jsonl token log + relay plans (gitignored)
       - ../chrome-extension:/app/chrome-extension:ro
       - ../cli.js:/app/cli.js:ro
       - ../tools.js:/app/tools.js:ro
