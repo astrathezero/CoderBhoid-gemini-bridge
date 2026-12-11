@@ -301,6 +301,66 @@ OpenBot (and any other OpenAI-compatible harness) can use several webchat tabs a
 - `GET /api/status` lists every connected tab under `tabs` (platform, model, url without query string, `focused`, `visibilityState`, `inFlight`), with the top-level fields still describing the default tab for the PWA.
 - **Hidden tabs are slow**: browsers throttle timers in background tabs, so routing prefers a visible tab and the bridge warns (`target tab is hidden; keep the Gemini Enterprise tab visible (own window) for full speed`) when a prompt still lands in a hidden one — keep the tab you route to visible, ideally in its own window.
 
+### Gemini Enterprise model ids
+
+A `gemini-enterprise-<variant>` model id (also `vertex-<variant>`) routes to the Gemini Enterprise tab **and selects that model in the tab before the prompt is sent** — the extension clicks the matching `md-menu-item` in `ucs-model-selector` (already selected: no click) and reports the new model. An unknown variant fails the request with the list of models the page offers; a prompt is never sent under a different model silently. Switching the variant starts a fresh webchat conversation (threads are keyed by the requested model, never mixed), and the server console logs the pick per request, e.g. `model: Gemini 4 Neon (requested neon)`.
+
+| Model id | Model selected in the Enterprise tab |
+| :--- | :--- |
+| `gemini-enterprise` | No change (whatever the tab has selected) |
+| `gemini-enterprise-neon` | Gemini 4 Neon |
+| `gemini-enterprise-carbon` | Gemini 4 Carbon |
+| `gemini-enterprise-hydrogen` | Gemini 4 Hydrogen |
+| `gemini-enterprise-argon` | Gemini 4 Argon |
+| `gemini-enterprise-auto` | Auto |
+| `gemini-enterprise-flash`, `gemini-enterprise-3.8-flash` | Gemini 3.8 Flash |
+| `gemini-enterprise-3.5-flash` | Gemini 3.5 Flash |
+| `gemini-enterprise-3.1-pro` | Gemini 3.1 Pro · Preview |
+
+`GET /v1/models` (OpenAI shape, and Anthropic shape with an `anthropic-version` header) lists `gemini-enterprise-neon`, `gemini-enterprise-carbon`, `gemini-enterprise-hydrogen`, `gemini-enterprise-argon`, and `gemini-enterprise-auto` alongside the plain `gemini-enterprise` id.
+
+**OpenAI API:**
+
+```bash
+curl http://localhost:8765/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-enterprise-carbon",
+    "messages": [{ "role": "user", "content": "Say hello" }]
+  }'
+```
+
+```python
+response = client.chat.completions.create(
+    model="gemini-enterprise-neon",  # selects Gemini 4 Neon in the tab first
+    messages=[{"role": "user", "content": "Write a short bash script to check disk usage."}]
+)
+```
+
+**Anthropic API** (same ids, `/v1/messages`):
+
+```bash
+curl http://localhost:8765/v1/messages \
+  -H "x-api-key: anything" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{
+    "model": "gemini-enterprise-neon",
+    "max_tokens": 1024,
+    "messages": [{ "role": "user", "content": "Say hello" }]
+  }'
+```
+
+**Paseo / opencode** (provider/model naming, as in the relay below):
+
+```bash
+# opencode through Paseo, planner on Gemini 4 Carbon:
+paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise-carbon "plan the migration"
+
+# relay planner on a named variant:
+npm run relay -- "add a --json flag" --planner opencode/gemini-bridge/gemini-enterprise-neon --plan-only
+```
+
 ---
 
 ## Anthropic API style
@@ -312,7 +372,7 @@ Clients that speak the Anthropic API work too, through the same pipeline (routin
 - `GET /v1/models` and `GET /v1/models/{id}` — answer in Anthropic shape when the request carries an `anthropic-version` header, and keep the OpenAI shape otherwise.
 - Errors use the Anthropic shape (`{type:"error", error:{type, message}}`): `400 invalid_request_error`, `503 overloaded_error` when the tab a model names is not connected, `500 api_error` otherwise.
 
-**Model ids** route exactly like the OpenAI endpoint (`gemini-enterprise`, `claude-web`, …). Real Anthropic ids (`claude-*`, which Anthropic clients send by default) go to the Claude tab when one is connected and otherwise to the default tab rather than failing — the bridge log line says which tab served the request.
+**Model ids** route exactly like the OpenAI endpoint (`gemini-enterprise`, `gemini-enterprise-neon`, `claude-web`, … — Enterprise variant ids select that model in the tab, see "Gemini Enterprise model ids" above). Real Anthropic ids (`claude-*`, which Anthropic clients send by default) go to the Claude tab when one is connected and otherwise to the default tab rather than failing — the bridge log line says which tab served the request.
 
 ### Claude Code and other Anthropic clients
 
@@ -549,6 +609,46 @@ Failures come back as HTTP errors (`502` from the page, `503` not connected, `50
 
 ---
 
+## Relay: Enterprise plans, a coder agent implements (Paseo)
+
+`npm run relay` automates the hand-off between two [Paseo](https://paseo.dev) agents: the planner (Gemini Enterprise through this bridge, in read-only plan mode) reads the project and writes a plan, you approve it, and the coder agent (a fast coding model) implements it. With `--review`, the planner then reviews the diff — and the test result, if you pass one — and sends fixes back to the coder until it approves or the rounds run out.
+
+```bash
+npm run relay -- "<task, any language>" [options]
+```
+
+A gemini-bridge planner first checks `GET /api/status` on the bridge and fails clearly when the server is down or no Gemini Enterprise tab is connected. The plan is saved to `.bridge/plans/<timestamp>.md` in the project (and `.bridge/` is added to `.gitignore`) before anything is sent to the coder. Paseo is invoked with argument arrays only — never a shell string — and the binary comes from `$PASEO_BIN` (default `paseo`). Ctrl-C stops the running agent with `paseo stop`.
+
+| Flag | Default | Meaning |
+| :--- | :--- | :--- |
+| `--cwd <dir>` | current directory | Project the agents work in |
+| `--planner <provider/model>` | `opencode/gemini-bridge/gemini-enterprise` | Planner agent (plan mode, read-only) |
+| `--coder <provider/model>` | `opencode/opencode-go/muse-ember-1.1-free` | Coder agent (build mode, edits files) |
+| `--bridge <url>` | `http://localhost:8765` | Bridge base URL for the `/api/status` preflight |
+| `--yes` | off | Send the plan to the coder without asking |
+| `--plan-only` | off | Stop after saving and printing the plan |
+| `--review` | off | Planner reviews the diff after coding; `CHANGES` sends fixes to the coder |
+| `--rounds <n>` | `1` | Maximum review rounds with `--review` |
+| `--timeout <dur>` | `15m` | Paseo `--wait-timeout` for each run |
+| `--test "<cmd>"` | — | Command run in `--cwd` before each review; its exit code and tail output go to the planner |
+
+Examples:
+
+```bash
+# Plan only: Gemini Enterprise reads the project and writes the plan; nothing is coded yet
+npm run relay -- "add a --json flag to the status command" --plan-only
+
+# Full run: plan, then the coder implements it without asking first
+npm run relay -- "fix the flaky upload test" --yes
+
+# With review loop and tests: the planner checks the diff (and npm test) and sends fixes back
+npm run relay -- "add dark mode" --review --rounds 2 --test "npm test"
+```
+
+The run ends with a summary: planner and coder agent ids, the reviewer verdict, changed files (`git status --short`), and the plan path. Inspect either agent any time with `paseo logs <id>` or `paseo attach <id>`.
+
+---
+
 ## API & Protocol Reference
 
 ### Endpoints
@@ -565,8 +665,8 @@ Failures come back as HTTP errors (`502` from the page, `503` not connected, `50
 | :--- | :--- | :--- |
 | `HELLO` | Browser → CLI | Reports platform, model, URL and `capabilities` (`threads`, `prompt-ids`) on connection. |
 | `STATUS` | Browser → CLI | Fires when you switch models in the web UI; also carries extension log lines. |
-| `PROMPT` | CLI → Browser | `{ id, text, files, thread: { mode: "new" \| "continue" \| "current", url }, startTimeoutMs, maxWaitMs }`: opens or switches the chat, injects the prompt and submits it. |
-| `RESPONSE` | Browser → CLI | `{ id, text, url }`: the finished reply as markdown and the conversation URL it lives at. |
+| `PROMPT` | CLI → Browser | `{ id, text, files, thread: { mode: "new" \| "continue" \| "current", url }, desiredModel?, startTimeoutMs, maxWaitMs }`: opens or switches the chat, selects `desiredModel` in a Gemini Enterprise tab when one was requested (`gemini-enterprise-carbon` → `"carbon"`), injects the prompt and submits it. |
+| `RESPONSE` | Browser → CLI | `{ id, text, url, model }`: the finished reply as markdown, the conversation URL it lives at, and the model the tab is now on. |
 | `ERROR` | Browser → CLI | `{ id, message }`: the prompt could not be sent, never started, or ran past its time limit. |
 
 ---

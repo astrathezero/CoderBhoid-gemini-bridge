@@ -6,7 +6,14 @@ const { spawn } = require('child_process');
 const http = require('http');
 const path = require('path');
 const WebSocket = require('ws');
-const { platformForModelId, selectPlatform, missingTabMessage } = require('../lib/routing');
+const {
+  platformForModelId,
+  selectPlatform,
+  missingTabMessage,
+  parseEnterpriseVariant,
+  enterpriseDesiredModel,
+  ENTERPRISE_MODEL_VARIANTS
+} = require('../lib/routing');
 const { ThreadStore } = require('../lib/threads');
 
 const ROOT = path.join(__dirname, '..');
@@ -28,6 +35,76 @@ test('model ids that name no platform go to the default', () => {
   for (const id of ['gemini-web', 'gemini-4-hydrogen', 'hydrogen', 'argon', 'whatever-model', undefined, '']) {
     assert.deepEqual(platformForModelId(id), { platform: null, explicit: false }, `model ${id}`);
   }
+});
+
+test('enterprise variant ids parse to a desired model with its menu label', () => {
+  const cases = [
+    ['gemini-enterprise-neon', 'neon', 'Gemini 4 Neon'],
+    ['gemini-enterprise-carbon', 'carbon', 'Gemini 4 Carbon'],
+    ['gemini-enterprise-hydrogen', 'hydrogen', 'Gemini 4 Hydrogen'],
+    ['gemini-enterprise-argon', 'argon', 'Gemini 4 Argon'],
+    ['gemini-enterprise-auto', 'auto', 'Auto'],
+    ['gemini-enterprise-flash', 'flash', 'Gemini 3.8 Flash'],
+    ['gemini-enterprise-3.8-flash', '3.8-flash', 'Gemini 3.8 Flash'],
+    ['gemini-enterprise-3.5-flash', '3.5-flash', 'Gemini 3.5 Flash'],
+    ['gemini-enterprise-3.1-pro', '3.1-pro', 'Gemini 3.1 Pro · Preview'],
+    ['vertex-neon', 'neon', 'Gemini 4 Neon'],
+    ['vertex-ai-carbon', 'carbon', 'Gemini 4 Carbon'],
+    ['GEMINI-ENTERPRISE-CARBON', 'carbon', 'Gemini 4 Carbon']
+  ];
+  for (const [id, variant, label] of cases) {
+    const parsed = parseEnterpriseVariant(id);
+    assert.equal(parsed.variant, variant, id);
+    assert.equal(parsed.label, label, id);
+    assert.equal(parsed.known, true, id);
+    assert.equal(enterpriseDesiredModel(id), variant, id);
+    assert.deepEqual(platformForModelId(id), { platform: 'Gemini Enterprise', explicit: true }, id);
+  }
+  assert.deepEqual(
+    ENTERPRISE_MODEL_VARIANTS.map((v) => v.id),
+    ['gemini-enterprise-neon', 'gemini-enterprise-carbon', 'gemini-enterprise-hydrogen', 'gemini-enterprise-argon', 'gemini-enterprise-auto']
+  );
+});
+
+test('plain enterprise ids and non-enterprise ids name no variant', () => {
+  for (const id of ['gemini-enterprise', 'enterprise', 'vertex', 'vertex-ai', 'claude-web', 'gemini-web', 'chatgpt-web', undefined, '']) {
+    assert.equal(parseEnterpriseVariant(id), null, `model ${id}`);
+    assert.equal(enterpriseDesiredModel(id), null, `model ${id}`);
+  }
+  // An unknown variant still parses (so the extension can fail it with the
+  // list of models the page offers) but has no known label.
+  const unknown = parseEnterpriseVariant('gemini-enterprise-unobtainium');
+  assert.equal(unknown.variant, 'unobtainium');
+  assert.equal(unknown.label, null);
+  assert.equal(unknown.known, false);
+});
+
+test('thread store does not continue a conversation across desired enterprise models', () => {
+  const store = new ThreadStore();
+  const user = { role: 'user', content: 'Original question' };
+  const assistant = { role: 'assistant', content: 'It says hello.' };
+  const next = { role: 'user', content: 'Thanks' };
+
+  const p1 = store.plan([user], [], 'Gemini Enterprise', 'neon');
+  assert.equal(p1.mode, 'new');
+  assert.equal(p1.desiredModel, 'neon');
+  store.record(p1, { url: 'https://vertexaisearch.cloud.google/us/home/cid/e1/r/session/s1', platform: 'Gemini Enterprise', reply: { ids: [], text: 'It says hello.' } });
+
+  // Same history + same desired model continues...
+  const cont = store.plan([user, assistant, next], [], 'Gemini Enterprise', 'neon');
+  assert.equal(cont.mode, 'continue');
+  // ...a different desired model starts a new conversation...
+  assert.equal(store.plan([user, assistant, next], [], 'Gemini Enterprise', 'carbon').mode, 'new');
+  // ...and so does no desired model (plain gemini-enterprise).
+  assert.equal(store.plan([user, assistant, next], [], 'Gemini Enterprise').mode, 'new');
+  assert.equal(store.plan([user, assistant, next], [], 'Gemini Enterprise', null).mode, 'new');
+
+  // The carbon conversation lives side by side with the neon one.
+  const pc = store.plan([user, assistant, next], [], 'Gemini Enterprise', 'carbon');
+  store.record(pc, { url: 'https://vertexaisearch.cloud.google/us/home/cid/e1/r/session/s2', platform: 'Gemini Enterprise', reply: { ids: [], text: 'It says hello.' } });
+  assert.equal(store.plan([user, assistant, next], [], 'Gemini Enterprise', 'neon').mode, 'continue');
+  const summaries = store.summary();
+  assert.deepEqual(summaries.map((s) => s.desiredModel).sort(), ['carbon', 'neon']);
 });
 
 test('missing explicit platform is reported, with the URL to open', () => {
@@ -489,4 +566,85 @@ test('visible tab is preferred over a hidden one; a prompt sent only to a hidden
   assert.equal(hidden.prompts.length, 1);
   const warningCount = bridge.output().split('target tab is hidden; keep the Gemini Enterprise tab visible (own window) for full speed').length - 1;
   assert.equal(warningCount, 1, `hidden-tab warning logged exactly once, bridge log:\n${bridge.output()}`);
+});
+
+test('enterprise variant ids reach the tab as desiredModel, are logged, listed, and split threads', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge();
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+
+  const enterprise = await connectTab(port, {
+    platform: 'Gemini Enterprise',
+    model: 'Gemini Enterprise (Auto)',
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/ent-models/r/session/s1'
+  });
+  t.after(() => enterprise.ws.close());
+  await waitForStatus(base, (s) => s.tabs.length === 1, 'enterprise tab connected');
+
+  // /v1/models lists the variants in both shapes.
+  const variantIds = ['gemini-enterprise-neon', 'gemini-enterprise-carbon', 'gemini-enterprise-hydrogen', 'gemini-enterprise-argon', 'gemini-enterprise-auto'];
+  let models = await (await fetch(`${base}/v1/models`)).json();
+  for (const id of variantIds) assert.ok(models.data.some((m) => m.id === id), `openai shape lists ${id}: ${models.data.map((m) => m.id).join(',')}`);
+  models = await (await fetch(`${base}/v1/models`, { headers: { 'anthropic-version': '2023-06-01' } })).json();
+  for (const id of variantIds) assert.ok(models.data.some((m) => m.id === id), `anthropic shape lists ${id}`);
+  const oneModel = await (await fetch(`${base}/v1/models/gemini-enterprise-carbon`)).json();
+  assert.equal(oneModel.id, 'gemini-enterprise-carbon');
+
+  const postMessages = async (model, messages) => {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, messages })
+    });
+    return { status: res.status, text: await res.text() };
+  };
+
+  // Neon first turn: desiredModel rides along, and the server logs the pick.
+  let r = await postMessages('gemini-enterprise-neon', [{ role: 'user', content: 'original question neon' }]);
+  assert.equal(r.status, 200, r.text);
+  assert.equal(enterprise.prompts.length, 1);
+  assert.equal(enterprise.prompts[0].desiredModel, 'neon');
+  assert.match(bridge.output(), /model: Gemini 4 Neon \(requested neon\)/);
+
+  // Neon second turn continues the same conversation: only the delta is sent.
+  const history = [
+    { role: 'user', content: 'original question neon' },
+    { role: 'assistant', content: 'reply from Gemini Enterprise' },
+    { role: 'user', content: 'follow up neon' }
+  ];
+  r = await postMessages('gemini-enterprise-neon', history);
+  assert.equal(r.status, 200, r.text);
+  assert.equal(enterprise.prompts[1].desiredModel, 'neon');
+  assert.ok(!enterprise.prompts[1].text.includes('original question neon'), `delta should omit the first question:\n${enterprise.prompts[1].text}`);
+
+  // The same history under carbon must not continue the neon conversation:
+  // a fresh chat gets the full transcript.
+  r = await postMessages('gemini-enterprise-carbon', [...history, { role: 'assistant', content: 'reply from Gemini Enterprise' }, { role: 'user', content: 'carbon follow up' }]);
+  assert.equal(r.status, 200, r.text);
+  assert.equal(enterprise.prompts[2].desiredModel, 'carbon');
+  assert.ok(enterprise.prompts[2].text.includes('original question neon'), `model switch should resend the full transcript:\n${enterprise.prompts[2].text}`);
+  assert.match(bridge.output(), /model: Gemini 4 Carbon \(requested carbon\)/);
+
+  // Plain gemini-enterprise sends no desiredModel (no model change).
+  r = await postChat(base, 'gemini-enterprise', 'plain question');
+  assert.equal(r.status, 200, r.text);
+  assert.equal(enterprise.prompts[3].desiredModel, undefined);
+
+  // vertex- ids carry a variant too, on the OpenAI and Anthropic paths.
+  r = await postChat(base, 'vertex-argon', 'vertex question');
+  assert.equal(r.status, 200, r.text);
+  assert.equal(enterprise.prompts[4].desiredModel, 'argon');
+
+  const anthropicRes = await fetch(`${base}/v1/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({
+      model: 'gemini-enterprise-hydrogen',
+      max_tokens: 1024,
+      messages: [{ role: 'user', content: 'anthropic hydrogen question' }]
+    })
+  });
+  assert.equal(anthropicRes.status, 200, await anthropicRes.clone().text());
+  assert.equal(enterprise.prompts[5].desiredModel, 'hydrogen');
+  assert.match(bridge.output(), /model: Gemini 4 Hydrogen \(requested hydrogen\)/);
 });

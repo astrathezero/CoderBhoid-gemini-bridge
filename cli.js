@@ -776,17 +776,55 @@ function settlePending(id, fn, fromWs) {
 }
 
 /**
+ * The Gemini Enterprise variant a request asked for, if any: an explicit
+ * desiredModel option wins, else the variant named by the model id
+ * (`gemini-enterprise-carbon`, `vertex-neon`, …). Plain
+ * `gemini-enterprise` and non-Enterprise ids resolve to null (no change).
+ */
+function resolveDesiredModel(options = {}, modelId = undefined) {
+  const resolved = routing.resolveEnterpriseVariant({
+    modelId: modelId !== undefined ? modelId : options.modelId,
+    desiredModel: options.desiredModel
+  });
+  // Only Enterprise targets carry a variant; a variant parsed from a
+  // non-Enterprise id cannot occur (the parser requires enterprise/vertex),
+  // but an explicit desiredModel aimed at another platform is dropped here
+  // only when routing already resolved somewhere else (see callers).
+  return resolved;
+}
+
+function logDesiredModel(resolved) {
+  if (!resolved || !resolved.variant) return;
+  const label = resolved.label || 'unknown';
+  const requested = resolved.requested || resolved.variant;
+  console.log(`\x1b[36m[Bridge] model: ${label} (requested ${requested})\x1b[0m`);
+}
+
+/**
  * Sends one prompt to the resolved webchat tab and resolves with
  * { text, url, platform, model }.
  * thread: { mode: 'current' } | { mode: 'new' } | { mode: 'continue', url }
  * Routing is by platform hint / model id (see lib/routing.js); a missing
  * explicitly named platform is a 503, never another platform's tab.
+ * A desiredModel (Enterprise variant key) rides along in the PROMPT frame
+ * so the extension can select that model before injecting the prompt.
  */
 async function dispatchPrompt(
   promptText,
   files = [],
-  { thread = { mode: 'current' }, tab = null, platform = null, modelId = undefined, toolStyle = undefined, style = undefined } = {}
+  {
+    thread = { mode: 'current' },
+    tab = null,
+    platform = null,
+    modelId = undefined,
+    desiredModel = undefined,
+    toolStyle = undefined,
+    style = undefined,
+    suppressModelLog = false
+  } = {}
 ) {
+  const resolvedDesired = resolveDesiredModel({ modelId, desiredModel }, modelId);
+  const desired = resolvedDesired ? resolvedDesired.variant : null;
   const filesArray = Array.isArray(files) ? files : files ? [files] : [];
   const resolvedFiles = filesArray.map((f, idx) => resolveFileItem(f, idx + 1)).filter(Boolean);
 
@@ -797,6 +835,9 @@ async function dispatchPrompt(
     target = selection.tab;
   }
   target.lastUsedAt = Date.now();
+  const effectiveDesired =
+    desired && routing.normalizePlatformName(target.platform) === 'Gemini Enterprise' ? resolvedDesired : null;
+  if (effectiveDesired && !suppressModelLog) logDesiredModel(effectiveDesired);
   const targetHidden = isHiddenTab(target);
   if (targetHidden) {
     console.log(`\x1b[33m[Bridge] ${HIDDEN_TAB_WARNING}\x1b[0m`);
@@ -820,7 +861,9 @@ async function dispatchPrompt(
       chars: String(promptText || '').length,
       visibilityState: target.visibilityState || null,
       hiddenWarning: targetHidden ? HIDDEN_TAB_WARNING : null,
-      resolve: (value) => resolve({ platform: target.platform, model: target.model, ...value }),
+      desiredModel: effectiveDesired ? effectiveDesired.variant : null,
+      resolve: (value) =>
+        resolve({ platform: target.platform, ...(value || {}), model: (value && value.model) || target.model }),
       reject
     };
     pendingsById.set(id, pending);
@@ -835,6 +878,7 @@ async function dispatchPrompt(
           images: resolvedFiles,
           safeMode: isSafeMode,
           thread,
+          ...(effectiveDesired ? { desiredModel: effectiveDesired.variant } : {}),
           startTimeoutMs: START_TIMEOUT_MS,
           maxWaitMs: MAX_GENERATION_MS
         })
@@ -878,6 +922,14 @@ async function completeChat(payload, options = {}) {
   const platform = selection.platform;
   const toolStyle = toolStyleForPlatform(platform, options.toolStyle !== undefined ? options.toolStyle : options.style);
   const store = threadStoreFor(platform);
+  // Enterprise variant named by the model id (or an explicit desiredModel):
+  // it keys the thread store and rides along to the extension, which selects
+  // that model in the tab before injecting the prompt. Plain
+  // gemini-enterprise has no variant and changes nothing.
+  const resolvedDesiredRaw = resolveDesiredModel({ modelId, desiredModel: options.desiredModel }, modelId);
+  const resolvedDesired =
+    resolvedDesiredRaw && routing.normalizePlatformName(platform) === 'Gemini Enterprise' ? resolvedDesiredRaw : null;
+  const desiredModel = resolvedDesired ? resolvedDesired.variant : null;
 
   return runQueued(async () => {
     const messages = Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : [];
@@ -893,7 +945,10 @@ async function completeChat(payload, options = {}) {
     for (const item of payload.files || payload.images || []) collectFile(item);
 
     const mode = effectiveThreadModeForPlatform(platform);
-    const plan = mode === 'auto' ? store.plan(messages, offeredTools, platform) : { mode: mode === 'new' ? 'new' : 'current' };
+    const plan =
+      mode === 'auto'
+        ? store.plan(messages, offeredTools, platform, desiredModel)
+        : { mode: mode === 'new' ? 'new' : 'current', desiredModel };
 
     // The full transcript is also what the harness pays for, so usage is estimated from it.
     const fullText = promptBuilder.buildFullPrompt(messages, {
@@ -924,6 +979,7 @@ async function completeChat(payload, options = {}) {
       if (!thread.url) thread = { mode: 'current' };
     }
 
+    if (resolvedDesired) logDesiredModel(resolvedDesired);
     console.log(
       `\x1b[90m[OpenAI Proxy] sending ${plan.mode === 'continue' ? 'delta' : 'full transcript'} (style=${toolStyle}): ${promptText.length} chars, ${offeredTools.length} tools\x1b[0m`
     );
@@ -932,7 +988,14 @@ async function completeChat(payload, options = {}) {
         '\x1b[33m[OpenAI Proxy] Very long prompt. Webchats may refuse or truncate it; disable unused MCP servers or tools in the harness, or lower BRIDGE_TOOL_DESC_CHARS.\x1b[0m'
       );
     }
-    let result = await dispatchPrompt(promptText, files, { thread, platform, toolStyle });
+    let result = await dispatchPrompt(promptText, files, {
+      thread,
+      platform,
+      toolStyle,
+      modelId,
+      desiredModel,
+      suppressModelLog: true
+    });
     let parsed = parseToolCalls(result.text, parseTools);
     let retries = 0;
     while (parsed.problems.length && retries < TOOL_RETRIES) {
@@ -942,7 +1005,10 @@ async function completeChat(payload, options = {}) {
       result = await dispatchPrompt(promptBuilder.buildCorrection(parsed.problems, parseTools, { platform, toolStyle, style: toolStyle }), [], {
         thread: { mode: 'current' },
         platform,
-        toolStyle
+        toolStyle,
+        modelId,
+        desiredModel,
+        suppressModelLog: true
       });
       parsed = parseToolCalls(result.text, parseTools);
     }
@@ -957,6 +1023,7 @@ async function completeChat(payload, options = {}) {
       store.record(plan, {
         url: result.url,
         platform,
+        desiredModel,
         reply: { ids: toolCalls.map((c) => c.id), text: parsed.content }
       });
     }
@@ -965,6 +1032,8 @@ async function completeChat(payload, options = {}) {
       platform: result.platform || platform,
       toolStyle,
       style: toolStyle,
+      desiredModel,
+      desiredModelLabel: resolvedDesired ? resolvedDesired.label : null,
       model: result.model || (getTabForPlatform(platform) || {}).model || null,
       content: parsed.content,
       toolCalls,
@@ -1212,8 +1281,16 @@ function buildModelList() {
   for (const platform of routing.PLATFORMS) {
     if (liveTabs().some((t) => t.platform === platform)) {
       addModel(routing.modelIdForPlatform(platform), ownedBy[platform] || platform.toLowerCase());
+      // Enterprise variants ride with the plain id: requesting one selects
+      // that model in the Enterprise tab (see lib/routing.js).
+      if (platform === 'Gemini Enterprise') {
+        for (const variant of routing.ENTERPRISE_MODEL_VARIANTS) addModel(variant.id, 'google');
+      }
     }
   }
+  // The variant ids are also listed like the legacy aliases below, so they
+  // are discoverable (and /v1/models/{id} resolves) before a tab connects.
+  for (const variant of routing.ENTERPRISE_MODEL_VARIANTS) addModel(variant.id, 'google');
   // Legacy aliases keep working (they route to the default platform,
   // except the ones naming Claude/ChatGPT above).
   for (const [id, owner] of [
@@ -1698,7 +1775,16 @@ function start() {
         } else if (data.type === 'BG_PING') {
           /* keepalive from extension background worker */
         } else if (data.type === 'RESPONSE') {
-          const matched = settlePending(data.id, (p) => p.resolve({ text: data.text || '', url: data.url || null }), ws);
+          const matched = settlePending(
+            data.id,
+            (p) =>
+              p.resolve({
+                text: data.text || '',
+                url: data.url || null,
+                ...(typeof data.model === 'string' && data.model ? { model: data.model } : {})
+              }),
+            ws
+          );
           if (!matched) console.log(`\x1b[90m[Bridge] Ignored a stale webchat response (${data.id || 'no id'})\x1b[0m`);
         } else if (data.type === 'ERROR') {
           console.error(`\x1b[31m[Extension Error]\x1b[0m ${data.message}`);
@@ -1711,7 +1797,7 @@ function start() {
           const wsStarted = Date.now();
           try {
             if (data.messages) {
-              const out = await completeChat(data, { platform: data.platform, modelId: data.model });
+              const out = await completeChat(data, { platform: data.platform, modelId: data.model, desiredModel: data.desiredModel });
               logActivity('prompt', {
                 source: 'websocket',
                 platform: out.platform,
@@ -1730,6 +1816,7 @@ function start() {
               );
               const resText = await sendPromptToChromeQueued(data.text || '', clientFiles, {
                 modelId: data.model,
+                desiredModel: data.desiredModel,
                 platform: data.platform
               });
               logActivity('prompt', { source: 'websocket', platform: selection.platform, prompt: data.text || '', response: resText, elapsedMs: Date.now() - wsStarted });

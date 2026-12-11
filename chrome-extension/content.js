@@ -728,6 +728,236 @@
     return null;
   }
 
+  /* ---------- Gemini Enterprise model selection ----------
+   * The Enterprise tab's model menu lives in ucs-model-selector's (open)
+   * shadow root as md-menu-item rows; the selected row carries an
+   * md-icon.model-selected-icon ("check"). Clicking a row switches the
+   * model even while the menu is closed; the trigger button
+   * ([aria-label="Choose model"]) opens the menu when a direct click does
+   * not take. Matching is loose (see normalizeEnterpriseDesiredVariant):
+   * lowercase, "gemini" stripped, digits/dots kept for flash/pro.
+   */
+  function enterpriseModelTokens(text) {
+    const expanded = [];
+    for (const rawToken of String(text || '')
+      .toLowerCase()
+      .replace(/·/g, ' ')
+      .replace(/[^a-z0-9.]+/g, ' ')
+      .trim()
+      .split(/\s+/)) {
+      const token = rawToken.replace(/^\.+|\.+$/g, '');
+      if (!token || token === 'gemini' || token === 'check') continue;
+      // Compact forms: "3.8flash" / "3.1pro" tokenise as version + kind.
+      const compact = token.match(/^(\d+\.\d+)(flash|pro)$/);
+      if (compact) expanded.push(compact[1], compact[2]);
+      else expanded.push(token);
+    }
+    return expanded;
+  }
+
+  function canonicalEnterpriseModelFromTokens(tokens) {
+    if (!tokens.length) return '';
+    if (tokens[0] === 'auto') return 'auto';
+    if (tokens.includes('neon')) return 'neon';
+    if (tokens.includes('carbon')) return 'carbon';
+    if (tokens.includes('hydrogen')) return 'hydrogen';
+    if (tokens.includes('argon')) return 'argon';
+    if (tokens.includes('flash')) {
+      if (tokens.includes('3.8')) return '3.8-flash';
+      if (tokens.includes('3.5')) return '3.5-flash';
+      return 'flash';
+    }
+    if (tokens.includes('pro')) {
+      if (tokens.includes('3.1')) return '3.1-pro';
+      return 'pro';
+    }
+    return tokens.join('-');
+  }
+
+  // Accepts a variant key ('carbon', '3.8-flash'), a display label
+  // ('Gemini 4 Neon'), a full routing id ('gemini-enterprise-carbon',
+  // 'vertex-neon'), or a { variant } object. Plain Enterprise ids
+  // ('gemini-enterprise', 'vertex') normalise to '' (no change).
+  function normalizeEnterpriseDesiredVariant(raw) {
+    let value = raw;
+    if (value && typeof value === 'object') value = value.variant || value.id || value.label || value.name || value.model || '';
+    let t = String(value === null || value === undefined ? '' : value).trim().toLowerCase();
+    if (!t) return { canonical: '', requested: '' };
+    const requested = t;
+    t = t.replace(/·.*$/, '').replace(/_/g, '-').replace(/\s+/g, '-');
+    if (['gemini-enterprise', 'enterprise', 'gemini-vertex', 'vertex', 'vertex-ai', 'vertexaisearch'].includes(t)) {
+      return { canonical: '', requested };
+    }
+    t = t.replace(/^(?:gemini-)?(?:enterprise|gemini-vertex|vertex(?:-ai|-aisearch)?|vertexaisearch)-+/, '');
+    t = t.replace(/^-+|-+$/g, '');
+    if (!t || ['enterprise', 'vertex'].includes(t)) return { canonical: '', requested };
+    return { canonical: canonicalEnterpriseModelFromTokens(enterpriseModelTokens(t)), requested };
+  }
+
+  function enterpriseModelItemLabel(el) {
+    // Light DOM first: on the real page an md-menu-item's label is slotted
+    // light-DOM content, while the <li role="menuitem"> in its own shadow
+    // root is empty (textContent === '') apart from the <slot> projecting
+    // that light DOM. Reading the host's light text gives the real label.
+    let raw = el ? el.innerText || el.textContent || '' : '';
+    if (!String(raw).trim() && el) {
+      // Slotted content assigned to a <slot> in this row's shadow root (or
+      // in a shadow <li> inside it) is the label when light text is absent.
+      const texts = [];
+      try {
+        const slots = queryAllDeep('slot', el.shadowRoot || el);
+        for (const slot of slots) {
+          if (!slot || typeof slot.assignedNodes !== 'function') continue;
+          for (const node of slot.assignedNodes({ flatten: true })) {
+            if (node.nodeType === 3) texts.push(node.nodeValue || '');
+            else texts.push(node.innerText || node.textContent || '');
+          }
+        }
+      } catch {}
+      if (texts.join(' ').trim()) raw = texts.join(' ');
+    }
+    if (!String(raw).trim() && el) {
+      // An empty shadow <li> still belongs to its md-menu-item host: read
+      // the host's light-DOM label instead of reporting this row empty.
+      for (let cur = deepParent(el), depth = 0; cur && depth < 4; depth++, cur = deepParent(cur)) {
+        if (String(cur.tagName || '').toUpperCase() === 'MD-MENU-ITEM') {
+          raw = cur.innerText || cur.textContent || '';
+          break;
+        }
+      }
+    }
+    if (!String(raw).trim() && el && el.shadowRoot) {
+      // Label rendered inside the row's own shadow root: gather its text.
+      const texts = [];
+      const collect = (node) => {
+        for (const child of node.childNodes || []) {
+          if (child.nodeType === 3) texts.push(child.nodeValue || '');
+          else {
+            collect(child);
+            if (child.shadowRoot) collect(child.shadowRoot);
+          }
+        }
+      };
+      collect(el.shadowRoot);
+      raw = texts.join(' ');
+    }
+    const lines = String(raw)
+      .split('\n')
+      .map((line) => {
+        let cleaned = line.replace(/\bcheck\b/gi, ' ').replace(/\s+/g, ' ').trim();
+        if (/check$/i.test(cleaned) && cleaned.length > 5) cleaned = cleaned.slice(0, -5).trim();
+        return cleaned;
+      })
+      .filter(Boolean);
+    const first = lines[0] || '';
+    // "Auto We choose the best fit" is one menu row; its name is "Auto".
+    if (/^auto\b/i.test(first)) return 'Auto';
+    return first;
+  }
+
+  function enterpriseItemIsSelected(el) {
+    if (!el) return false;
+    try {
+      if (el.getAttribute && el.getAttribute('aria-selected') === 'true') return true;
+    } catch {}
+    try {
+      // The selected check may sit in the row's light DOM (slotted
+      // md-icon, as in its textContent) or in its shadow root; search both.
+      // Searching only el.shadowRoot misses a light-DOM check now that
+      // md-menu-item rows carry their own (empty-<li>) shadow root.
+      const scopes = [el];
+      if (el.shadowRoot) scopes.push(el.shadowRoot);
+      for (const scope of scopes) {
+        if (queryAllDeep('md-icon.model-selected-icon, .model-selected-icon', scope).length > 0) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function findEnterpriseModelItems() {
+    const scopes = [];
+    for (const selectorEl of queryAllDeep('ucs-model-selector')) {
+      scopes.push(selectorEl.shadowRoot || selectorEl);
+    }
+    if (!scopes.length) scopes.push(document);
+    const candidates = [];
+    const seen = new Set();
+    const collectFrom = (scope, selector) => {
+      const found = [];
+      for (const el of queryAllDeep(selector, scope)) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        found.push(el);
+      }
+      return found;
+    };
+    for (const scope of scopes) {
+      // Prefer md-menu-item rows: their label is slotted light DOM and
+      // clicking the md-menu-item itself switches the model. Each such row
+      // also has a shadow <li role="menuitem"> whose textContent is EMPTY
+      // (the label arrives via its <slot>), so role candidates must not be
+      // collected alongside md-menu-items — keeping the innermost candidate
+      // per row would keep that empty <li> and drop every real model.
+      // Only fall back to role/option selectors when a scope has no
+      // md-menu-item at all.
+      const menuItems = collectFrom(scope, 'md-menu-item');
+      if (menuItems.length) candidates.push(...menuItems);
+      else candidates.push(...collectFrom(scope, '.model-option, [role="menuitem"], [role="option"]'));
+    }
+    const labels = new Map(candidates.map((el) => [el, enterpriseModelItemLabel(el)]));
+    // Label-aware row dedup: drop a wrapper only for a descendant candidate
+    // with a non-empty label, and never let an element with an empty label
+    // replace its labelled ancestor.
+    const rows = candidates.filter((el) => {
+      if (candidates.some((other) => other !== el && labels.get(other) && isDescendantOf(other, el))) return false;
+      if (!labels.get(el) && candidates.some((other) => other !== el && labels.get(other) && isDescendantOf(el, other))) return false;
+      return true;
+    });
+    const items = [];
+    for (const el of rows) {
+      const label = labels.get(el);
+      if (!label) continue;
+      const tokens = enterpriseModelTokens(label);
+      items.push({ el, label, tokens, canonical: canonicalEnterpriseModelFromTokens(tokens), selected: enterpriseItemIsSelected(el) });
+    }
+    return items;
+  }
+
+  function matchEnterpriseModelItem(items, canonical) {
+    if (!canonical || !items.length) return null;
+    const exact = items.find((item) => item.canonical === canonical);
+    if (exact) return exact;
+    // Loose fallbacks: bare "flash" means the 3.8 item (and a versioned
+    // request may land on a bare Flash row); bare "pro" similarly.
+    if (canonical === 'flash') {
+      return items.find((item) => item.tokens.includes('flash')) || null;
+    }
+    if (canonical === '3.8-flash') {
+      return items.find((item) => item.canonical === 'flash' && item.tokens.includes('flash')) || null;
+    }
+    if (canonical === 'pro') {
+      return items.find((item) => item.tokens.includes('pro')) || null;
+    }
+    if (canonical === '3.1-pro') {
+      return items.find((item) => item.canonical === 'pro' && item.tokens.includes('pro')) || null;
+    }
+    const wanted = canonical.split('-');
+    return items.find((item) => wanted.every((token) => item.tokens.includes(token))) || null;
+  }
+
+  function findEnterpriseModelTrigger() {
+    const scopes = [];
+    for (const selectorEl of queryAllDeep('ucs-model-selector')) {
+      scopes.push(selectorEl.shadowRoot || selectorEl);
+    }
+    scopes.push(document);
+    for (const scope of scopes) {
+      const found = queryAllDeep('button[aria-label="Choose model"], [aria-label="Choose model"]', scope);
+      if (found.length) return found[0];
+    }
+    return null;
+  }
+
   // 2. Modular Platform DOM Adapters
   const Adapters = {
     Gemini: {
@@ -915,7 +1145,7 @@
             for (let depth = 0; cur && depth < 8; depth++) {
               const label = cleanLabel(cur.innerText || cur.textContent || '');
               if (label && label.length < 48 && !notAModel.test(label)) {
-                return /^auto$/i.test(label) ? 'Gemini Enterprise (Auto)' : label;
+                return /^auto(?:\s|$)/i.test(label) ? 'Gemini Enterprise (Auto)' : label;
               }
               cur = deepParent(cur);
             }
@@ -953,6 +1183,102 @@
           }
         }
         return 'Gemini Enterprise';
+      },
+      // Switches the tab to the requested Enterprise model before a prompt
+      // is injected. No variant (plain gemini-enterprise) is a no-op; an
+      // already-selected variant is a no-op; an unknown variant, a missing
+      // selector, or a click that never moves the selected check fails the
+      // prompt with the available model names — never a silent send under
+      // a different model. Returns { changed, model, label }.
+      async selectModel(variant) {
+        const desired = normalizeEnterpriseDesiredVariant(variant);
+        if (!desired.canonical) {
+          return { changed: false, model: this.getModelName(), label: null };
+        }
+        const requestedDisplay =
+          String(
+            variant && typeof variant === 'object'
+              ? variant.variant || variant.id || variant.label || desired.canonical
+              : variant || desired.canonical
+          ).trim() || desired.canonical;
+        const availableNames = (items) => items.map((item) => item.label).join(', ') || '(none found)';
+        let items = findEnterpriseModelItems();
+        if (!items.length) {
+          throw new Error(
+            `Gemini Enterprise model selector not found; cannot select requested model "${requestedDisplay}". Available models: ${availableNames(items)}`
+          );
+        }
+        let target = matchEnterpriseModelItem(items, desired.canonical);
+        if (!target) {
+          throw new Error(
+            `Unknown Gemini Enterprise model "${requestedDisplay}": no matching model in the model selector. Available models: ${availableNames(items)}`
+          );
+        }
+        if (target.selected) {
+          return { changed: false, model: this.getModelName(), label: target.label };
+        }
+
+        const waitForSelected = async (deadlineMs) => {
+          while (Date.now() < deadlineMs) {
+            await bridgeSleep(100);
+            const freshItems = findEnterpriseModelItems();
+            const freshTarget = matchEnterpriseModelItem(freshItems, desired.canonical);
+            if (freshTarget && freshTarget.selected) {
+              target = freshTarget;
+              return true;
+            }
+            if (target && target.el && enterpriseItemIsSelected(target.el)) return true;
+          }
+          return false;
+        };
+
+        // 1. Direct click: works even while the menu is closed.
+        try {
+          target.el.click();
+        } catch {}
+        let selected = await waitForSelected(Date.now() + 600);
+
+        // 2. Open the menu with the trigger, then click the row again and
+        // wait up to 3 s for the selected check to land on it.
+        if (!selected) {
+          const trigger = findEnterpriseModelTrigger();
+          if (trigger) {
+            try {
+              trigger.click();
+            } catch {}
+            await bridgeSleep(250);
+          }
+          items = findEnterpriseModelItems();
+          target = matchEnterpriseModelItem(items, desired.canonical) || target;
+          if (target.selected) {
+            selected = true;
+          } else {
+            try {
+              target.el.click();
+            } catch {}
+            selected = await waitForSelected(Date.now() + 3000);
+          }
+        }
+
+        if (!selected) {
+          const refreshed = findEnterpriseModelItems();
+          throw new Error(
+            `Could not switch Gemini Enterprise model to "${target.label}" (requested "${requestedDisplay}"): the selected-model check did not move to it within 3s. Available models: ${availableNames(
+              refreshed.length ? refreshed : items
+            )}`
+          );
+        }
+
+        const model = this.getModelName();
+        lastReportedModel = model;
+        sendToServer({
+          type: 'STATUS',
+          platform,
+          model,
+          ready: enterpriseChatReady(),
+          log: `model: ${model} (requested ${desired.requested || desired.canonical})`
+        });
+        return { changed: true, model, label: target.label };
       },
       findInputBox() {
         return firstVisibleDeep([
@@ -2716,6 +3042,20 @@
         throw new Error(`The ${platform} input box did not appear.`);
       }
 
+      // Select the requested Enterprise model before injecting anything.
+      // Runs after conversation selection (which may navigate — the resumed
+      // prompt re-enters here on the new page, desiredModel included) and
+      // on existing conversations alike. A failure here throws into the
+      // ERROR path below: the prompt is never sent under a different model.
+      // Plain gemini-enterprise carries no desiredModel and changes nothing.
+      if (platform === 'Gemini Enterprise' && typeof currentAdapter.selectModel === 'function') {
+        const desiredRaw =
+          msg.desiredModel !== undefined && msg.desiredModel !== null && msg.desiredModel !== ''
+            ? msg.desiredModel
+            : msg.desired_model || msg.modelId || msg.model || null;
+        if (desiredRaw) await currentAdapter.selectModel(desiredRaw);
+      }
+
       // 1. Attach any binary files, documents, or media first
       const filesToAttach = msg.files || msg.images;
       const hasFiles = Array.isArray(filesToAttach) && filesToAttach.length > 0;
@@ -2762,7 +3102,7 @@
         });
       }
       if (!result.ok) throw new Error(result.error);
-      sendToServer({ type: 'RESPONSE', id, text: result.text, url: location.href });
+      sendToServer({ type: 'RESPONSE', id, text: result.text, url: location.href, model: currentAdapter.getModelName() });
     } catch (err) {
       sendToServer({ type: 'ERROR', id, message: String(err && err.message ? err.message : err), url: location.href });
     } finally {

@@ -538,7 +538,9 @@ function createContentHarness({
   stubIntervals = false,
   withMainWorld = false,
   mainWorldScenario = null,
-  mainWorldTransitionMs = 1500
+  mainWorldTransitionMs = 1500,
+  modelNames = null,
+  directModelClickWorks = true
 } = {}) {
   const { doc, body, Element, triggerDocumentEvent } = createEnterpriseDomHarness();
   const mutationObservers = [];
@@ -576,6 +578,11 @@ function createContentHarness({
   let secondPartAppearedAt = null;
   let mainWorldTransitionedAt = null;
   const multipartTimers = [];
+  // Model-selector mock state: every menu-item click, the trigger clicks,
+  // and the interleaving with prompt submission (eventOrder).
+  const modelClicks = [];
+  const eventOrder = [];
+  const modelState = { triggerClicks: 0, menuOpen: false, selected: selectedModel };
 
   function buildQuestionBlock(submitted) {
     const questionBlock = new Element('div', { class: 'question-block' });
@@ -920,6 +927,7 @@ function createContentHarness({
 
     sendBtn.addEventListener('click', () => {
       submittedPrompt = editor.textContent;
+      eventOrder.push({ type: 'submit', text: submittedPrompt });
       editor.textContent = '';
       renderTurn(submittedPrompt);
     });
@@ -928,17 +936,63 @@ function createContentHarness({
     const modelShadow = modelSelector.attachShadow();
     const chooseBtn = new Element('button', { 'aria-label': 'Choose model' });
     chooseBtn.textContent = 'Choose model';
+    chooseBtn.addEventListener('click', () => {
+      modelState.triggerClicks++;
+      modelState.menuOpen = true;
+      eventOrder.push({ type: 'model-trigger' });
+    });
     modelShadow.appendChild(chooseBtn);
     const options = new Element('div', { class: 'model-options' });
-    for (const name of ['Auto', 'Gemini 4 Neon', 'Gemini 4 Hydrogen', 'Gemini 4 Carbon']) {
-      const option = new Element('div', { class: 'model-option' });
+    const names =
+      modelNames ||
+      ['Auto', 'Gemini 4 Neon', 'Gemini 4 Hydrogen', 'Gemini 4 Carbon', 'Gemini 4 Argon', 'Gemini 3.8 Flash', 'Gemini 3.5 Flash', 'Gemini 3.1 Pro · Preview'];
+    const optionByName = new Map();
+    const iconByName = new Map();
+    function detachIcon(name) {
+      const icon = iconByName.get(name);
+      if (icon && icon.parentNode && Array.isArray(icon.parentNode.childNodes)) {
+        icon.parentNode.childNodes = icon.parentNode.childNodes.filter((c) => c !== icon);
+        icon.parentNode = null;
+      }
+      iconByName.delete(name);
+    }
+    function selectMockModel(name) {
+      for (const other of names) detachIcon(other);
+      modelState.selected = name;
+      const option = optionByName.get(name);
+      if (!option) return;
+      const icon = new Element('md-icon', { class: 'model-selected-icon' });
+      icon.textContent = 'check';
+      option.appendChild(icon);
+      iconByName.set(name, icon);
+    }
+    for (const name of names) {
+      const option = new Element('md-menu-item');
+      // Mirror the real page: the row's own shadow root holds an empty
+      // <li role="menuitem"><slot></slot></li>; the visible label is the
+      // slotted light-DOM child below, so the <li>'s textContent is empty
+      // while option.textContent carries the label (plus the check icon).
+      const optionShadow = option.attachShadow();
+      const shadowItem = new Element('li', { role: 'menuitem' });
+      shadowItem.appendChild(new Element('slot'));
+      optionShadow.appendChild(shadowItem);
       const label = new Element('span');
-      label.textContent = name === selectedModel ? `${name} ` : name;
+      // Trailing space keeps the mock's concatenated textContent readable
+      // ("Gemini 4 Carbon check"), as innerText spacing would in a browser.
+      label.textContent = `${name === 'Auto' ? 'Auto We choose the best fit' : name} `;
       option.appendChild(label);
+      option.addEventListener('click', () => {
+        modelClicks.push(name);
+        eventOrder.push({ type: 'model-click', label: name });
+        if (!directModelClickWorks && !modelState.menuOpen) return;
+        selectMockModel(name);
+      });
+      optionByName.set(name, option);
       if (name === selectedModel) {
         const icon = new Element('md-icon', { class: 'model-selected-icon' });
         icon.textContent = 'check';
         option.appendChild(icon);
+        iconByName.set(name, icon);
       }
       options.appendChild(option);
     }
@@ -1129,6 +1183,10 @@ function createContentHarness({
     },
     getWs: () => wsInstance,
     submittedPrompt: () => submittedPrompt,
+    modelClicks,
+    eventOrder,
+    modelState,
+    selectedMockModel: () => modelState.selected,
     badgeText: findBadgeText,
     footerAppearedAt: () => footerAppearedAt,
     secondPartAppearedAt: () => secondPartAppearedAt,
@@ -1867,5 +1925,167 @@ test('content.js (main world) returns an error result, not a hang, when the answ
     assert.match(logs[0].log, /reply source=answer-data/);
   } finally {
     h.cleanup();
+  }
+});
+
+/* ---------- Enterprise model selection (desiredModel) ---------- */
+
+test('content.js clicks the requested Enterprise model before injecting the prompt and reports it', async () => {
+  const h = createContentHarness();
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    await h.getWs().onmessage({
+      data: JSON.stringify({
+        type: 'PROMPT',
+        id: 'p-model-carbon',
+        text: 'Hello Carbon',
+        safeMode: false,
+        thread: { mode: 'current' },
+        desiredModel: 'carbon'
+      })
+    });
+    assert.deepEqual(h.modelClicks, ['Gemini 4 Carbon']);
+    assert.equal(h.selectedMockModel(), 'Gemini 4 Carbon');
+    const clickAt = h.eventOrder.findIndex((e) => e.type === 'model-click');
+    const submitAt = h.eventOrder.findIndex((e) => e.type === 'submit');
+    assert.ok(clickAt !== -1 && submitAt !== -1 && clickAt < submitAt, `model click must precede submission: ${JSON.stringify(h.eventOrder)}`);
+    assert.equal(h.submittedPrompt(), 'Hello Carbon');
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.ok(response, 'RESPONSE frame should be sent');
+    assert.equal(response.model, 'Gemini 4 Carbon');
+    const status = h.sentOverWs.filter((m) => m.type === 'STATUS' && m.model === 'Gemini 4 Carbon');
+    assert.ok(status.length >= 1, 'a STATUS frame should report the new model');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js does not click when the requested Enterprise model is already selected', async () => {
+  const h = createContentHarness({ selectedModel: 'Gemini 4 Carbon' });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    await h.getWs().onmessage({
+      data: JSON.stringify({
+        type: 'PROMPT',
+        id: 'p-model-same',
+        text: 'Hello again',
+        safeMode: false,
+        thread: { mode: 'new' },
+        desiredModel: 'carbon'
+      })
+    });
+    assert.deepEqual(h.modelClicks, []);
+    assert.equal(h.submittedPrompt(), 'Hello again');
+    assert.ok(h.sentOverWs.some((m) => m.type === 'RESPONSE'), 'prompt still completes');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js fails an unknown Enterprise variant with the available models and never submits', async () => {
+  const h = createContentHarness();
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    await h.getWs().onmessage({
+      data: JSON.stringify({
+        type: 'PROMPT',
+        id: 'p-model-unknown',
+        text: 'Hello?',
+        safeMode: false,
+        thread: { mode: 'new' },
+        desiredModel: 'unobtainium'
+      })
+    });
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR' && m.id === 'p-model-unknown');
+    assert.ok(error, 'unknown variant should fail the prompt with an ERROR frame');
+    assert.match(error.message, /Unknown Gemini Enterprise model "unobtainium"/);
+    assert.match(error.message, /Available models:/);
+    assert.match(error.message, /Gemini 4 Carbon/);
+    assert.match(error.message, /Gemini 3\.8 Flash/);
+    assert.match(error.message, /Auto/);
+    assert.equal(h.submittedPrompt(), '');
+    assert.deepEqual(h.modelClicks, []);
+    assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js makes no model click for plain gemini-enterprise prompts', async () => {
+  for (const extra of [{}, { desiredModel: 'gemini-enterprise' }]) {
+    const h = createContentHarness();
+    try {
+      await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+      await h.getWs().onmessage({
+        data: JSON.stringify({
+          type: 'PROMPT',
+          id: 'p-model-plain',
+          text: 'Plain hello',
+          safeMode: false,
+          thread: { mode: 'new' },
+          ...extra
+        })
+      });
+      assert.deepEqual(h.modelClicks, [], `no click expected for ${JSON.stringify(extra)}`);
+      assert.equal(h.submittedPrompt(), 'Plain hello');
+      assert.ok(h.sentOverWs.some((m) => m.type === 'RESPONSE'));
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('content.js opens the model menu with the trigger when a direct item click does not take', async () => {
+  const h = createContentHarness({ directModelClickWorks: false });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    await h.getWs().onmessage({
+      data: JSON.stringify({
+        type: 'PROMPT',
+        id: 'p-model-trigger',
+        text: 'Argon please',
+        safeMode: false,
+        thread: { mode: 'new' },
+        desiredModel: 'argon'
+      })
+    });
+    assert.ok(h.modelState.triggerClicks >= 1, 'trigger should open the menu');
+    assert.equal(h.selectedMockModel(), 'Gemini 4 Argon');
+    assert.ok(h.modelClicks.includes('Gemini 4 Argon'));
+    const lastClickAt = h.eventOrder.map((e) => e.type).lastIndexOf('model-click');
+    const submitAt = h.eventOrder.findIndex((e) => e.type === 'submit');
+    assert.ok(lastClickAt !== -1 && submitAt !== -1 && lastClickAt < submitAt, 'selection precedes submission');
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.model, 'Gemini 4 Argon');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js loosely matches flash/pro variants to the versioned menu items', async () => {
+  for (const [desiredModel, label] of [
+    ['flash', 'Gemini 3.8 Flash'],
+    ['3.5-flash', 'Gemini 3.5 Flash'],
+    ['3.1-pro', 'Gemini 3.1 Pro · Preview']
+  ]) {
+    const h = createContentHarness();
+    try {
+      await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+      await h.getWs().onmessage({
+        data: JSON.stringify({
+          type: 'PROMPT',
+          id: `p-model-${desiredModel}`,
+          text: 'Versioned hello',
+          safeMode: false,
+          thread: { mode: 'new' },
+          desiredModel
+        })
+      });
+      assert.deepEqual(h.modelClicks, [label], `desiredModel ${desiredModel}`);
+      const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+      assert.equal(response.model, label);
+    } finally {
+      h.cleanup();
+    }
   }
 });
