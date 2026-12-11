@@ -19,7 +19,8 @@
  *   response 'gemini-bridge:enterprise-main:latestAnswer'
  *            detail: { channelId, requestId, found, turnId, state,
  *                      isPartial, hasError, hasAnswerData, text,
- *                      summaryCount, turnIds, summaryIds, summaryId }
+ *                      summaryCount, turnIds, summaryIds, summaryId,
+ *                      answerSkippedReasons, banned }
  *            turnIds/summaryIds list every summary's identity in
  *            document order (semantic turn/request id, and a stable
  *            per-element stamp), so the content script can tell an
@@ -295,6 +296,29 @@
     return null;
   }
 
+  // Enterprise policy refusal: the summary's answer object carries
+  // `answerSkippedReasons: ["CUSTOMER_POLICY_VIOLATION"]` (no state,
+  // no segments) and the summary's shadow tree holds a
+  // `ucs-banned-answer` element. Surface both so the content script can
+  // finish the request at once instead of waiting out the generation
+  // timeout on an answer that will never arrive.
+  function bannedAnswerInfo(summary, answer) {
+    let banned = false;
+    try {
+      const scope = (summary && summary.shadowRoot) || summary;
+      banned = queryAllDeep('ucs-banned-answer', scope).length > 0;
+    } catch {}
+    const reasons = [];
+    try {
+      if (answer && Array.isArray(answer.answerSkippedReasons)) {
+        for (const reason of answer.answerSkippedReasons) {
+          if (typeof reason === 'string' && reason) reasons.push(reason);
+        }
+      }
+    } catch {}
+    return { banned, reasons };
+  }
+
   function getLatestAnswer() {
     const empty = {
       found: false,
@@ -307,7 +331,9 @@
       summaryCount: 0,
       turnIds: [],
       summaryIds: [],
-      summaryId: null
+      summaryId: null,
+      answerSkippedReasons: [],
+      banned: false
     };
     try {
       const summaries = queryAllDeep('ucs-summary').filter((el) => !isInQuestionBlock(el));
@@ -339,6 +365,7 @@
 
       const turnIds = summaries.map((el) => summaryTurnId(el));
       const summaryIds = summaries.map((el) => stampForSummary(el));
+      const policyBlock = bannedAnswerInfo(last, hasAnswerData ? answer : null);
 
       return {
         found: true,
@@ -351,7 +378,9 @@
         summaryCount: summaries.length,
         turnIds,
         summaryIds,
-        summaryId: summaryIds.length ? summaryIds[summaryIds.length - 1] : null
+        summaryId: summaryIds.length ? summaryIds[summaryIds.length - 1] : null,
+        answerSkippedReasons: policyBlock.reasons,
+        banned: policyBlock.banned
       };
     } catch {
       return empty;
@@ -384,7 +413,9 @@
           summaryCount: 0,
           turnIds: [],
           summaryIds: [],
-          summaryId: null
+          summaryId: null,
+          answerSkippedReasons: [],
+          banned: false
         };
       }
       dispatchEvent(RESPONSE_EVENT, {
@@ -400,7 +431,11 @@
         summaryCount: typeof payload.summaryCount === 'number' ? payload.summaryCount : 0,
         turnIds: Array.isArray(payload.turnIds) ? payload.turnIds : [],
         summaryIds: Array.isArray(payload.summaryIds) ? payload.summaryIds : [],
-        summaryId: payload.summaryId === undefined ? null : payload.summaryId
+        summaryId: payload.summaryId === undefined ? null : payload.summaryId,
+        answerSkippedReasons: Array.isArray(payload.answerSkippedReasons)
+          ? payload.answerSkippedReasons.filter((v) => typeof v === 'string' && v)
+          : [],
+        banned: Boolean(payload.banned)
       });
     } catch {}
   }

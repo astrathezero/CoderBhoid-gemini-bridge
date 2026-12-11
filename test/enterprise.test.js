@@ -661,6 +661,7 @@ function createContentHarness({
     const isError = mainWorldScenario === 'error';
     const isMarkdownFallback = mainWorldScenario === 'markdown-fallback';
     const isMarkers = mainWorldScenario === 'markers';
+    const isBanned = mainWorldScenario === 'banned';
 
     let partialSegments;
     let finalSegments;
@@ -700,6 +701,10 @@ function createContentHarness({
         }
       ];
       domParagraph = 'กำลังตรวจสอบไฟล์…';
+    } else if (isBanned) {
+      // Live policy-block shape: no state, no segments, skipped reasons.
+      partialSegments = [];
+      finalSegments = [];
     } else if (isMarkdownFallback) {
       partialSegments = [];
       finalSegments = [];
@@ -719,12 +724,26 @@ function createContentHarness({
       requestId: 'turn-main-1',
       name: 'sessions/mock'
     };
+    if (isBanned) {
+      summaryHost.answer = {
+        hasError: false,
+        segments: [],
+        answerSkippedReasons: ['CUSTOMER_POLICY_VIOLATION']
+      };
+    }
     const sShadow = summaryHost.attachShadow();
     const thinking = new Element('details', { class: 'thinking-group' });
     const thinkingSummary = new Element('summary');
     thinkingSummary.textContent = 'Show thinking Hide thinking (2s)';
     thinking.appendChild(thinkingSummary);
     sShadow.appendChild(thinking);
+
+    if (isBanned) {
+      const banned = new Element('ucs-banned-answer');
+      banned.textContent =
+        'warning Violation Gemini Enterprise cannot reply as the input prompt is a security policy violation';
+      sShadow.appendChild(banned);
+    }
 
     const streamer = buildResponsePart({ paragraph: domParagraph, codeText: domCode });
     let fallbackRespMd = null;
@@ -740,6 +759,15 @@ function createContentHarness({
 
     multipartTimers.push(
       setTimeout(() => {
+        if (isBanned) {
+          summaryHost.answer = {
+            hasError: false,
+            segments: [],
+            answerSkippedReasons: ['CUSTOMER_POLICY_VIOLATION']
+          };
+          mainWorldTransitionedAt = Date.now();
+          return;
+        }
         summaryHost.answer = {
           state: finalState,
           isPartial: false,
@@ -2003,6 +2031,166 @@ test('content.js (main world) returns an error result, not a hang, when the answ
     const logs = sourceLogs(h);
     assert.equal(logs.length, 1);
     assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('enterprise-main.js reports banned + answerSkippedReasons for a policy-blocked summary', () => {
+  const { doc, body, Element } = createEnterpriseDomHarness();
+  const listeners = {};
+  const events = [];
+  function FakeCustomEvent(type, init = {}) {
+    this.type = type;
+    this.detail = init ? init.detail : undefined;
+  }
+  const locationObj = new URL('https://vertexaisearch.cloud.google/us/home/cid/enterprise-123');
+  const win = {
+    location: locationObj,
+    addEventListener: (type, fn) => {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      if (!listeners[type]) return;
+      listeners[type] = listeners[type].filter((f) => f !== fn);
+    },
+    dispatchEvent: (event) => {
+      events.push(event);
+      for (const fn of [...(listeners[event.type] || [])]) fn(event);
+      return true;
+    }
+  };
+  const ctx = {
+    window: win,
+    document: doc,
+    location: locationObj,
+    CustomEvent: FakeCustomEvent,
+    Event: FakeCustomEvent,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    URL,
+    Array,
+    Set,
+    Map,
+    Promise,
+    Object,
+    String,
+    Boolean,
+    Number,
+    Error
+  };
+  ctx.globalThis = ctx;
+
+  const app = new Element('ucs-app');
+  const appShadow = app.attachShadow();
+  body.appendChild(app);
+
+  const host = new Element('ucs-summary');
+  host.currentTurnId = 'turn-banned';
+  host.answer = {
+    hasError: false,
+    segments: [],
+    answerSkippedReasons: ['CUSTOMER_POLICY_VIOLATION']
+  };
+  const hostShadow = host.attachShadow();
+  const banned = new Element('ucs-banned-answer');
+  banned.textContent =
+    'warning Violation Gemini Enterprise cannot reply as the input prompt is a security policy violation';
+  hostShadow.appendChild(banned);
+  appShadow.appendChild(host);
+
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(EXT_DIR, 'enterprise-main.js'), 'utf8'), ctx);
+
+  const ready = events.find((e) => e.type === 'gemini-bridge:enterprise-main:ready');
+  assert.ok(ready, 'main script announces itself on load');
+  const channelId = ready.detail.channelId;
+
+  win.dispatchEvent(
+    new FakeCustomEvent('gemini-bridge:enterprise-main:getLatestAnswer', {
+      detail: { channelId, requestId: 'banned-1', action: 'getLatestAnswer' }
+    })
+  );
+  const responses = events.filter((e) => e.type === 'gemini-bridge:enterprise-main:latestAnswer');
+  assert.equal(responses.length, 1);
+  const detail = responses[0].detail;
+  assert.equal(detail.found, true);
+  assert.equal(detail.banned, true);
+  assert.equal(detail.answerSkippedReasons.join('|'), 'CUSTOMER_POLICY_VIOLATION');
+  assert.equal(detail.state, null, 'banned answers carry no state');
+  assert.equal(detail.hasError, false);
+  assert.equal(detail.hasAnswerData, true);
+  assert.equal(detail.summaryCount, 1);
+});
+
+test('content.js (main world) finishes fast with content_policy when the new answer is banned/skipped', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'banned',
+    withFooter: false,
+    mainWorldTransitionMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-banned', text: 'Say something with a secret', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawError = await waitFor(() => h.sentOverWs.some((m) => m.type === 'ERROR' && m.id === 'p-banned'), 10000);
+    assert.ok(sawError, 'ERROR frame should arrive instead of hanging on the banned answer');
+    await promptPromise;
+    const elapsed = Date.now() - start;
+
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR' && m.id === 'p-banned');
+    assert.equal(error.errorType, 'content_policy');
+    assert.equal(error.code, 'content_policy');
+    assert.equal((error.answerSkippedReasons || []).join('|'), 'CUSTOMER_POLICY_VIOLATION');
+    assert.equal((error.reasons || []).join('|'), 'CUSTOMER_POLICY_VIOLATION');
+    assert.match(error.message, /blocked the prompt \(CUSTOMER_POLICY_VIOLATION\)/);
+    assert.match(error.message, /credentials or personal data/);
+    assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
+    assert.ok(elapsed < 8000, `policy block should finish promptly, took ${elapsed}ms`);
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js (DOM fallback) finishes fast with content_policy when a ucs-banned-answer appears, no main world', async () => {
+  const h = createContentHarness({
+    withMainWorld: false,
+    mainWorldScenario: 'banned',
+    withFooter: false,
+    mainWorldTransitionMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-banned-dom', text: 'Say something with a secret', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawError = await waitFor(() => h.sentOverWs.some((m) => m.type === 'ERROR' && m.id === 'p-banned-dom'), 10000);
+    assert.ok(sawError, 'ERROR frame should arrive via the DOM banned-answer path');
+    await promptPromise;
+    const elapsed = Date.now() - start;
+
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR' && m.id === 'p-banned-dom');
+    assert.equal(error.errorType, 'content_policy');
+    assert.match(error.message, /blocked the prompt/);
+    assert.match(error.message, /credentials or personal data/);
+    assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
+    assert.ok(elapsed < 8000, `DOM policy block should finish promptly, took ${elapsed}ms`);
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=dom/);
   } finally {
     h.cleanup();
   }

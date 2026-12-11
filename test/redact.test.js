@@ -36,9 +36,7 @@ test('redacts every sensitive key name, case-insensitively', () => {
     'client_secret',
     'private_key',
     'authorization',
-    'bearer',
-    'cookie',
-    'session'
+    'cookie'
   ];
   for (const key of keys) {
     const secret = `value-for-${key}`;
@@ -165,6 +163,99 @@ test('placeholders and empty values are left untouched', () => {
 test('non-sensitive keys and ordinary text are left alone', () => {
   const input = '{"username":"bob","path":"notes.txt","note":"hello world"}';
   assert.deepEqual(redactSecrets(input), { text: input, count: 0 });
+});
+
+/* ---------------- redactSecrets: nested pairs and code false positives ---------------- */
+
+test('redacts sensitive pairs inside other string literals (JSON in a JS string, key: value in quotes)', () => {
+  assert.deepEqual(redactSecrets(`'{"username":"bob","password":"hunter2-secret"}'`), {
+    text: `'{"username":"bob","password":"[REDACTED]"}'`,
+    count: 1
+  });
+  assert.deepEqual(redactSecrets(`const input = '{"username":"bob","password":"hunter2-secret"}';`), {
+    text: `const input = '{"username":"bob","password":"[REDACTED]"}';`,
+    count: 1
+  });
+  assert.deepEqual(redactSecrets(`'PaSsWoRd: hunter2-secret'`), {
+    text: `'PaSsWoRd: [REDACTED]'`,
+    count: 1
+  });
+  assert.deepEqual(redactSecrets(`const mixed = redactSecrets('PaSsWoRd: hunter2-secret');`), {
+    text: `const mixed = redactSecrets('PaSsWoRd: [REDACTED]');`,
+    count: 1
+  });
+});
+
+test('whole-key rule: only keys whose normalized form IS or ENDS WITH a sensitive part count', () => {
+  const { isSensitiveKey } = require('../lib/redact');
+  for (const key of ['APP_PASSWORD', 'api_key', 'TELEGRAM_TOKEN', 'password', 'passwd', 'pwd', 'client_secret', 'myToken', 'cookie']) {
+    assert.equal(isSensitiveKey(key), true, key);
+  }
+  for (const key of ['redactSecrets', 'BRIDGE_REDACT_SECRETS', 'redactedSecrets', 'signedIn', 'session', 'tokens_input', 'bearer']) {
+    assert.equal(isSensitiveKey(key), false, key);
+  }
+  // The "yes" example keys redact their values wherever they appear.
+  assert.deepEqual(redactSecrets('APP_PASSWORD=app-secret-123'), {
+    text: 'APP_PASSWORD=[REDACTED]',
+    count: 1
+  });
+  assert.deepEqual(redactSecrets('api_key: api-key-secret-123'), { text: 'api_key: [REDACTED]', count: 1 });
+  assert.deepEqual(redactSecrets('TELEGRAM_TOKEN=telegram-secret-123'), {
+    text: 'TELEGRAM_TOKEN=[REDACTED]',
+    count: 1
+  });
+});
+
+test('does not mangle source code (listed false positives stay byte-identical)', () => {
+  const cases = [
+    'const redactSecrets = redactModule.redactSecrets;',
+    "const redactSecrets = require('./lib/redact').redactSecrets;",
+    'const redactSecrets = [REDACTED];',
+    'BRIDGE_REDACT_SECRETS=0 to turn redaction off',
+    'BRIDGE_REDACT_SECRETS=[REDACTED] to turn redaction off',
+    "if (typeof arg.redactSecrets === 'boolean') return arg.redactSecrets;",
+    "process.env.BRIDGE_REDACT_SECRETS = '0';",
+    'process.env.BRIDGE_REDACT_SECRETS = [REDACTED];',
+    'session.signedIn: true,',
+    'session.signedIn: data.signedIn,',
+    'session.signedIn: [REDACTED],',
+    'redactedSecrets: 0,',
+    'redactedSecrets: redactedSecretsCount,',
+    'redactedSecrets: [REDACTED],',
+    '/* redactSecrets: sensitive pairs */',
+    '/* redactSecrets: [REDACTED] pairs */',
+    'tokens_input: something-long-value',
+    '{"session":"value-for-session"}',
+    '{"bearer":"value-for-bearer"}'
+  ];
+  for (const input of cases) {
+    assert.deepEqual(redactSecrets(input), { text: input, count: 0 }, input);
+  }
+});
+
+test('never redacts code values, operators, booleans or short values for sensitive keys', () => {
+  const cases = [
+    'password: foo.bar',
+    'token: getAccessToken()',
+    'api_key: process.env.API_KEY',
+    "secret: require('./hidden-secret-file')",
+    'password: ${PASSWORD}',
+    'token: accessToken',
+    'token: true',
+    'token: false',
+    'password: null',
+    'secret: undefined',
+    'token: 12345',
+    'api_key: 42',
+    'password: abc',
+    'if (password === "hunter2-secret") {}',
+    "password == 'hunter2-secret'"
+  ];
+  for (const input of cases) {
+    assert.deepEqual(redactSecrets(input), { text: input, count: 0 }, input);
+  }
+  // Six characters is not "shorter than 6": a 6-digit value still redacts.
+  assert.deepEqual(redactSecrets('token: 123456'), { text: 'token: [REDACTED]', count: 1 });
 });
 
 /* ---------------- prompt builder integration ---------------- */
@@ -379,6 +470,7 @@ function connectTab(port, { platform, model, url }) {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`);
     const prompts = [];
     let replyText = `reply from ${platform}`;
+    let errorReply = null;
     ws.on('message', (data) => {
       let msg;
       try {
@@ -388,7 +480,11 @@ function connectTab(port, { platform, model, url }) {
       }
       if (msg.type !== 'PROMPT') return;
       prompts.push(msg);
-      ws.send(JSON.stringify({ type: 'RESPONSE', id: msg.id, text: replyText, url }));
+      if (errorReply) {
+        ws.send(JSON.stringify({ type: 'ERROR', id: msg.id, url, ...errorReply }));
+      } else {
+        ws.send(JSON.stringify({ type: 'RESPONSE', id: msg.id, text: replyText, url }));
+      }
     });
     ws.on('error', () => {});
     ws.on('open', () => {
@@ -406,7 +502,10 @@ function connectTab(port, { platform, model, url }) {
           account: 'te***@example.com'
         })
       );
-      setTimeout(() => resolve({ ws, prompts, setReply: (text) => (replyText = text) }), 100);
+      setTimeout(
+        () => resolve({ ws, prompts, setReply: (text) => (replyText = text), setErrorReply: (err) => (errorReply = err) }),
+        100
+      );
     });
     ws.on('error', reject);
   });
@@ -574,6 +673,100 @@ test('both API paths redact tool results, and a policy refusal becomes a content
   assert.match(aStreamBody, /event: error/);
   assert.match(aStreamBody, /"type":"content_policy"/);
   assert.match(aStreamBody, /credentials or personal data/);
+});
+
+test('extension content_policy ERROR and Thai policy refusal become fast 400 content_policy on both APIs', { timeout: 90000 }, async (t) => {
+  const bridge = await startBridge();
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectTab(port, {
+    platform: 'Gemini Enterprise',
+    model: 'Gemini Enterprise (Auto)',
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s9'
+  });
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'enterprise tab connected');
+
+  // What content.js sends when the mock summary carries a banned answer
+  // (ucs-banned-answer + CUSTOMER_POLICY_VIOLATION): it must surface as a
+  // fast content_policy 400, not a 502 and not a hang, on both APIs.
+  tab.setErrorReply({
+    message:
+      'Gemini Enterprise blocked the prompt (CUSTOMER_POLICY_VIOLATION): the organization\'s security policy rejected it, likely because tool output contained credentials or personal data.',
+    errorType: 'content_policy',
+    code: 'content_policy',
+    answerSkippedReasons: ['CUSTOMER_POLICY_VIOLATION'],
+    reasons: ['CUSTOMER_POLICY_VIOLATION']
+  });
+
+  let started = Date.now();
+  let r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [{ role: 'user', content: 'anything at all' }]
+  });
+  assert.ok(Date.now() - started < 5000, 'blocked prompt must fail fast, not hang');
+  assert.equal(r.status, 400, r.text);
+  assert.equal(r.json.error.type, 'content_policy');
+  assert.equal(r.json.error.code, 'content_policy');
+  assert.match(r.json.error.message, /CUSTOMER_POLICY_VIOLATION/);
+  assert.match(r.json.error.message, /credentials or personal data/);
+  assert.ok(!r.json.choices, 'refusal must not come back as an assistant message');
+
+  r = await postJson(
+    base,
+    '/v1/messages',
+    { model: 'gemini-enterprise', max_tokens: 512, messages: [{ role: 'user', content: 'anything at all' }] },
+    { 'x-api-key': 'anything', 'anthropic-version': '2023-06-01' }
+  );
+  assert.equal(r.status, 400, r.text);
+  assert.equal(r.json.type, 'error');
+  assert.equal(r.json.error.type, 'content_policy');
+  assert.match(r.json.error.message, /CUSTOMER_POLICY_VIOLATION/);
+
+  const streamRes = await fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-enterprise', stream: true, messages: [{ role: 'user', content: 'anything' }] })
+  });
+  const streamBody = await streamRes.text();
+  assert.match(streamBody, /"type":"content_policy"/);
+  assert.match(streamBody, /CUSTOMER_POLICY_VIOLATION/);
+
+  const aStreamRes = await fetch(`${base}/v1/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': 'anything', 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({
+      model: 'gemini-enterprise',
+      max_tokens: 512,
+      stream: true,
+      messages: [{ role: 'user', content: 'anything' }]
+    })
+  });
+  const aStreamBody = await aStreamRes.text();
+  assert.match(aStreamBody, /event: error/);
+  assert.match(aStreamBody, /"type":"content_policy"/);
+
+  // Thai refusal text arriving as a normal reply takes the text path.
+  tab.setErrorReply(null);
+  tab.setReply('warning Violation การละเมิด ละเมิดนโยบายความปลอดภัย');
+  started = Date.now();
+  r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [{ role: 'user', content: 'anything at all' }]
+  });
+  assert.ok(Date.now() - started < 5000, 'Thai refusal must fail fast');
+  assert.equal(r.status, 400, r.text);
+  assert.equal(r.json.error.type, 'content_policy');
+  assert.match(r.json.error.message, /blocked by the Gemini Enterprise security policy/);
+
+  r = await postJson(
+    base,
+    '/v1/messages',
+    { model: 'gemini-enterprise', max_tokens: 512, messages: [{ role: 'user', content: 'anything at all' }] },
+    { 'x-api-key': 'anything', 'anthropic-version': '2023-06-01' }
+  );
+  assert.equal(r.status, 400, r.text);
+  assert.equal(r.json.error.type, 'content_policy');
 });
 
 test('BRIDGE_REDACT_SECRETS=0 leaves tool results untouched end to end', { timeout: 60000 }, async (t) => {

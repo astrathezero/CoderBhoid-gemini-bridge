@@ -348,6 +348,50 @@ function throwIfPolicyRefusal(text, platform) {
   throw new BridgeError(redactModule.POLICY_REFUSAL_MESSAGE, 400, 'content_policy');
 }
 
+function uniqueReasonStrings(values) {
+  const out = [];
+  for (const value of values || []) {
+    if (typeof value === 'string' && value && !out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
+/**
+ * Maps an extension ERROR frame to a BridgeError. A frame tagged
+ * `errorType: 'content_policy'` (the Enterprise banned-answer detection
+ * in content.js, carrying answerSkippedReasons such as
+ * CUSTOMER_POLICY_VIOLATION), or one whose message is itself the
+ * Enterprise policy refusal (English or Thai), becomes the same HTTP
+ * 400 content_policy error the text path produces — immediately,
+ * instead of a generic 502.
+ */
+function bridgeErrorForExtensionError(data, platform) {
+  const message = String((data && data.message) || 'The webchat reported an error.');
+  const reasons = uniqueReasonStrings([
+    ...(data && Array.isArray(data.answerSkippedReasons) ? data.answerSkippedReasons : []),
+    ...(data && Array.isArray(data.reasons) ? data.reasons : [])
+  ]);
+  const taggedType = data && typeof data.errorType === 'string' ? data.errorType : data && typeof data.code === 'string' ? data.code : null;
+  const reasonIsPolicy = reasons.some((r) => /CUSTOMER_POLICY_VIOLATION|POLICY/i.test(r));
+  const textIsPolicy =
+    (!platform || promptBuilder.isGeminiEnterprisePlatform(platform)) && redactModule.isPolicyRefusal(message);
+  if (taggedType === 'content_policy' || reasonIsPolicy || textIsPolicy) {
+    const err = new BridgeError(message, 400, 'content_policy');
+    if (reasons.length) {
+      err.answerSkippedReasons = reasons;
+      err.reasons = reasons;
+    }
+    return err;
+  }
+  const err = new BridgeError(message, 502);
+  if (taggedType) err.errorType = taggedType;
+  if (reasons.length) {
+    err.answerSkippedReasons = reasons;
+    err.reasons = reasons;
+  }
+  return err;
+}
+
 const TEXT_ATTACH_EXT_RE =
   /\.(?:txt|md|markdown|json|ya?ml|toml|ini|env|csv|tsv|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|rb|sh|bash|zsh|sql|java|c|h|cpp|hpp|rs|go|log)$/i;
 
@@ -1910,7 +1954,7 @@ function start() {
           if (!matched) console.log(`\x1b[90m[Bridge] Ignored a stale webchat response (${data.id || 'no id'})\x1b[0m`);
         } else if (data.type === 'ERROR') {
           console.error(`\x1b[31m[Extension Error]\x1b[0m ${data.message}`);
-          settlePending(data.id, (p) => p.reject(new BridgeError(data.message, 502)), ws);
+          settlePending(data.id, (p) => p.reject(bridgeErrorForExtensionError(data, p.platform)), ws);
         } else if (data.type === 'EXTENSION_BG') {
           controllerSocket = ws;
           ws.send(JSON.stringify({ type: 'BG_ACK', port: WS_PORT }));
@@ -1945,11 +1989,16 @@ function start() {
               ws.send(JSON.stringify({ type: 'RESPONSE', text: resText }));
             }
           } catch (wsErr) {
+            const wsReasons = uniqueReasonStrings([
+              ...(Array.isArray(wsErr.answerSkippedReasons) ? wsErr.answerSkippedReasons : []),
+              ...(Array.isArray(wsErr.reasons) ? wsErr.reasons : [])
+            ]);
             ws.send(
               JSON.stringify({
                 type: 'ERROR',
                 message: wsErr.message,
-                ...(wsErr.type ? { errorType: wsErr.type, code: wsErr.type } : {})
+                ...(wsErr.type ? { errorType: wsErr.type, code: wsErr.type } : {}),
+                ...(wsReasons.length ? { answerSkippedReasons: wsReasons, reasons: wsReasons } : {})
               })
             );
           }

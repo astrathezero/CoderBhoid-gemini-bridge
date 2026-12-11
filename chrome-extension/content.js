@@ -227,8 +227,22 @@
       summaryId:
         detail.summaryId === null || detail.summaryId === undefined || detail.summaryId === ''
           ? null
-          : String(detail.summaryId)
+          : String(detail.summaryId),
+      // Enterprise policy refusal: reasons such as
+      // CUSTOMER_POLICY_VIOLATION, plus the ucs-banned-answer marker.
+      answerSkippedReasons: Array.isArray(detail.answerSkippedReasons)
+        ? detail.answerSkippedReasons.filter((v) => typeof v === 'string' && v).map((v) => String(v))
+        : [],
+      banned: Boolean(detail.banned)
     };
+  }
+
+  function enterprisePolicyBlockMessage(reasons) {
+    const list = Array.isArray(reasons) ? reasons.filter((v) => typeof v === 'string' && v) : [];
+    return (
+      `Gemini Enterprise blocked the prompt${list.length ? ` (${list.join(', ')})` : ''}: ` +
+      "the organization's security policy rejected it, likely because tool output contained credentials or personal data."
+    );
   }
 
   function onEnterpriseMainReady(event) {
@@ -1437,6 +1451,35 @@
       },
       async refreshMainWorldAnswer() {
         return requestEnterpriseMainAnswer();
+      },
+      // Enterprise policy refusal on the latest summary: main-world
+      // skipped reasons / banned flag, and (DOM path too) a
+      // ucs-banned-answer element inside the latest summary. The
+      // caller gates this on the answer being NEW (pre-send snapshot),
+      // so a refusal left over from an earlier turn never aborts a
+      // later prompt.
+      getBannedAnswer() {
+        const main = freshEnterpriseMainCache();
+        const reasons =
+          main && Array.isArray(main.answerSkippedReasons)
+            ? main.answerSkippedReasons.filter((v) => typeof v === 'string' && v)
+            : [];
+        let banned = Boolean(main && main.banned) || reasons.length > 0;
+        let element = null;
+        try {
+          const responses = this.getResponseNodes();
+          const last = responses.length ? responses[responses.length - 1] : null;
+          if (last) {
+            const scope = last.shadowRoot || last;
+            const els = queryAllDeep('ucs-banned-answer', scope).filter((el) => !isInQuestionBlock(el));
+            if (els.length) {
+              banned = true;
+              element = els[0];
+            }
+          }
+        } catch {}
+        if (!banned) return null;
+        return { banned: true, reasons, element };
       },
       getLatestResponseText() {
         const main = freshEnterpriseMainCache();
@@ -2799,6 +2842,45 @@
           isNew = count > initialCount || (text.length > 0 && text !== initialText);
         }
 
+        // Enterprise policy refusal: a NEW answer whose page data lists
+        // skipped reasons (CUSTOMER_POLICY_VIOLATION) or whose summary
+        // carries a ucs-banned-answer never gains a state/segments, so
+        // waiting would stall the request (and the queue behind it) for
+        // the full generation timeout. Finish at once as a
+        // content_policy error instead. Gated on isNew above: a refusal
+        // left on the page from an earlier turn is not this reply.
+        if (isNew && platform === 'Gemini Enterprise') {
+          const policyReasons = [];
+          const addReason = (v) => {
+            if (typeof v === 'string' && v && !policyReasons.includes(v)) policyReasons.push(v);
+          };
+          let policyBanned = false;
+          if (mainFresh && typeof mainFresh === 'object') {
+            if (mainFresh.banned) policyBanned = true;
+            if (Array.isArray(mainFresh.answerSkippedReasons)) mainFresh.answerSkippedReasons.forEach(addReason);
+          }
+          try {
+            const info =
+              typeof currentAdapter.getBannedAnswer === 'function' ? currentAdapter.getBannedAnswer() : null;
+            if (info) {
+              policyBanned = true;
+              if (Array.isArray(info.reasons)) info.reasons.forEach(addReason);
+            }
+          } catch {}
+          if (policyBanned || policyReasons.length > 0) {
+            finish({
+              ok: false,
+              error: enterprisePolicyBlockMessage(policyReasons),
+              errorType: 'content_policy',
+              code: 'content_policy',
+              reasons: policyReasons,
+              answerSkippedReasons: policyReasons,
+              source
+            });
+            return;
+          }
+        }
+
         if (now - t0 > maxWaitMs) {
           finish({
             ok: false,
@@ -3240,10 +3322,38 @@
           log: `monitorResponse: reply source=${result.source} (${result.source === 'answer-data' ? 'page answer data' : 'DOM extraction'})`
         });
       }
-      if (!result.ok) throw new Error(result.error);
+      if (!result.ok) {
+        const monitorError = new Error(result.error);
+        if (result.errorType) monitorError.errorType = String(result.errorType);
+        if (result.code) monitorError.code = String(result.code);
+        const errReasons = [];
+        for (const list of [result.answerSkippedReasons, result.reasons]) {
+          if (Array.isArray(list)) {
+            for (const reason of list) {
+              if (typeof reason === 'string' && reason && !errReasons.includes(reason)) errReasons.push(reason);
+            }
+          }
+        }
+        if (errReasons.length) {
+          monitorError.answerSkippedReasons = errReasons;
+          monitorError.reasons = errReasons;
+        }
+        throw monitorError;
+      }
       sendToServer({ type: 'RESPONSE', id, text: result.text, url: location.href, model: currentAdapter.getModelName() });
     } catch (err) {
-      sendToServer({ type: 'ERROR', id, message: String(err && err.message ? err.message : err), url: location.href });
+      const errReasons =
+        err && Array.isArray(err.answerSkippedReasons)
+          ? err.answerSkippedReasons.filter((v) => typeof v === 'string' && v)
+          : [];
+      sendToServer({
+        type: 'ERROR',
+        id,
+        message: String(err && err.message ? err.message : err),
+        url: location.href,
+        ...(err && err.errorType ? { errorType: String(err.errorType), code: String(err.code || err.errorType) } : {}),
+        ...(errReasons.length ? { answerSkippedReasons: errReasons, reasons: errReasons } : {})
+      });
     } finally {
       signalPromptFinish();
       isGenerating = false;
