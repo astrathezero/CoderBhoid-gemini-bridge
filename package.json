@@ -1,7 +1,7 @@
 {
   "name": "gemini-bridge",
-  "version": "1.0.0",
-  "description": "Universal Webchat & Model-Agnostic Agent Bridge for Gemini, ChatGPT, and Claude with Phone System 1 Offload",
+  "version": "1.2.0",
+  "description": "Universal Webchat Harness, OpenAI & Anthropic API Proxy, and Multi-Tab Agent Bridge for Gemini Enterprise, Gemini, ChatGPT, and Claude",
   "main": "cli.js",
   "bin": {
     "gemini-bridge": "./cli.js"
@@ -16,16 +16,28 @@
   },
   "keywords": [
     "gemini",
+    "gemini-enterprise",
+    "vertex-ai",
     "chatgpt",
     "claude",
     "agent",
     "websocket",
     "openai-proxy",
+    "anthropic-proxy",
+    "pwa",
+    "paseo",
     "termux",
     "system1"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/astrathezero/CoderBhoid-gemini-bridge.git"
+  },
   "author": "Bhoid <bhoid@sednium.com>",
-  "homepage": "https://bhoid.sednium.com",
+  "contributors": [
+    "AstraTheZero <astrathezero@gmail.com>"
+  ],
+  "homepage": "https://github.com/astrathezero/CoderBhoid-gemini-bridge#readme",
   "license": "MIT",
   "dependencies": {
     "ws": "^8.18.0"
