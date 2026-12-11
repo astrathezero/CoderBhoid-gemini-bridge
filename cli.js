@@ -19,6 +19,9 @@ const promptBuilder = require('./lib/prompt');
 const { ThreadStore } = require('./lib/threads');
 const routing = require('./lib/routing');
 const anthropicApi = require('./lib/anthropic');
+const redactModule = require('./lib/redact');
+const redactSecrets = redactModule.redactSecrets;
+const isRedactEnabled = redactModule.isRedactEnabled;
 
 const MIME_MAP = {
   // Images
@@ -241,6 +244,8 @@ ENVIRONMENT:
   BRIDGE_MAX_GENERATION_MS  max time for one webchat answer (default: 600000)
   BRIDGE_TOOL_DESC_CHARS    cap per tool description in the prompt, 0 = full (default: 500)
   BRIDGE_PARAM_DESC_CHARS   cap per parameter description, 0 = full (default: 120)
+  BRIDGE_REDACT_SECRETS     redact secrets in tool results/attachments before
+                            they reach the webchat (default: on, 0 = off)
 
 ENDPOINTS:
   GET  /v1/models             OpenAI-compatible models list (Anthropic shape when an anthropic-version header is sent)
@@ -320,10 +325,94 @@ const threadStoresByPlatform = new Map(); // platform -> ThreadStore
 const TAB_WAIT_MS = envInt('BRIDGE_TAB_WAIT_MS', 10000);
 
 class BridgeError extends Error {
-  constructor(message, status = 502) {
+  constructor(message, status = 502, type = null) {
     super(message);
     this.status = status;
+    if (type) {
+      this.type = type;
+      this.errorType = type;
+      this.code = type;
+    }
   }
+}
+
+/**
+ * Gemini Enterprise answers a prompt it objects to (credentials or personal
+ * data in the input) with a plain refusal sentence instead of an error.
+ * Surface that as a proper HTTP `content_policy` error so harnesses can
+ * tell "Enterprise blocked this" apart from a reply worth using.
+ */
+function throwIfPolicyRefusal(text, platform) {
+  if (!redactModule.isPolicyRefusal(text)) return;
+  if (platform && !promptBuilder.isGeminiEnterprisePlatform(platform)) return;
+  throw new BridgeError(redactModule.POLICY_REFUSAL_MESSAGE, 400, 'content_policy');
+}
+
+const TEXT_ATTACH_EXT_RE =
+  /\.(?:txt|md|markdown|json|ya?ml|toml|ini|env|csv|tsv|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|rb|sh|bash|zsh|sql|java|c|h|cpp|hpp|rs|go|log)$/i;
+
+function isTextualAttachment(file) {
+  if (!file || typeof file !== 'object') return false;
+  const type = String(file.type || file.mime || '').toLowerCase().split(';')[0].trim();
+  if (type.startsWith('text/')) return true;
+  if (
+    type === 'application/json' ||
+    type === 'application/xml' ||
+    type === 'application/yaml' ||
+    type === 'application/x-yaml' ||
+    type === 'application/javascript' ||
+    type === 'application/ecmascript' ||
+    type === 'application/x-javascript' ||
+    type.endsWith('+json') ||
+    type.endsWith('+xml')
+  ) {
+    return true;
+  }
+  return TEXT_ATTACH_EXT_RE.test(String(file.name || file.filename || ''));
+}
+
+/**
+ * Redacts secrets inside textual attachments resolved for dispatch (their
+ * data is base64; plaintext payloads are redacted as-is). Binary files are
+ * never touched. Returns the number of secrets replaced.
+ */
+function redactResolvedTextFiles(files) {
+  if (!isRedactEnabled()) return 0;
+  let total = 0;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    if (!isTextualAttachment(file) || typeof file.data !== 'string' || !file.data) continue;
+    const compact = file.data.replace(/\s+/g, '');
+    if (/^[A-Za-z0-9+/]+={0,2}$/.test(compact) && compact.length % 4 === 0) {
+      let decoded;
+      try {
+        decoded = Buffer.from(file.data, 'base64').toString('utf8');
+      } catch {
+        continue;
+      }
+      if (decoded.includes('\0')) continue;
+      const r = redactSecrets(decoded);
+      if (r.count) {
+        // Drop the source path: dispatchPrompt re-resolves objects with a
+        // path by reading the file again, which would undo the redaction.
+        const { path: _path, filepath: _filepath, file_path: _filePath, ...rest } = file;
+        files[i] = {
+          ...rest,
+          data: Buffer.from(r.text, 'utf8').toString('base64'),
+          size: Buffer.byteLength(r.text, 'utf8')
+        };
+        total += r.count;
+      }
+    } else {
+      const r = redactSecrets(file.data);
+      if (r.count) {
+        const { path: _path, filepath: _filepath, file_path: _filePath, ...rest } = file;
+        files[i] = { ...rest, data: r.text, size: Buffer.byteLength(r.text, 'utf8') };
+        total += r.count;
+      }
+    }
+  }
+  return total;
 }
 
 function threadStoreFor(platform) {
@@ -576,8 +665,15 @@ function runQueued(fn, platform) {
   return run;
 }
 
-function sendPromptToChromeQueued(promptText, files = [], options = {}) {
-  const selection = selectTabFor({ modelId: options.modelId, platformHint: options.platform });
+async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
+  // Resolve the tab before queueing (like completeChat does) so the
+  // queue key is the platform that will actually run the prompt - never
+  // a pre-connection 'default' bucket that a later, platform-queued
+  // request for the same Enterprise tab could overtake. Two requests
+  // for the same tab therefore always take turns on the per-platform
+  // queue, however they arrive (HTTP, Anthropic, PWA, uploads, WS).
+  const selection = await waitForResolvedTab({ modelId: options.modelId, platformHint: options.platform }, TAB_WAIT_MS);
+  if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
   const key = selection.platform || options.platform || 'default';
   return runQueued(() => sendPromptToChrome(promptText, files, { ...options, platform: selection.platform || options.platform }), key);
 }
@@ -951,6 +1047,11 @@ async function completeChat(payload, options = {}) {
         : { mode: mode === 'new' ? 'new' : 'current', desiredModel };
 
     // The full transcript is also what the harness pays for, so usage is estimated from it.
+    // Secret redaction inside the prompt builder reports its count through
+    // onRedact instead of logging, so this request logs one combined line
+    // for the prompt actually sent (full or delta) plus any attached files.
+    let fullRedacted = 0;
+    let deltaRedacted = 0;
     const fullText = promptBuilder.buildFullPrompt(messages, {
       tools: offeredTools,
       toolChoice,
@@ -958,7 +1059,10 @@ async function completeChat(payload, options = {}) {
       collectFile: plan.mode === 'continue' ? null : collectFile,
       platform,
       toolStyle,
-      style: toolStyle
+      style: toolStyle,
+      onRedact: (n) => {
+        fullRedacted = n;
+      }
     });
     let promptText = fullText;
     let thread = { mode: plan.mode === 'new' ? 'new' : 'current' };
@@ -973,10 +1077,19 @@ async function completeChat(payload, options = {}) {
         systemMessages: plan.systemMessages,
         platform,
         toolStyle,
-        style: toolStyle
+        style: toolStyle,
+        onRedact: (n) => {
+          deltaRedacted = n;
+        }
       });
       thread = { mode: 'continue', url: plan.thread.url || null };
       if (!thread.url) thread = { mode: 'current' };
+    }
+
+    const redactedSecretsCount =
+      (plan.mode === 'continue' ? deltaRedacted : fullRedacted) + redactResolvedTextFiles(files);
+    if (redactedSecretsCount) {
+      console.log(`\x1b[36m[Bridge] redacted ${redactedSecretsCount} secret(s)\x1b[0m`);
     }
 
     if (resolvedDesired) logDesiredModel(resolvedDesired);
@@ -996,6 +1109,7 @@ async function completeChat(payload, options = {}) {
       desiredModel,
       suppressModelLog: true
     });
+    throwIfPolicyRefusal(result.text, platform);
     let parsed = parseToolCalls(result.text, parseTools);
     let retries = 0;
     while (parsed.problems.length && retries < TOOL_RETRIES) {
@@ -1010,6 +1124,7 @@ async function completeChat(payload, options = {}) {
         desiredModel,
         suppressModelLog: true
       });
+      throwIfPolicyRefusal(result.text, platform);
       parsed = parseToolCalls(result.text, parseTools);
     }
 
@@ -1041,6 +1156,7 @@ async function completeChat(payload, options = {}) {
       problems: parsed.problems,
       retries,
       threadMode: plan.mode,
+      redactedSecrets: redactedSecretsCount,
       sentText: promptText,
       rawText: result.text,
       usage: {
@@ -1157,9 +1273,12 @@ function readRequestBody(req) {
   });
 }
 
-function sendJsonError(res, status, message) {
+function sendJsonError(res, status, message, type) {
+  const errorType = type || (status === 503 ? 'bridge_unavailable' : 'bridge_error');
+  const error = { message, type: errorType };
+  if (type === 'content_policy') error.code = 'content_policy';
   res.writeHead(status, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ error: { message, type: status === 503 ? 'bridge_unavailable' : 'bridge_error' } }));
+  res.end(JSON.stringify({ error }));
 }
 
 async function handleChatCompletions(req, res) {
@@ -1211,11 +1330,13 @@ async function handleChatCompletions(req, res) {
     if (keepAlive) clearInterval(keepAlive);
     logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
     if (stream) {
-      res.write(`data: ${JSON.stringify({ error: { message: err.message, type: 'bridge_error', code: err.status || 502 } })}\n\n`);
+      const errType = err.type || 'bridge_error';
+      const errCode = errType === 'content_policy' ? 'content_policy' : err.status || 502;
+      res.write(`data: ${JSON.stringify({ error: { message: err.message, type: errType, code: errCode } })}\n\n`);
       res.write('data: [DONE]\n\n');
       res.end();
     } else {
-      sendJsonError(res, err.status || 500, err.message);
+      sendJsonError(res, err.status || 500, err.message, err.type);
     }
     return;
   }
@@ -1326,8 +1447,9 @@ function sendAnthropicError(res, status, type, message) {
   res.end(JSON.stringify(anthropicApi.anthropicError(type, message)));
 }
 
-/** Anthropic error mapping: 400 invalid, 503 overloaded, everything else (incl. timeouts) api_error/500. */
+/** Anthropic error mapping: content_policy passes through; 400 invalid, 503 overloaded, everything else (incl. timeouts) api_error/500. */
 function anthropicErrorFor(err) {
+  if (err && err.type === 'content_policy') return { status: err.status || 400, type: 'content_policy' };
   const status = err && err.status;
   if (status === 400) return { status: 400, type: 'invalid_request_error' };
   if (status === 503) return { status: 503, type: 'overloaded_error' };
@@ -1823,7 +1945,13 @@ function start() {
               ws.send(JSON.stringify({ type: 'RESPONSE', text: resText }));
             }
           } catch (wsErr) {
-            ws.send(JSON.stringify({ type: 'ERROR', message: wsErr.message }));
+            ws.send(
+              JSON.stringify({
+                type: 'ERROR',
+                message: wsErr.message,
+                ...(wsErr.type ? { errorType: wsErr.type, code: wsErr.type } : {})
+              })
+            );
           }
         }
       } catch (err) {

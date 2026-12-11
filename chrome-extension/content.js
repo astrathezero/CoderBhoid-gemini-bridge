@@ -214,7 +214,20 @@
           : Boolean(detail.hasAnswerData),
       text: stripEnterpriseInternalMarkers(typeof detail.text === 'string' ? detail.text : ''),
       summaryCount:
-        typeof detail.summaryCount === 'number' && Number.isFinite(detail.summaryCount) ? detail.summaryCount : null
+        typeof detail.summaryCount === 'number' && Number.isFinite(detail.summaryCount) ? detail.summaryCount : null,
+      // Identities of ALL summaries, for the pre-send snapshot: an answer
+      // whose turnId/requestId or per-element stamp was already present at
+      // submit time is the previous reply, never the new one.
+      turnIds: Array.isArray(detail.turnIds)
+        ? detail.turnIds.filter((v) => typeof v === 'string' && v).map((v) => String(v))
+        : [],
+      summaryIds: Array.isArray(detail.summaryIds)
+        ? detail.summaryIds.filter((v) => typeof v === 'string' && v).map((v) => String(v))
+        : [],
+      summaryId:
+        detail.summaryId === null || detail.summaryId === undefined || detail.summaryId === ''
+          ? null
+          : String(detail.summaryId)
     };
   }
 
@@ -2437,11 +2450,68 @@
     };
   }
 
+  // Snapshot of every answer that exists right now, taken immediately
+  // before send is clicked. monitorResponse only accepts a reply whose
+  // identity (Enterprise turnId/requestId or per-element stamp, or - on
+  // the DOM path - the response element itself) is absent from this
+  // snapshot, so an answer already on the page at submit time (the
+  // previous turn, or a lingering summary from the previous chat during
+  // an SPA new-chat switch) can never be returned as the new reply.
+  // The pre-inject baseline in handlePrompt is NOT enough for this: it is
+  // taken seconds earlier, and a thread=new switch may still be replacing
+  // the old DOM around it (blank at baseline, old summary back by the
+  // time the monitor runs).
+  async function captureAnswerSnapshot() {
+    let main = null;
+    if (typeof currentAdapter.refreshMainWorldAnswer === 'function') {
+      try {
+        main = await currentAdapter.refreshMainWorldAnswer();
+      } catch {
+        main = null;
+      }
+    }
+    let elements = [];
+    try {
+      elements = Array.from(currentAdapter.getResponseNodes() || []);
+    } catch {
+      elements = [];
+    }
+    const turnIds = new Set();
+    const summaryIds = new Set();
+    if (main) {
+      for (const id of main.turnIds || []) if (id) turnIds.add(String(id));
+      for (const id of main.summaryIds || []) if (id) summaryIds.add(String(id));
+      if (main.turnId) turnIds.add(String(main.turnId));
+      if (main.summaryId) summaryIds.add(String(main.summaryId));
+    }
+    return { main, turnIds, summaryIds, elements: new Set(elements) };
+  }
+
   async function submitPrompt(baselineText) {
     const logStatus = (msg) => {
       if (socket && socket.readyState === 1) {
         socket.send(JSON.stringify({ type: 'STATUS', log: msg, ...visibilityFields() }));
       }
+    };
+
+    // Identity snapshot of every answer on the page, captured right
+    // before the first send attempt (and returned to the caller for
+    // monitorResponse). Capturing here - after the new chat is ready,
+    // the prompt injected and the send button enabled - is what makes
+    // it authoritative: anything present at this moment is a previous
+    // reply, however the pre-inject baseline may have raced the SPA.
+    let submitSnapshot = null;
+    const takeSnapshot = async () => {
+      if (submitSnapshot) return submitSnapshot;
+      try {
+        submitSnapshot = await captureAnswerSnapshot();
+      } catch {
+        submitSnapshot = { main: null, turnIds: new Set(), summaryIds: new Set(), elements: new Set() };
+      }
+      logStatus(
+        `submitPrompt: answer snapshot turnIds=${submitSnapshot.turnIds.size} summaryIds=${submitSnapshot.summaryIds.size} elements=${submitSnapshot.elements.size}`
+      );
+      return submitSnapshot;
     };
 
     const didSubmissionStart = () => {
@@ -2479,6 +2549,7 @@
 
     const sendBtn = await waitForSendButton(12000);
     if (sendBtn) {
+      await takeSnapshot();
       if (sendBtn.getAttribute('aria-disabled') === 'true') {
         sendBtn.setAttribute('aria-disabled', 'false');
       }
@@ -2499,7 +2570,7 @@
       await bridgeSleep(1200);
       if (didSubmissionStart()) {
         logStatus('submitPrompt: started after simulateHumanClick');
-        return true;
+        return submitSnapshot;
       }
 
       // 2. Native .click() / form.requestSubmit
@@ -2511,7 +2582,7 @@
       await bridgeSleep(1000);
       if (didSubmissionStart()) {
         logStatus('submitPrompt: started after sendBtn.click()');
-        return true;
+        return submitSnapshot;
       }
 
       if (sendBtn.form && typeof sendBtn.form.requestSubmit === 'function') {
@@ -2520,7 +2591,7 @@
           await bridgeSleep(1000);
           if (didSubmissionStart()) {
             logStatus('submitPrompt: started after form.requestSubmit');
-            return true;
+            return submitSnapshot;
           }
         } catch {}
       }
@@ -2539,7 +2610,7 @@
           await bridgeSleep(1200);
           if (didSubmissionStart()) {
             logStatus('submitPrompt: started after trusted click');
-            return true;
+            return submitSnapshot;
           }
         }
       } catch (e) {
@@ -2548,6 +2619,7 @@
     }
 
     // 4. Trusted Enter key via debugger, then synthetic Enter fallback
+    await takeSnapshot();
     const input = currentAdapter.findInputBox();
     if (input) {
       input.focus();
@@ -2557,7 +2629,7 @@
       await bridgeSleep(1200);
       if (didSubmissionStart()) {
         logStatus('submitPrompt: started after trusted Enter');
-        return true;
+        return submitSnapshot;
       }
 
       logStatus('submitPrompt: trying synthetic Enter');
@@ -2570,7 +2642,7 @@
       input.dispatchEvent(
         new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true })
       );
-      return true;
+      return submitSnapshot;
     }
 
     logStatus('submitPrompt: no input found, giving up');
@@ -2591,6 +2663,14 @@
     const maxWaitMs = opts.maxWaitMs || 600000;
     const initialTurnId =
       opts.initialTurnId === null || opts.initialTurnId === undefined ? null : String(opts.initialTurnId);
+    // Pre-send identity snapshot (see captureAnswerSnapshot): every
+    // answer present when send was clicked. When present this is
+    // authoritative for "is this reply new?" - the pre-inject baseline
+    // above is only a fallback for callers without a snapshot.
+    const snapTurnIds = opts.initialTurnIds instanceof Set ? opts.initialTurnIds : null;
+    const snapSummaryIds = opts.initialSummaryIds instanceof Set ? opts.initialSummaryIds : null;
+    const snapElements = opts.initialElements instanceof Set ? opts.initialElements : null;
+    const hasAnswerSnapshot = Boolean(snapTurnIds || snapSummaryIds || snapElements);
     const settleMs = 2000;
     // Adapters with an explicit completion signal (Enterprise renders the
     // answer footer only when every part is done) finish as soon as that
@@ -2662,10 +2742,52 @@
         const mainComplete = mainAuthoritative && mainState === 'SUCCEEDED' && !mainFresh.isPartial && !mainFresh.hasError;
         const source = mainAuthoritative ? 'answer-data' : 'dom';
 
-        // A new answer is a different turnId than the baseline taken
-        // before submitting; the count/text checks stay as fallback.
+        // Is the answer now on the page provably the reply to the prompt
+        // just submitted? With the pre-send snapshot: only when its
+        // identity (Enterprise turnId/requestId, per-element stamp, or
+        // the response element itself on the DOM path) was NOT present
+        // at submit time. An identity that existed before submit is
+        // never new, whatever count/text say - counts can go down when a
+        // new chat clears the old turn and back up when it lingers or
+        // reappears, and the snapshot is taken after that switch.
+        let responseNodes = [];
+        try {
+          responseNodes = Array.from(currentAdapter.getResponseNodes() || []);
+        } catch {
+          responseNodes = [];
+        }
+        const lastElement = responseNodes.length ? responseNodes[responseNodes.length - 1] : null;
+        const mainSummaryId =
+          mainAuthoritative && mainFresh.summaryId !== null && mainFresh.summaryId !== undefined && mainFresh.summaryId !== ''
+            ? String(mainFresh.summaryId)
+            : null;
+
         let isNew;
-        if (mainTurnId !== null && initialTurnId !== null) {
+        if (mainAuthoritative && hasAnswerSnapshot) {
+          const turnSeen = mainTurnId !== null && snapTurnIds !== null && snapTurnIds.has(mainTurnId);
+          const stampSeen = mainSummaryId !== null && snapSummaryIds !== null && snapSummaryIds.has(mainSummaryId);
+          const elemSeen = Boolean(lastElement && snapElements !== null && snapElements.has(lastElement));
+          // A turnId absent from a non-empty snapshot is semantic proof
+          // of a new turn (even if the page reused the summary element).
+          const turnProvablyFresh = mainTurnId !== null && snapTurnIds !== null && snapTurnIds.size > 0 && !turnSeen;
+          if (turnProvablyFresh) {
+            isNew = true;
+          } else if (turnSeen || stampSeen || elemSeen) {
+            isNew = false;
+          } else if (mainTurnId !== null || mainSummaryId !== null || lastElement) {
+            // Fresh identity against an empty (blank-chat) snapshot, or a
+            // fresh stamp/element: not present at submit time.
+            isNew = true;
+          } else {
+            isNew = count > initialCount;
+          }
+        } else if (!mainAuthoritative && hasAnswerSnapshot && snapElements !== null) {
+          // DOM path: the response element itself is the identity. A
+          // node that already existed at submit time never counts, even
+          // if its text differs from a baseline taken before the SPA
+          // finished swapping chats.
+          isNew = lastElement ? !snapElements.has(lastElement) : false;
+        } else if (mainTurnId !== null && initialTurnId !== null) {
           isNew = mainTurnId !== initialTurnId || count > initialCount;
         } else if (mainAuthoritative) {
           // No baseline turnId (blank chat, or the main-world script only
@@ -2965,6 +3087,10 @@
       await waitFor(() => currentAdapter.findInputBox(), 20000);
       if (target.mode === 'new') {
         await sleep(800);
+        // Let the freshly loaded page finish swapping chats before the
+        // blank check: a lingering summary from the previous chat must
+        // not be mistaken for (or hidden behind) the blank state.
+        await waitStable(() => currentAdapter.getResponseCount(), 1000, 6000);
         if (!isBlankChat()) throw new Error(`Could not open a new ${platform} chat.`);
       } else if (target.mode === 'continue' && target.url) {
         if (!samePath(location.href, target.url)) throw new Error(`Could not reopen the ${platform} conversation ${target.url}`);
@@ -2981,7 +3107,12 @@
         btn.click();
         if (await waitFor(() => isBlankChat() && currentAdapter.findInputBox(), 6000)) {
           await sleep(600);
-          return 'ok';
+          // The SPA may only momentarily look blank while it swaps the
+          // old conversation out. Wait for the response count to settle
+          // and re-check blank before trusting it; the pre-send identity
+          // snapshot in submitPrompt is the final guard either way.
+          await waitStable(() => currentAdapter.getResponseCount(), 1000, 6000);
+          if (isBlankChat()) return 'ok';
         }
       }
       return navigateFor(msg, currentAdapter.newChatUrl());
@@ -3061,10 +3192,14 @@
       const hasFiles = Array.isArray(filesToAttach) && filesToAttach.length > 0;
       if (hasFiles) await attachFiles(filesToAttach);
 
-      // Baseline before submitting: on Enterprise, refresh the
-      // main-world answer first so its turnId is the reliable
-      // "previous reply" marker (the DOM count/text checks remain as
-      // fallback inside monitorResponse).
+      // Baseline before injecting: on Enterprise, refresh the main-world
+      // answer first so its turnId is the reliable "previous reply"
+      // marker. This is only the fallback now - the authoritative
+      // identity snapshot is captured in submitPrompt right before send
+      // is clicked, after any new-chat switch has settled. The baseline
+      // alone raced that switch: blank/count-0 at baseline, previous
+      // chat's SUCCEEDED answer back on the page by monitor time, and
+      // count/text then labelled the old answer "new".
       let baselineMain = null;
       if (typeof currentAdapter.refreshMainWorldAnswer === 'function') {
         try {
@@ -3087,13 +3222,17 @@
         : 300;
       await sleep(delayMs);
 
-      if (!(await submitPrompt(baselineText))) {
+      const submitSnapshot = await submitPrompt(baselineText);
+      if (!submitSnapshot) {
         throw new Error(`Could not submit the prompt on ${platform}.`);
       }
       const result = await monitorResponse(baselineText, baselineCount, {
         startTimeoutMs: msg.startTimeoutMs,
         maxWaitMs: msg.maxWaitMs,
-        initialTurnId: baselineTurnId
+        initialTurnId: baselineTurnId,
+        initialTurnIds: submitSnapshot.turnIds,
+        initialSummaryIds: submitSnapshot.summaryIds,
+        initialElements: submitSnapshot.elements
       });
       if (platform === 'Gemini Enterprise' && result && result.source) {
         sendToServer({

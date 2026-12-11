@@ -602,10 +602,17 @@ The OpenAI API is stateless: a harness resends the whole history every turn. A w
 | `BRIDGE_MAX_GENERATION_MS` | `600000` | Error out if one answer takes longer (thinking models can take minutes) |
 | `BRIDGE_TOOL_DESC_CHARS` | `500` | Cap per tool description in the prompt (`0` sends the full text) |
 | `BRIDGE_PARAM_DESC_CHARS` | `120` | Cap per parameter description in tool schemas (`0` = full) |
+| `BRIDGE_REDACT_SECRETS` | on | Redact secrets in tool results/attachments before they reach the webchat (`0` disables) |
 
 Harnesses with MCP servers can send a hundred tools; the first prompt of a conversation then runs to tens of thousands of characters. The extension writes long prompts into the input box in one DOM update (typing them with `execCommand` froze the tab for minutes), and the bridge logs the size of every prompt it sends. If a webchat refuses a prompt that long, turn off MCP servers the agent does not need in the harness, or lower `BRIDGE_TOOL_DESC_CHARS`.
 
 Failures come back as HTTP errors (`502` from the page, `503` not connected, `504` timeout), never as the previous reply. Streaming requests get their headers at once and a keepalive comment every 10 s while the webchat works.
+
+### Secret redaction
+
+Tool results (and textual attachments) can carry file contents with logins and keys in them — for example a project doc with a plaintext `"password"` — and those must never reach the webchat: Gemini Enterprise refuses the whole prompt with a security-policy violation. Before a prompt is sent, the bridge therefore replaces secret values in tool results and attached text files with `[REDACTED]`, keeping the key and structure. Covered: JSON/`KEY=value`/YAML pairs for sensitive keys (`password`, `secret`, `token`, `api_key`, `authorization`, `cookie`, `session`, …), `Bearer` tokens, JWTs, PEM private keys, and the usual AWS/Google/GitHub/OpenAI/Slack/Telegram token shapes, plus passwords in `https://user:pass@host` URLs. Placeholders such as `<token>` or `${VAR}` are left alone. Each request that redacted something logs `[Bridge] redacted N secret(s)`; set `BRIDGE_REDACT_SECRETS=0` to turn redaction off.
+
+If Gemini Enterprise still answers with its security-policy refusal (remaining credentials or personal data in the prompt), the bridge does not return that text as a reply: both APIs answer with an HTTP `400` error of type `content_policy` explaining that the prompt was blocked by the Gemini Enterprise security policy, likely because tool output contained credentials or personal data.
 
 ---
 

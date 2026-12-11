@@ -540,7 +540,18 @@ function createContentHarness({
   mainWorldScenario = null,
   mainWorldTransitionMs = 1500,
   modelNames = null,
-  directModelClickWorks = true
+  directModelClickWorks = true,
+  // Stale-answer regression setup: a previous SUCCEEDED turn already on
+  // the page before the prompt under test is sent.
+  preExistingAnswer = null,
+  // Fake New-chat button that clears the previous turn (SPA-style, no
+  // reload) and, with reattachPreExistingOnInject, puts it back when the
+  // prompt is injected - i.e. after the pre-inject baseline was taken.
+  withNewChatButton = false,
+  reattachPreExistingOnInject = false,
+  // Delay before the submitted prompt's turn renders, so the monitor
+  // runs while only the previous answer is on the page.
+  newTurnDelayMs = 0
 } = {}) {
   const { doc, body, Element, triggerDocumentEvent } = createEnterpriseDomHarness();
   const mutationObservers = [];
@@ -929,7 +940,11 @@ function createContentHarness({
       submittedPrompt = editor.textContent;
       eventOrder.push({ type: 'submit', text: submittedPrompt });
       editor.textContent = '';
-      renderTurn(submittedPrompt);
+      if (newTurnDelayMs > 0) {
+        multipartTimers.push(setTimeout(() => renderTurn(submittedPrompt), newTurnDelayMs));
+      } else {
+        renderTurn(submittedPrompt);
+      }
     });
 
     const modelSelector = new Element('ucs-model-selector');
@@ -1009,6 +1024,49 @@ function createContentHarness({
     const notFound = new Element('div');
     notFound.textContent = '404 Nothing here';
     appShadow.appendChild(notFound);
+  }
+
+  // Previous turn already on the page (a finished, SUCCEEDED answer),
+  // as after an earlier request filled this same tab.
+  let preTurnEl = null;
+  if (withInput && preExistingAnswer) {
+    const turn = new Element('div', { class: 'turn' });
+    turn.appendChild(buildQuestionBlock('previous prompt'));
+    const summaryHost = new Element('ucs-summary');
+    const sShadow = summaryHost.attachShadow();
+    sShadow.appendChild(buildResponsePart({ paragraph: preExistingAnswer.text }));
+    if (withMainWorld) {
+      summaryHost.currentTurnId = preExistingAnswer.turnId;
+      summaryHost.answer = {
+        state: 'SUCCEEDED',
+        isPartial: false,
+        hasError: false,
+        segments: [{ text: preExistingAnswer.text }],
+        requestId: preExistingAnswer.turnId,
+        name: 'sessions/mock'
+      };
+    } else {
+      const footer = new Element('ucs-answer-footer');
+      footer.textContent = 'FOOTER_MARKER';
+      sShadow.appendChild(footer);
+    }
+    turn.appendChild(summaryHost);
+    convShadow.appendChild(turn);
+    preTurnEl = turn;
+    if (reattachPreExistingOnInject && editor) {
+      editor.addEventListener('input', () => {
+        if (preTurnEl && !convShadow.childNodes.includes(preTurnEl)) convShadow.appendChild(preTurnEl);
+      });
+    }
+  }
+
+  if (withInput && withNewChatButton && preTurnEl) {
+    const newChatBtn = new Element('button', { 'aria-label': 'New chat' });
+    newChatBtn.addEventListener('click', () => {
+      convShadow.childNodes = convShadow.childNodes.filter((c) => c !== preTurnEl);
+      locationObj.pathname = locationObj.pathname.replace(/\/r\/session\/[^/]+$/, '');
+    });
+    appShadow.appendChild(newChatBtn);
   }
 
   const sentOverWs = [];
@@ -1595,6 +1653,28 @@ test('enterprise-main.js answers getLatestAnswer from the last ucs-summary and i
   assert.equal(detail.hasAnswerData, true);
   assert.equal(detail.summaryCount, 2);
   assert.equal(detail.text, 'First part\n\n```tool_call\n{"name":"run_shell","arguments":{"command":"ls"}}\n```');
+  // Every summary's identity is listed, in order, so the content script
+  // can snapshot the pre-send answers and refuse them as "new" later.
+  // (join-compare: payload arrays come from the vm realm, so
+  // deepStrictEqual would fail on prototypes despite equal contents)
+  assert.equal(detail.turnIds.join('|'), 'turn-old|turn-new');
+  assert.equal(detail.summaryIds.length, 2);
+  assert.equal(typeof detail.summaryIds[0], 'string');
+  assert.equal(typeof detail.summaryIds[1], 'string');
+  assert.notEqual(detail.summaryIds[0], detail.summaryIds[1], 'each summary element has its own stamp');
+  assert.equal(detail.summaryId, detail.summaryIds[1], 'summaryId is the last summary stamp');
+
+  // Stamps are stable per element across calls (same node, same stamp),
+  // which is what lets a pre-send snapshot recognise the old answer.
+  win.dispatchEvent(
+    new FakeCustomEvent('gemini-bridge:enterprise-main:getLatestAnswer', {
+      detail: { channelId, requestId: 'good-again', action: 'getLatestAnswer' }
+    })
+  );
+  const again = responseEvents().find((e) => e.detail.requestId === 'good-again');
+  assert.ok(again);
+  assert.equal(again.detail.summaryIds.join('|'), detail.summaryIds.join('|'));
+  assert.equal(again.detail.turnIds.join('|'), detail.turnIds.join('|'));
 
   // A probe re-announces the same channel (first-contact handshake for a
   // content script that loaded after the main-world one).
@@ -2087,5 +2167,128 @@ test('content.js loosely matches flash/pro variants to the versioned menu items'
     } finally {
       h.cleanup();
     }
+  }
+});
+
+/* ---------- Stale-answer regression (crossed replies) ---------- */
+
+const OLD_TITLE_TEXT = 'การทำงานของ script บน server';
+
+test('content.js never returns the previous SUCCEEDED answer as the new reply (same chat, answer-data)', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'truncated-success',
+    withFooter: false,
+    mainWorldTransitionMs: 1500,
+    // The previous request's finished answer is still on the page, and
+    // the new turn only renders 1.2s after submit: the monitor runs
+    // for a while with nothing but the old SUCCEEDED answer present.
+    preExistingAnswer: { text: OLD_TITLE_TEXT, turnId: 'turn-old-title' },
+    newTurnDelayMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-stale-current', text: 'Do the real task', safeMode: false, thread: { mode: 'current' } })
+    });
+    let responseAt = null;
+    const sawResponse = await waitFor(() => {
+      const found = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+      if (found) {
+        responseAt = Date.now();
+        return true;
+      }
+      return false;
+    }, 15000);
+    assert.ok(sawResponse, 'RESPONSE should arrive once the new answer succeeds');
+    await promptPromise;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.id, 'p-stale-current');
+    assert.equal(response.text, EXPECTED_MAIN_WORLD_REPLY, 'must return the new answer, not the previous one');
+    assert.notEqual(response.text, OLD_TITLE_TEXT);
+    assert.ok(h.mainWorldTransitionedAt() !== null, 'new answer flipped partial -> SUCCEEDED');
+    assert.ok(responseAt >= h.mainWorldTransitionedAt() - 100, 'must not finish on the old SUCCEEDED answer before the new one succeeds');
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js thread=new: a lingering previous-chat summary reappearing after the baseline is never returned (answer-data)', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'truncated-success',
+    withFooter: false,
+    mainWorldTransitionMs: 1500,
+    preExistingAnswer: { text: OLD_TITLE_TEXT, turnId: 'turn-old-title' },
+    withNewChatButton: true,
+    // The new-chat click clears the old turn; the SPA puts it back when
+    // the prompt is injected, i.e. AFTER the pre-inject baseline was
+    // taken (blank chat, no turnId, count 0). Only the snapshot taken
+    // right before send can tell this old answer from a new one.
+    reattachPreExistingOnInject: true,
+    newTurnDelayMs: 1800
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-stale-new', text: 'Do the real task', safeMode: false, thread: { mode: 'new' } })
+    });
+    let responseAt = null;
+    const sawResponse = await waitFor(() => {
+      const found = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+      if (found) {
+        responseAt = Date.now();
+        return true;
+      }
+      return false;
+    }, 20000);
+    assert.ok(sawResponse, 'RESPONSE should arrive once the new answer succeeds');
+    await promptPromise;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.id, 'p-stale-new');
+    assert.equal(response.text, EXPECTED_MAIN_WORLD_REPLY, 'thread=new must not return the lingering previous-chat answer');
+    assert.notEqual(response.text, OLD_TITLE_TEXT);
+    assert.ok(h.mainWorldTransitionedAt() !== null, 'new answer flipped partial -> SUCCEEDED');
+    assert.ok(responseAt >= h.mainWorldTransitionedAt() - 100, 'must not finish on the lingering answer before the new one succeeds');
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js thread=new: a lingering previous-chat summary reappearing after the baseline is never returned (DOM path)', async () => {
+  const h = createContentHarness({
+    // No main-world script: the DOM/count/text path must also refuse
+    // the reappeared previous answer (its element existed at send time).
+    preExistingAnswer: { text: OLD_TITLE_TEXT, turnId: 'turn-old-title' },
+    withNewChatButton: true,
+    reattachPreExistingOnInject: true,
+    newTurnDelayMs: 3500
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-stale-dom', text: 'Do the real task', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawResponse = await waitFor(() => h.sentOverWs.some((m) => m.type === 'RESPONSE'), 20000);
+    assert.ok(sawResponse, 'RESPONSE should arrive once the new DOM answer renders');
+    await promptPromise;
+
+    const response = h.sentOverWs.find((m) => m.type === 'RESPONSE');
+    assert.equal(response.id, 'p-stale-dom');
+    assert.equal(response.text, EXPECTED_ENTERPRISE_REPLY, 'DOM path must return the new answer, not the lingering one');
+    assert.notEqual(response.text, OLD_TITLE_TEXT);
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=dom/);
+  } finally {
+    h.cleanup();
   }
 });

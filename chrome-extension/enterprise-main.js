@@ -19,7 +19,11 @@
  *   response 'gemini-bridge:enterprise-main:latestAnswer'
  *            detail: { channelId, requestId, found, turnId, state,
  *                      isPartial, hasError, hasAnswerData, text,
- *                      summaryCount }
+ *                      summaryCount, turnIds, summaryIds, summaryId }
+ *            turnIds/summaryIds list every summary's identity in
+ *            document order (semantic turn/request id, and a stable
+ *            per-element stamp), so the content script can tell an
+ *            answer that already existed before submit from a new one.
  *
  * The channel id is generated here, per page load, and handed over on
  * first contact (the probe / ready handshake, which also covers either
@@ -58,6 +62,32 @@
   }
 
   const channelId = generateChannelId();
+
+  // Stable per-element stamps for ucs-summary nodes. WeakMap-keyed, so a
+  // stamp survives exactly as long as its element does: the same summary
+  // node keeps its stamp across calls, while a summary node created later
+  // (a genuinely new turn, even at the same document index) gets a fresh
+  // one. The content script snapshots these stamps right before send and
+  // refuses any answer whose stamp/turnId was already present then.
+  const summaryStamps = typeof WeakMap === 'function' ? new WeakMap() : null;
+  let summaryStampSeq = 0;
+  function stampForSummary(el) {
+    try {
+      const next = () => `sum-${channelId}-${++summaryStampSeq}`;
+      if (summaryStamps) {
+        let stamp = summaryStamps.get(el);
+        if (!stamp) {
+          stamp = next();
+          summaryStamps.set(el, stamp);
+        }
+        return stamp;
+      }
+      if (!el.__geminiBridgeSummaryStamp) el.__geminiBridgeSummaryStamp = next();
+      return el.__geminiBridgeSummaryStamp;
+    } catch {
+      return null;
+    }
+  }
 
   function dispatchEvent(type, detail) {
     try {
@@ -251,6 +281,20 @@
     return null;
   }
 
+  function summaryTurnId(el) {
+    try {
+      const current = stringOrNull(el.currentTurnId);
+      if (current !== null) return current;
+    } catch {}
+    try {
+      const answer = el.answer;
+      if (answer && typeof answer === 'object') {
+        return stringOrNull(answer.turnId) || stringOrNull(answer.requestId) || stringOrNull(answer.id);
+      }
+    } catch {}
+    return null;
+  }
+
   function getLatestAnswer() {
     const empty = {
       found: false,
@@ -260,7 +304,10 @@
       hasError: false,
       hasAnswerData: false,
       text: '',
-      summaryCount: 0
+      summaryCount: 0,
+      turnIds: [],
+      summaryIds: [],
+      summaryId: null
     };
     try {
       const summaries = queryAllDeep('ucs-summary').filter((el) => !isInQuestionBlock(el));
@@ -290,6 +337,9 @@
       }
       text = stripEnterpriseInternalMarkers(text);
 
+      const turnIds = summaries.map((el) => summaryTurnId(el));
+      const summaryIds = summaries.map((el) => stampForSummary(el));
+
       return {
         found: true,
         turnId,
@@ -298,7 +348,10 @@
         hasError: hasAnswerData ? Boolean(answer.hasError) : false,
         hasAnswerData,
         text: typeof text === 'string' ? text : '',
-        summaryCount: summaries.length
+        summaryCount: summaries.length,
+        turnIds,
+        summaryIds,
+        summaryId: summaryIds.length ? summaryIds[summaryIds.length - 1] : null
       };
     } catch {
       return empty;
@@ -328,7 +381,10 @@
           hasError: false,
           hasAnswerData: false,
           text: '',
-          summaryCount: 0
+          summaryCount: 0,
+          turnIds: [],
+          summaryIds: [],
+          summaryId: null
         };
       }
       dispatchEvent(RESPONSE_EVENT, {
@@ -341,7 +397,10 @@
         hasError: Boolean(payload.hasError),
         hasAnswerData: Boolean(payload.hasAnswerData),
         text: typeof payload.text === 'string' ? payload.text : '',
-        summaryCount: typeof payload.summaryCount === 'number' ? payload.summaryCount : 0
+        summaryCount: typeof payload.summaryCount === 'number' ? payload.summaryCount : 0,
+        turnIds: Array.isArray(payload.turnIds) ? payload.turnIds : [],
+        summaryIds: Array.isArray(payload.summaryIds) ? payload.summaryIds : [],
+        summaryId: payload.summaryId === undefined ? null : payload.summaryId
       });
     } catch {}
   }

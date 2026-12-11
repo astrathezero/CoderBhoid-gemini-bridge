@@ -1,0 +1,608 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const WebSocket = require('ws');
+const { redactSecrets } = require('../lib/redact');
+const { buildFullPrompt, buildDeltaPrompt } = require('../lib/prompt');
+const anthropic = require('../lib/anthropic');
+
+const ROOT = path.join(__dirname, '..');
+
+/* ---------------- redactSecrets: key/value pairs ---------------- */
+
+test('redacts JSON string values for sensitive keys, keeping key and structure', () => {
+  const input = '{"username":"bob","password":"hunter2-secret"}';
+  const { text, count } = redactSecrets(input);
+  assert.equal(count, 1);
+  assert.equal(text, '{"username":"bob","password":"[REDACTED]"}');
+});
+
+test('redacts every sensitive key name, case-insensitively', () => {
+  const keys = [
+    'password',
+    'passwd',
+    'pwd',
+    'secret',
+    'token',
+    'api_key',
+    'apikey',
+    'access_key',
+    'client_secret',
+    'private_key',
+    'authorization',
+    'bearer',
+    'cookie',
+    'session'
+  ];
+  for (const key of keys) {
+    const secret = `value-for-${key}`;
+    const { text, count } = redactSecrets(`{"${key}":"${secret}"}`);
+    assert.equal(count, 1, key);
+    assert.ok(!text.includes(secret), key);
+    assert.ok(text.includes(`"${key}":"[REDACTED]"`), `${key}: ${text}`);
+  }
+  const mixed = redactSecrets('PaSsWoRd: hunter2-secret');
+  assert.equal(mixed.count, 1);
+  assert.ok(!mixed.text.includes('hunter2-secret'));
+  assert.match(mixed.text, /^PaSsWoRd: \[REDACTED\]$/);
+});
+
+test('redacts env lines (KEY=value, export, quoted)', () => {
+  assert.deepEqual(redactSecrets('API_KEY=envsecret123'), { text: 'API_KEY=[REDACTED]', count: 1 });
+  assert.deepEqual(redactSecrets('export CLIENT_SECRET=shh-secret-value'), {
+    text: 'export CLIENT_SECRET=[REDACTED]',
+    count: 1
+  });
+  assert.deepEqual(redactSecrets('PASSWORD="quoted-secret-1"'), { text: 'PASSWORD="[REDACTED]"', count: 1 });
+});
+
+test('redacts YAML key: value pairs, quoted and unquoted (multi-word values go whole)', () => {
+  assert.deepEqual(redactSecrets('password: yaml-secret-1'), { text: 'password: [REDACTED]', count: 1 });
+  assert.deepEqual(redactSecrets('  token: "yaml-secret-2"'), { text: '  token: "[REDACTED]"', count: 1 });
+  assert.deepEqual(redactSecrets('secret: my secret phrase'), { text: 'secret: [REDACTED]', count: 1 });
+  assert.deepEqual(redactSecrets('- password: dash-secret-1'), { text: '- password: [REDACTED]', count: 1 });
+});
+
+/* ---------------- redactSecrets: standalone token shapes ---------------- */
+
+test('redacts Bearer tokens with a real-looking token', () => {
+  assert.deepEqual(redactSecrets('Authorization: Bearer abcdef1234567890token'), {
+    text: 'Authorization: Bearer [REDACTED]',
+    count: 1
+  });
+  assert.deepEqual(redactSecrets('seen Bearer abcdef1234567890token here'), {
+    text: 'seen Bearer [REDACTED] here',
+    count: 1
+  });
+});
+
+test('redacts JWTs', () => {
+  const jwt =
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  const { text, count } = redactSecrets(`auth ${jwt} end`);
+  assert.equal(count, 1);
+  assert.ok(!text.includes(jwt));
+  assert.equal(text, 'auth [REDACTED] end');
+});
+
+test('redacts PEM private key blocks as one replacement', () => {
+  const pem =
+    'before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END RSA PRIVATE KEY-----\nafter';
+  const { text, count } = redactSecrets(pem);
+  assert.equal(count, 1);
+  assert.equal(text, 'before\n[REDACTED]\nafter');
+});
+
+test('redacts cloud and provider API keys wherever they appear', () => {
+  const tokens = [
+    'AKIAIOSFODNN7EXAMPLE', // AWS access key
+    'AIzaSyD1234567890abcdefghijklmnopqrstu', // Google API key
+    'ghp_1234567890abcdefghij1234567890abcd', // GitHub classic PAT
+    'gho_1234567890abcdefghij1234567890abcd', // GitHub OAuth token
+    'github_pat_11ABCDEFG0aBcDeFgHiJkL_mNoPqRsTuVwXyZ0123456789', // GitHub fine-grained PAT
+    'sk-1234567890abcdefghijklmnopqr', // OpenAI-style
+    'sk-ant-api03-1234567890abcdefghijklmnop', // Anthropic-style
+    'xoxb-1234567890abcdefghij', // Slack bot token
+    'xoxp-123-456-789-abcdef0123456789abcdef', // Slack user token
+    `123456789:${'A'.repeat(35)}` // Telegram bot token
+  ];
+  for (const token of tokens) {
+    const { text, count } = redactSecrets(`leaked ${token} end`);
+    assert.equal(count, 1, token);
+    assert.ok(!text.includes(token), token);
+    assert.equal(text, 'leaked [REDACTED] end', token);
+  }
+});
+
+test('redacts a Telegram bot token glued to `bot` in an API URL', () => {
+  const token = `123456789:${'A'.repeat(35)}`;
+  const { text, count } = redactSecrets(`https://api.telegram.org/bot${token}/sendMessage`);
+  assert.equal(count, 1);
+  assert.ok(!text.includes(token));
+  assert.equal(text, 'https://api.telegram.org/bot[REDACTED]/sendMessage');
+});
+
+test('redacts password in scheme://user:pass@host URLs, keeping scheme and user', () => {
+  const { text, count } = redactSecrets('see https://alice:s3cret-pass@example.com/path end');
+  assert.equal(count, 1);
+  assert.equal(text, 'see https://alice:[REDACTED]@example.com/path end');
+});
+
+test('counts each replacement in combined text', () => {
+  const input = '{"password":"hunter2-secret"} Bearer abcdef1234567890token AKIAIOSFODNN7EXAMPLE';
+  const { text, count } = redactSecrets(input);
+  assert.equal(count, 3);
+  assert.ok(!/hunter2-secret|abcdef1234567890token|AKIAIOSFODNN7EXAMPLE/.test(text));
+});
+
+/* ---------------- redactSecrets: placeholders stay untouched ---------------- */
+
+test('placeholders and empty values are left untouched', () => {
+  const cases = [
+    'password: <password>',
+    '"token": "<bot_token>"',
+    'API_KEY=${API_KEY}',
+    'token: ${TOKEN}',
+    'secret: ...',
+    'password:',
+    'Bearer <token>',
+    'Authorization: Bearer <token>',
+    '"api_key": ""',
+    'password: ${PASSWORD:-changeme}',
+    'value is ${API_KEY:-fallback} and token=${TOKEN}'
+  ];
+  for (const input of cases) {
+    assert.deepEqual(redactSecrets(input), { text: input, count: 0 }, input);
+  }
+});
+
+test('non-sensitive keys and ordinary text are left alone', () => {
+  const input = '{"username":"bob","path":"notes.txt","note":"hello world"}';
+  assert.deepEqual(redactSecrets(input), { text: input, count: 0 });
+});
+
+/* ---------------- prompt builder integration ---------------- */
+
+const TOOLS = [
+  {
+    type: 'function',
+    function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }
+  }
+];
+const sys = { role: 'system', content: 'You are an agent.' };
+const user = { role: 'user', content: 'What is in notes.txt?' };
+const call = { id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"notes.txt"}' } };
+const assistant = { role: 'assistant', content: null, tool_calls: [call] };
+const secretToolResult = {
+  role: 'tool',
+  tool_call_id: 'call_1',
+  content: '{"username":"bob","password":"hunter2-secret"}\nhello from notes'
+};
+
+test('full prompt redacts OpenAI tool results but not the user turn', () => {
+  const text = buildFullPrompt([sys, user, assistant, secretToolResult], { tools: TOOLS });
+  assert.ok(!text.includes('hunter2-secret'));
+  assert.match(text, /"password":"\[REDACTED\]"/);
+  assert.ok(text.includes('hello from notes'));
+  assert.match(text, /\[User\]:\nWhat is in notes\.txt\?/);
+});
+
+test('delta prompt redacts the new OpenAI tool result', () => {
+  const text = buildDeltaPrompt([secretToolResult], {
+    tools: TOOLS,
+    allMessages: [sys, user, assistant, secretToolResult]
+  });
+  assert.ok(!text.includes('hunter2-secret'));
+  assert.match(text, /\[Tool Result: read_file \(call_1\)\]:\n\{"username":"bob","password":"\[REDACTED\]"\}/);
+});
+
+test('anthropic tool_result blocks are redacted in full and delta prompts', () => {
+  const { payload } = anthropic.translateRequest({
+    model: 'gemini-enterprise',
+    system: 'You are an agent.',
+    messages: [
+      { role: 'user', content: 'read it' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_1', name: 'read_file', input: { path: 'notes.txt' } }]
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_1',
+            content: 'password: anthropic-secret-value\nhello from notes'
+          }
+        ]
+      }
+    ],
+    tools: [
+      {
+        name: 'read_file',
+        description: 'Read a file.',
+        input_schema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+      }
+    ]
+  });
+
+  const full = buildFullPrompt(payload.messages, { tools: payload.tools, platform: 'Gemini Enterprise' });
+  assert.ok(!full.includes('anthropic-secret-value'));
+  assert.match(full, /\[Script output: read_file \(toolu_1\)\]:\npassword: \[REDACTED\]/);
+
+  const toolMsg = payload.messages.find((m) => m.role === 'tool');
+  const delta = buildDeltaPrompt([toolMsg], {
+    tools: payload.tools,
+    allMessages: payload.messages,
+    platform: 'Gemini Enterprise'
+  });
+  assert.ok(!delta.includes('anthropic-secret-value'));
+  assert.match(delta, /password: \[REDACTED\]/);
+});
+
+test('attached file content handed to collectFile is redacted (plaintext and base64)', () => {
+  const captured = [];
+  const filePart = {
+    type: 'file',
+    file: { name: 'notes.txt', type: 'text/plain', data: 'password: file-secret-value\nhello file' }
+  };
+  buildFullPrompt([{ role: 'user', content: [{ type: 'text', text: 'look at this' }, filePart] }], {
+    tools: TOOLS,
+    collectFile: (f) => captured.push(f)
+  });
+  assert.equal(captured.length, 1);
+  assert.ok(!String(captured[0].data).includes('file-secret-value'));
+  assert.ok(String(captured[0].data).includes('[REDACTED]'));
+  // The caller's object is not mutated.
+  assert.ok(filePart.file.data.includes('file-secret-value'));
+
+  const b64Captured = [];
+  const b64Part = {
+    type: 'file',
+    file: {
+      name: 'notes.txt',
+      type: 'text/plain',
+      data: Buffer.from('API_KEY=b64-secret-value\nhello', 'utf8').toString('base64')
+    }
+  };
+  buildFullPrompt([{ role: 'user', content: [b64Part] }], {
+    tools: TOOLS,
+    collectFile: (f) => b64Captured.push(f)
+  });
+  assert.equal(b64Captured.length, 1);
+  const decoded = Buffer.from(b64Captured[0].data, 'base64').toString('utf8');
+  assert.ok(!decoded.includes('b64-secret-value'));
+  assert.ok(decoded.includes('API_KEY=[REDACTED]'));
+});
+
+test('BRIDGE_REDACT_SECRETS=0 disables redaction in the prompt builder', () => {
+  const prev = process.env.BRIDGE_REDACT_SECRETS;
+  process.env.BRIDGE_REDACT_SECRETS = '0';
+  try {
+    const text = buildFullPrompt([sys, user, assistant, secretToolResult], { tools: TOOLS });
+    assert.ok(text.includes('hunter2-secret'));
+    assert.ok(!text.includes('[REDACTED]'));
+  } finally {
+    if (prev === undefined) delete process.env.BRIDGE_REDACT_SECRETS;
+    else process.env.BRIDGE_REDACT_SECRETS = prev;
+  }
+});
+
+/* ---------------- bridge subprocess integration (both API paths) ---------------- */
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer();
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+    server.on('error', reject);
+  });
+}
+
+async function startBridge(extraEnv = {}) {
+  const env = { ...process.env, BRIDGE_TAB_WAIT_MS: '800', ...extraEnv };
+  delete env.BRIDGE_DEFAULT_PLATFORM;
+  delete env.BRIDGE_REDACT_SECRETS;
+  if (extraEnv.BRIDGE_REDACT_SECRETS) env.BRIDGE_REDACT_SECRETS = extraEnv.BRIDGE_REDACT_SECRETS;
+  let lastOutput = '';
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const port = await freePort();
+    const child = spawn(process.execPath, ['cli.js', '-p', String(port)], {
+      cwd: ROOT,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    let output = '';
+    child.stdout.on('data', (d) => {
+      output += d;
+    });
+    child.stderr.on('data', (d) => {
+      output += d;
+    });
+    const base = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 10000;
+    for (;;) {
+      if (child.exitCode !== null) break;
+      try {
+        const res = await fetch(`${base}/api/status`);
+        if (res.ok && child.exitCode === null) return { child, port, base, output: () => output };
+      } catch {}
+      if (Date.now() > deadline) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    lastOutput = output;
+    if (child.exitCode === null) child.kill('SIGKILL');
+    await Promise.race([new Promise((r) => child.once('exit', r)), new Promise((r) => setTimeout(r, 1000))]);
+  }
+  throw new Error(`bridge did not start.\n${lastOutput}`);
+}
+
+async function stopBridge(bridge) {
+  const { child } = bridge;
+  if (child.exitCode !== null) return;
+  child.kill('SIGTERM');
+  await Promise.race([
+    new Promise((r) => child.once('exit', r)),
+    new Promise((r) => setTimeout(r, 3000)).then(() => child.kill('SIGKILL'))
+  ]);
+}
+
+async function getStatus(base) {
+  const res = await fetch(`${base}/api/status`);
+  assert.equal(res.ok, true);
+  return res.json();
+}
+
+async function waitFor(base, predicate, label) {
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    let ok = false;
+    try {
+      ok = await predicate();
+    } catch {}
+    if (ok) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+function connectTab(port, { platform, model, url }) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const prompts = [];
+    let replyText = `reply from ${platform}`;
+    ws.on('message', (data) => {
+      let msg;
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (msg.type !== 'PROMPT') return;
+      prompts.push(msg);
+      ws.send(JSON.stringify({ type: 'RESPONSE', id: msg.id, text: replyText, url }));
+    });
+    ws.on('error', () => {});
+    ws.on('open', () => {
+      ws.send(
+        JSON.stringify({
+          type: 'HELLO',
+          platform,
+          model,
+          url,
+          ready: true,
+          focused: true,
+          capabilities: ['threads', 'prompt-ids'],
+          version: 'test',
+          signedIn: true,
+          account: 'te***@example.com'
+        })
+      );
+      setTimeout(() => resolve({ ws, prompts, setReply: (text) => (replyText = text) }), 100);
+    });
+    ws.on('error', reject);
+  });
+}
+
+async function postJson(base, pathname, body, headers = {}) {
+  const res = await fetch(`${base}${pathname}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body)
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return { status: res.status, json, text };
+}
+
+const POLICY_REFUSAL_REPLY = 'Gemini Enterprise cannot reply as the input prompt is a security policy violation.';
+
+test('both API paths redact tool results, and a policy refusal becomes a content_policy error', { timeout: 90000 }, async (t) => {
+  const bridge = await startBridge();
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectTab(port, {
+    platform: 'Gemini Enterprise',
+    model: 'Gemini Enterprise (Auto)',
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s9'
+  });
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'enterprise tab connected');
+
+  // OpenAI path: secret in a tool result never reaches the webchat prompt.
+  tab.setReply('done');
+  let r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [
+      { role: 'user', content: 'read notes.txt' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"notes.txt"}' } }]
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: '{"password":"hunter2-secret"}\nhello from notes' }
+    ],
+    tools: TOOLS
+  });
+  assert.equal(r.status, 200, r.text);
+  let prompt = tab.prompts[tab.prompts.length - 1];
+  assert.ok(!prompt.text.includes('hunter2-secret'), prompt.text);
+  assert.match(prompt.text, /"password":"\[REDACTED\]"/);
+  assert.ok(prompt.text.includes('hello from notes'));
+  await waitFor(base, async () => bridge.output().includes('[Bridge] redacted 1 secret(s)'), 'redaction logged');
+
+  // Anthropic path: secret inside a tool_result block is redacted too.
+  tab.setReply('anthropic done');
+  r = await postJson(
+    base,
+    '/v1/messages',
+    {
+      model: 'gemini-enterprise',
+      max_tokens: 512,
+      messages: [
+        { role: 'user', content: 'read notes.txt please' },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_9', name: 'read_file', input: { path: 'notes.txt' } }]
+        },
+        {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'toolu_9', content: 'password: anthropic-secret-value\nhello' }]
+        }
+      ],
+      tools: [
+        {
+          name: 'read_file',
+          description: 'Read a file.',
+          input_schema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+        }
+      ]
+    },
+    { 'x-api-key': 'anything', 'anthropic-version': '2023-06-01' }
+  );
+  assert.equal(r.status, 200, r.text);
+  prompt = tab.prompts[tab.prompts.length - 1];
+  assert.ok(!prompt.text.includes('anthropic-secret-value'), prompt.text);
+  assert.match(prompt.text, /password: \[REDACTED\]/);
+
+  // Attached text file: content sent with the prompt is redacted as well.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-redact-'));
+  t.after(() => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  });
+  const filePath = path.join(dir, 'notes.txt');
+  fs.writeFileSync(filePath, 'API_KEY=file-secret-value-12345\nhello file');
+  tab.setReply('file done');
+  r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [{ role: 'user', content: 'summarize the attachment' }],
+    files: [filePath]
+  });
+  assert.equal(r.status, 200, r.text);
+  prompt = tab.prompts[tab.prompts.length - 1];
+  assert.ok(Array.isArray(prompt.files) && prompt.files.length >= 1, JSON.stringify(prompt.files));
+  const sentText = Buffer.from(prompt.files[0].data, 'base64').toString('utf8');
+  assert.ok(!sentText.includes('file-secret-value-12345'), sentText);
+  assert.ok(sentText.includes('API_KEY=[REDACTED]'), sentText);
+  assert.ok(sentText.includes('hello file'), sentText);
+
+  // Policy refusal, OpenAI non-streaming: HTTP error, type content_policy.
+  tab.setReply(POLICY_REFUSAL_REPLY);
+  r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [{ role: 'user', content: 'anything at all' }]
+  });
+  assert.equal(r.status, 400, r.text);
+  assert.ok(r.json && r.json.error, r.text);
+  assert.equal(r.json.error.type, 'content_policy');
+  assert.match(r.json.error.message, /blocked by the Gemini Enterprise security policy/);
+  assert.match(r.json.error.message, /credentials or personal data/);
+  assert.ok(!r.json.choices, 'refusal must not come back as an assistant message');
+
+  // Policy refusal, Anthropic non-streaming: Anthropic error shape.
+  r = await postJson(
+    base,
+    '/v1/messages',
+    {
+      model: 'gemini-enterprise',
+      max_tokens: 512,
+      messages: [{ role: 'user', content: 'anything at all' }]
+    },
+    { 'x-api-key': 'anything', 'anthropic-version': '2023-06-01' }
+  );
+  assert.equal(r.status, 400, r.text);
+  assert.equal(r.json.type, 'error');
+  assert.equal(r.json.error.type, 'content_policy');
+  assert.match(r.json.error.message, /blocked by the Gemini Enterprise security policy/);
+  assert.match(r.json.error.message, /credentials or personal data/);
+
+  // Policy refusal, OpenAI streaming: SSE error entry carries the type.
+  const streamRes = await fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-enterprise', stream: true, messages: [{ role: 'user', content: 'anything' }] })
+  });
+  const streamBody = await streamRes.text();
+  assert.match(streamBody, /"type":"content_policy"/);
+  assert.match(streamBody, /blocked by the Gemini Enterprise security policy/);
+
+  // Policy refusal, Anthropic streaming: SSE error event carries the type.
+  const aStreamRes = await fetch(`${base}/v1/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': 'anything', 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({
+      model: 'gemini-enterprise',
+      max_tokens: 512,
+      stream: true,
+      messages: [{ role: 'user', content: 'anything' }]
+    })
+  });
+  const aStreamBody = await aStreamRes.text();
+  assert.match(aStreamBody, /event: error/);
+  assert.match(aStreamBody, /"type":"content_policy"/);
+  assert.match(aStreamBody, /credentials or personal data/);
+});
+
+test('BRIDGE_REDACT_SECRETS=0 leaves tool results untouched end to end', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_REDACT_SECRETS: '0' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectTab(port, {
+    platform: 'Gemini Enterprise',
+    model: 'Gemini Enterprise (Auto)',
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s9'
+  });
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'enterprise tab connected');
+
+  tab.setReply('done');
+  const r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [
+      { role: 'user', content: 'read notes.txt' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"notes.txt"}' } }]
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: '{"password":"hunter2-secret"}' }
+    ],
+    tools: TOOLS
+  });
+  assert.equal(r.status, 200, r.text);
+  const prompt = tab.prompts[tab.prompts.length - 1];
+  assert.ok(prompt.text.includes('hunter2-secret'));
+});

@@ -318,3 +318,38 @@ test('BRIDGE_TOOL_STYLE=protocol forces protocol wording even for Gemini Enterpr
     }
   );
 });
+
+test('two concurrent requests for the same Gemini Enterprise tab never overlap (per-platform queue)', async () => {
+  await withBridge(
+    async ({ port, tab }) => {
+      tab.replyDelayMs = 600;
+      tab.replies.push('first answer', 'second answer');
+
+      const p1 = post(port, { model: 'gemini-enterprise-hydrogen', messages: [{ role: 'user', content: 'Question one' }] });
+      const p2 = post(port, { model: 'gemini-enterprise-hydrogen', messages: [{ role: 'user', content: 'Question two' }] });
+
+      // Wait for the first prompt to reach the tab, then give a broken
+      // queue ample time to also deliver the second prompt while the
+      // first answer is still pending.
+      for (let i = 0; i < 100 && !tab.prompts.length; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(tab.prompts.length, 1, 'first prompt should reach the tab');
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(tab.prompts.length, 1, 'second prompt must wait for the first answer (no concurrent prompts on one tab)');
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1.status, 200, r1.body);
+      assert.equal(r2.status, 200, r2.body);
+      const contents = [JSON.parse(r1.body).choices[0].message.content, JSON.parse(r2.body).choices[0].message.content].sort();
+      assert.deepEqual(contents, ['first answer', 'second answer'], 'each request gets its own answer, never crossed');
+      assert.equal(tab.prompts.length, 2);
+    },
+    {
+      tab: {
+        platform: 'Gemini Enterprise',
+        model: 'Gemini Enterprise (Auto)',
+        url: 'https://vertexaisearch.cloud.google/us/home/cid/test-1',
+        urlPrefix: 'https://vertexaisearch.cloud.google/us/home/cid/test-1/r/session'
+      }
+    }
+  );
+});
