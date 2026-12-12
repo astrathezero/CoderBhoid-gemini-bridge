@@ -75,3 +75,19 @@ test('resolveBlockedDir: unset uses the default, 0/off disables, a path is resol
 test('a block with no reasons says so', () => {
   assert.match(formatBlockedPrompt({ prompts: [] }), /^reasons: {2}\(none given\)$/m);
 });
+
+test('each blocked attempt is listed with its partial reply, or why there is none', () => {
+  const body = formatBlockedPrompt({
+    prompts: ['p'],
+    attempts: [
+      { elapsedMs: 14200, partialReply: 'I will now run the upload' },
+      { elapsedMs: 21000, partialReply: '' },
+      { elapsedMs: 3000, partialReply: null }
+    ]
+  });
+  assert.match(body, /^attempts: 14s, 21s, 3s to block$/m);
+  assert.match(body, /===== blocked attempt 1\/3: reply seen before the block \(25 chars\) =====\nI will now run the upload\n/);
+  assert.match(body, /blocked attempt 2\/3: reply seen before the block: none \(blocked before any reply text appeared\)/);
+  assert.match(body, /blocked attempt 3\/3: reply seen before the block: not reported \(extension older than 2\.2\.1\)/);
+  assert.match(formatBlockedPrompt({ prompts: [] }), /^attempts: -$/m);
+});

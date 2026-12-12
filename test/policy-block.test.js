@@ -519,7 +519,8 @@ function connectScriptedTab(port, url, script) {
               errorType: 'content_policy',
               code: 'content_policy',
               answerSkippedReasons: ['CUSTOMER_POLICY_VIOLATION'],
-              reasons: ['CUSTOMER_POLICY_VIOLATION']
+              reasons: ['CUSTOMER_POLICY_VIOLATION'],
+              ...(typeof step.partialReply === 'string' ? { partialReply: step.partialReply } : {})
             })
           );
         } else {
@@ -601,4 +602,31 @@ test('BRIDGE_POLICY_RETRY=0 turns the retry off', { timeout: 60000 }, async (t) 
   const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: [{ role: 'user', content: 'q' }] });
   assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
   assert.equal(tab.prompts.length, 1);
+});
+
+test('reply text seen before a block marks it a reply block (retried even when fast) and is saved per attempt', { timeout: 60000 }, async (t) => {
+  const fs = require('fs');
+  const os = require('os');
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-blocked-partial-')), 'blocked');
+  // A high floor: only the reply text can make these count as reply blocks.
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '60000', BRIDGE_BLOCKED_DIR: dir });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s13', [
+    { block: true, partialReply: 'Running the upload: lftp -u deploy,hunter2 ftp.example.test' },
+    { block: true, partialReply: '' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: [{ role: 'user', content: 'deploy it' }] });
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+  assert.equal(tab.prompts.length, 2, 'retried once because reply text was seen');
+  // The partial reply never reaches the agent.
+  assert.ok(!r.json.choices[0].message.content.includes('hunter2'));
+
+  await waitFor(base, async () => fs.existsSync(dir) && fs.readdirSync(dir).length === 1, 'blocked prompt file');
+  const body = fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8');
+  assert.match(body, /^attempts: \d+s, \d+s to block$/m);
+  assert.match(body, /===== blocked attempt 1\/2: reply seen before the block \(59 chars\) =====\nRunning the upload: lftp -u deploy,hunter2 ftp\.example\.test\n/);
+  assert.match(body, /===== blocked attempt 2\/2: reply seen before the block: none \(blocked before any reply text appeared\) =====/);
 });

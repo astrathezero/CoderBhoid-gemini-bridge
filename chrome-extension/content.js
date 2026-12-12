@@ -2831,6 +2831,12 @@
       let started = false;
       let lastText = null;
       let lastChange = Date.now();
+      // Longest text seen so far for the NEW answer. Enterprise replaces a
+      // reply its policy rejects with a banned card, so this is the only
+      // record of what the model had written before the block (sent back
+      // with the content_policy error for local diagnosis).
+      let partialReply = '';
+      const PARTIAL_REPLY_CAP = 50000;
 
       let finished = false;
       let timer = null;
@@ -2942,6 +2948,11 @@
           isNew = count > initialCount || (text.length > 0 && text !== initialText);
         }
 
+        if (isNew) {
+          const seen = mainAuthoritative && typeof mainFresh.text === 'string' && mainFresh.text ? mainFresh.text : text;
+          if (typeof seen === 'string' && seen.length > partialReply.length) partialReply = seen.slice(0, PARTIAL_REPLY_CAP);
+        }
+
         // Enterprise policy refusal: a NEW answer whose page data lists
         // skipped reasons (CUSTOMER_POLICY_VIOLATION) or whose summary
         // carries a ucs-banned-answer never gains a state/segments, so
@@ -2975,6 +2986,8 @@
               code: 'content_policy',
               reasons: policyReasons,
               answerSkippedReasons: policyReasons,
+              partialReply,
+              elapsedMs: now - t0,
               source
             });
             return;
@@ -3500,6 +3513,8 @@
           monitorError.answerSkippedReasons = errReasons;
           monitorError.reasons = errReasons;
         }
+        if (typeof result.partialReply === 'string') monitorError.partialReply = result.partialReply;
+        if (Number.isFinite(result.elapsedMs)) monitorError.elapsedMs = result.elapsedMs;
         throw monitorError;
       }
       sendToServer({ type: 'RESPONSE', id, text: result.text, url: location.href, model: currentAdapter.getModelName() });
@@ -3514,7 +3529,9 @@
         message: String(err && err.message ? err.message : err),
         url: location.href,
         ...(err && err.errorType ? { errorType: String(err.errorType), code: String(err.code || err.errorType) } : {}),
-        ...(errReasons.length ? { answerSkippedReasons: errReasons, reasons: errReasons } : {})
+        ...(errReasons.length ? { answerSkippedReasons: errReasons, reasons: errReasons } : {}),
+        ...(err && typeof err.partialReply === 'string' ? { partialReply: err.partialReply } : {}),
+        ...(err && Number.isFinite(err.elapsedMs) ? { elapsedMs: err.elapsedMs } : {})
       });
     } finally {
       signalPromptFinish();
@@ -3611,7 +3628,7 @@
       socket.send(
         JSON.stringify({
           type: 'HELLO',
-          version: '2.2.0-parallel',
+          version: '2.2.1-partial-reply',
           capabilities: ['threads', 'prompt-ids', 'tab-id'],
           ...(Number.isInteger(tabId) ? { tabId } : {}),
           ...(inFlightPromptId ? { activePromptId: inFlightPromptId } : {}),

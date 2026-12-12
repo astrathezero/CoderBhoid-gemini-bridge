@@ -632,6 +632,9 @@ function bridgeErrorForExtensionError(data, platform) {
       err.answerSkippedReasons = reasons;
       err.reasons = reasons;
     }
+    // What the model had written before Enterprise swapped the reply for
+    // its banned card (extension 2.2.1+): kept for .bridge/blocked only.
+    if (data && typeof data.partialReply === 'string') err.partialReply = data.partialReply;
     return err;
   }
   if (taggedType === 'tab_busy') return new BridgeError(message, 503, 'tab_busy');
@@ -1586,6 +1589,9 @@ async function completeChat(payload, options = {}) {
   // plus each fix prompt sent — and the plan/platform/model known by then.
   // Declared out here so the catch can read them.
   const typedPrompts = [];
+  // Policy blocks of this request: one entry per blocked attempt, with
+  // whatever reply text the extension saw before the block.
+  const policyBlocks = [];
   let logPlanMode = null;
   let logPlatform = platform;
   let logServedModel = null;
@@ -1764,7 +1770,10 @@ async function completeChat(payload, options = {}) {
         return r;
       } catch (err) {
         if (!isTabBusyError(err) && !typedPrompts.includes(promptText)) typedPrompts.push(promptText);
-        if (err && err.type === 'content_policy') err.elapsedMs = Date.now() - startedAt;
+        if (err && err.type === 'content_policy') {
+          err.elapsedMs = Date.now() - startedAt;
+          policyBlocks.push({ elapsedMs: err.elapsedMs, partialReply: typeof err.partialReply === 'string' ? err.partialReply : null });
+        }
         throw err;
       }
     };
@@ -1779,7 +1788,10 @@ async function completeChat(payload, options = {}) {
         return await sendOnce();
       } catch (err) {
         if (!err || err.type !== 'content_policy') throw err;
-        err.likelyReplyBlock = redactModule.isLikelyReplyBlock(err.elapsedMs, policyRetry);
+        // Reply text on the page before the block proves the model had
+        // started answering: the prompt itself passed.
+        const sawReply = typeof err.partialReply === 'string' && err.partialReply.trim().length > 0;
+        err.likelyReplyBlock = sawReply || redactModule.isLikelyReplyBlock(err.elapsedMs, policyRetry);
         if (policyRetried || !policyRetry.enabled || !err.likelyReplyBlock) throw err;
         policyRetried = true;
         console.log(
@@ -1977,7 +1989,8 @@ async function completeChat(payload, options = {}) {
         servedModel: logServedModel || (lease && lease.tab && lease.tab.model) || null,
         thread: logThread || { mode: logPlanMode || 'current' },
         reasons: Array.isArray(err.answerSkippedReasons) ? err.answerSkippedReasons : Array.isArray(err.reasons) ? err.reasons : [],
-        prompts: typedPrompts
+        prompts: typedPrompts,
+        attempts: policyBlocks
       });
       if (file) console.log(`\x1b[33m[Bridge] blocked prompt saved: ${path.relative(__dirname, file)}\x1b[0m`);
     }
