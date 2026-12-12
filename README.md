@@ -557,6 +557,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_TOOL_DESC_CHARS` | `500` | Max chars per tool description in prompt (`0` = full) |
 | `BRIDGE_PARAM_DESC_CHARS` | `120` | Max chars per parameter description in prompt (`0` = full) |
 | `BRIDGE_REDACT_SECRETS` | `1` (on) | Redact secrets in tool results/attachments (`0` disables) |
+| `BRIDGE_MAX_PARALLEL` | `0` (one per tab) | Most prompts in flight per platform at once (`1` = one at a time) |
 | `BRIDGE_USAGE_LOG` | `.bridge/usage.jsonl` | Per-request token usage log, one JSON line each (`0` disables) |
 | `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
 | `PASEO_BIN` | `paseo` | Paseo executable path used by `npm run relay` |
@@ -572,6 +573,16 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 - `POST /v1/messages` — Anthropic Messages API (tools, streaming SSE, Anthropic error shapes)
 - `POST /v1/messages/count_tokens` — Token-count estimate (`chars / 4`)
 - `GET /v1/usage` — Token totals since start, overall and per platform/model
+
+### Parallel requests
+
+Open the same webchat (e.g. Gemini Enterprise) in several Chrome tabs and requests run side by side, one per tab:
+
+- Each request leases one tab for its whole run (main prompt and tool-call fix prompts) and releases it at the end; when every tab is busy, requests wait in arrival order.
+- Each harness session keeps its own webchat conversation (by URL). A conversation is locked while a request writes into it, so two requests never type into the same chat; a conversation is continued in the tab already showing it when possible.
+- A tab that reports busy (e.g. you are typing in it) is skipped and the request retried on another tab.
+- Requests fall back to one at a time when `--thread-mode current` is set or a tab runs an older extension without tab ids (reload the extension after updating).
+- Keep each tab visible (its own window) for full speed; hidden tabs are throttled by Chrome.
 
 ### Token usage
 

@@ -426,6 +426,13 @@ async function trustedPressEnter(tabId) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return false;
 
+  // A content script asks for its own Chrome tab id (sent in HELLO so the
+  // bridge can tell tabs apart across page loads).
+  if (message.type === 'BRIDGE_WHOAMI') {
+    sendResponse({ ok: true, tabId: sender && sender.tab ? sender.tab.id : null, windowId: sender && sender.tab ? sender.tab.windowId : null });
+    return false;
+  }
+
   if (message.type === 'ENTERPRISE_HOME_URL') {
     const normalized = [message.url, sender && sender.tab && sender.tab.url]
       .map((candidate) => enterpriseHomeUrlFrom(candidate))

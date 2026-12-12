@@ -21,6 +21,7 @@ const routing = require('./lib/routing');
 const anthropicApi = require('./lib/anthropic');
 const redactModule = require('./lib/redact');
 const usageLib = require('./lib/usage');
+const { TabPool, ThreadLocks } = require('./lib/tabpool');
 const redactSecrets = redactModule.redactSecrets;
 const isRedactEnabled = redactModule.isRedactEnabled;
 
@@ -250,6 +251,8 @@ ENVIRONMENT:
   BRIDGE_PARAM_DESC_CHARS   cap per parameter description, 0 = full (default: 120)
   BRIDGE_REDACT_SECRETS     redact secrets in tool results/attachments before
                             they reach the webchat (default: on, 0 = off)
+  BRIDGE_MAX_PARALLEL       most prompts in flight per platform (default: 0 =
+                            one per open tab of that platform)
   BRIDGE_USAGE_LOG          JSONL file for estimated token usage per request
                             (default: .bridge/usage.jsonl, 0 = off)
 
@@ -298,6 +301,8 @@ const THREAD_MODES = ['auto', 'new', 'current'];
 const requestedThreadMode = (readArg('--thread-mode') || process.env.BRIDGE_THREAD_MODE || 'auto').toLowerCase();
 const THREAD_MODE = THREAD_MODES.includes(requestedThreadMode) ? requestedThreadMode : 'auto';
 const TOOL_RETRIES = envInt('BRIDGE_TOOL_RETRIES', 2);
+// Most prompts in flight per platform at once (0 = one per open tab).
+const MAX_PARALLEL = envInt('BRIDGE_MAX_PARALLEL', 0);
 const TOOL_STYLE_SETTING = promptBuilder.normalizeToolStyle(process.env.BRIDGE_TOOL_STYLE || 'auto');
 
 /** Prompt style for a platform: BRIDGE_TOOL_STYLE, resolved per platform. */
@@ -323,6 +328,11 @@ const PROMPT_TIMEOUT_MS = START_TIMEOUT_MS + MAX_GENERATION_MS + 120000;
 // CLI loop, the PWA and model ids that name no platform) is derived from
 // these records on demand — see lib/routing.js.
 const tabsBySocket = new Map(); // ws -> tab record
+// Records of tabs whose socket closed, by Chrome tab id, kept for a while so
+// the page reloaded by a thread switch reattaches to the same record (and so
+// keeps its lease) instead of looking like a new, free tab.
+const detachedTabs = new Map(); // chrome tabId -> { tab, at }
+const DETACHED_KEEP_MS = 120000;
 // Prompts in flight, keyed by prompt id. A prompt survives its tab's socket
 // closing (page navigation for a thread switch): the reopened page answers
 // with the same id on a new socket for the same platform.
@@ -392,6 +402,7 @@ function bridgeErrorForExtensionError(data, platform) {
     }
     return err;
   }
+  if (taggedType === 'tab_busy') return new BridgeError(message, 503, 'tab_busy');
   const err = new BridgeError(message, 502);
   if (taggedType) err.errorType = taggedType;
   if (reasons.length) {
@@ -484,6 +495,53 @@ function liveTabs() {
   return [...tabsBySocket.values()].filter((t) => t.ws && t.ws.readyState === 1);
 }
 
+function liveTabsFor(platform) {
+  const wanted = routing.normalizePlatformName(platform) || platform;
+  return liveTabs().filter((t) => (routing.normalizePlatformName(t.platform) || t.platform) === wanted);
+}
+
+function isLiveRecord(tab) {
+  return Boolean(tab && tab.ws && tab.ws.readyState === 1 && tabsBySocket.get(tab.ws) === tab);
+}
+
+/**
+ * How many prompts a platform may run at once. Typing into "the open chat"
+ * (thread mode current, or an extension that cannot switch conversations)
+ * would mix requests, and a tab without a Chrome tab id cannot be told apart
+ * from its own reloaded page, so those run one at a time.
+ */
+function parallelCapFor(platform) {
+  const tabs = liveTabsFor(platform);
+  if (THREAD_MODE === 'current') return 1;
+  if (tabs.some((t) => !t.capabilities.includes('threads') || t.tabId === null || t.tabId === undefined)) return 1;
+  return MAX_PARALLEL > 0 ? MAX_PARALLEL : Infinity;
+}
+
+const tabPool = new TabPool({
+  liveTabs: liveTabsFor,
+  compare: routing.compareTabs,
+  capFor: parallelCapFor,
+  keyOf: (p) => routing.normalizePlatformName(p) || p || 'default',
+  // A prompt still in flight in a tab (e.g. its lease holder gave up on it)
+  // keeps the tab out of the pool until it answers or times out.
+  isBusy: (tab) => !!tabInFlight(tab)
+});
+const threadLocks = new ThreadLocks();
+
+/** Leases a tab of `platform` for one request; see lib/tabpool.js. */
+async function acquireTab(platform, options = {}) {
+  try {
+    return await tabPool.acquire({ platform, missingMs: TAB_WAIT_MS, ...options });
+  } catch (err) {
+    if (err && err.code === 'NO_TAB') throw notConnectedError(platform);
+    throw err;
+  }
+}
+
+function samePagePath(a, b) {
+  return Boolean(a && b && stripUrlQuery(a) === stripUrlQuery(b));
+}
+
 const HIDDEN_TAB_WARNING = 'target tab is hidden; keep the Gemini Enterprise tab visible (own window) for full speed';
 
 function isHiddenTab(tab) {
@@ -494,7 +552,7 @@ function selectTabFor({ modelId, platformHint } = {}) {
   const tabs = liveTabs();
   // Annotate the live records (not copies, so identity checks keep working)
   // with busy state; routing prefers idle tabs over busy ones.
-  for (const tab of tabs) tab.busy = !!tabInFlight(tab);
+  for (const tab of tabs) tab.busy = !!tabInFlight(tab) || tabPool.isLeased(tab);
   return routing.selectPlatform({
     modelId,
     platformHint,
@@ -536,7 +594,14 @@ function stripUrlQuery(url) {
 function tabInFlight(tab) {
   for (const pending of pendingsById.values()) {
     if (pending.platform !== tab.platform) continue;
-    if (pending.ws === tab.ws || !tabsBySocket.has(pending.ws)) {
+    // With Chrome tab ids a prompt belongs to exactly one tab, across page
+    // reloads. Without them, a prompt whose socket closed is charged to every
+    // tab of its platform (the reloaded page could be any of them).
+    const mine =
+      pending.tabId !== null && pending.tabId !== undefined && tab.tabId !== null && tab.tabId !== undefined
+        ? pending.tabId === tab.tabId
+        : pending.ws === tab.ws || !tabsBySocket.has(pending.ws);
+    if (mine) {
       const hiddenWarning = pending.hiddenWarning || (isHiddenTab(tab) ? HIDDEN_TAB_WARNING : null);
       return {
         id: pending.id,
@@ -560,8 +625,38 @@ function tabInFlight(tab) {
  * HELLO/STATUS/FOCUS frames. Returns the tab record, or null for frames that
  * carry no tab identity yet (log-only STATUS lines before HELLO).
  */
+function pruneDetachedTabs(now = Date.now()) {
+  for (const [id, entry] of detachedTabs) if (now - entry.at > DETACHED_KEEP_MS) detachedTabs.delete(id);
+}
+
+/** The record a reloaded page (same Chrome tab id) should take over, if any. */
+function takeOverTabRecord(ws, tabId) {
+  pruneDetachedTabs();
+  let prior = detachedTabs.has(tabId) ? detachedTabs.get(tabId).tab : null;
+  if (!prior) {
+    for (const [otherWs, record] of tabsBySocket) {
+      if (otherWs !== ws && record.tabId === tabId) {
+        prior = record;
+        break;
+      }
+    }
+  }
+  if (!prior) return null;
+  detachedTabs.delete(tabId);
+  if (prior.ws && tabsBySocket.get(prior.ws) === prior) tabsBySocket.delete(prior.ws);
+  prior.ws = ws;
+  tabsBySocket.set(ws, prior);
+  return prior;
+}
+
 function upsertTab(ws, data) {
   let tab = tabsBySocket.get(ws);
+  const chromeTabId = Number.isInteger(data.tabId) ? data.tabId : null;
+  let reattached = false;
+  if (!tab && chromeTabId !== null) {
+    tab = takeOverTabRecord(ws, chromeTabId);
+    reattached = Boolean(tab);
+  }
   const rawPlatform = data.platform || (tab && tab.platform);
   if (!tab && !rawPlatform) return null;
   const isNew = !tab;
@@ -584,10 +679,13 @@ function upsertTab(ws, data) {
       lastUsedAt: 0,
       lastFocusedAt: 0,
       lastLoggedAt: 0,
-      warnedNoThreads: false
+      warnedNoThreads: false,
+      tabId: null,
+      currentThreadId: null
     };
     tabsBySocket.set(ws, tab);
   }
+  if (chromeTabId !== null) tab.tabId = chromeTabId;
   const prevPlatform = tab.platform;
   const prevModel = tab.model;
   tab.platform = routing.normalizePlatformName(rawPlatform) || rawPlatform;
@@ -631,7 +729,9 @@ function upsertTab(ws, data) {
   // this socket — repeated STATUS frames with the same platform/model, and
   // other tabs announcing themselves, stay silent.
   const changed = prevPlatform !== tab.platform || prevModel !== tab.model;
-  if (isNew) {
+  if (reattached) {
+    // Same Chrome tab after a page load (thread switch): not a new connection.
+  } else if (isNew) {
     tab.lastLoggedAt = now;
     console.log(`\n\x1b[32m[Bridge Connected]\x1b[0m Platform: ${tab.platform} | Model: ${tab.model || 'unknown'}`);
     logActivity('system', { message: `Bridge connected: ${tab.platform} (${tab.model || 'unknown'})` });
@@ -647,6 +747,10 @@ function removeTab(ws) {
   const tab = tabsBySocket.get(ws);
   if (!tab) return null;
   tabsBySocket.delete(ws);
+  if (tab.tabId !== null && tab.tabId !== undefined) {
+    pruneDetachedTabs();
+    detachedTabs.set(tab.tabId, { tab, at: Date.now() });
+  }
   return tab;
 }
 
@@ -695,47 +799,30 @@ function logActivity(type, data = {}) {
   activitySeq++;
 }
 
-const platformQueues = new Map(); // platform -> { chain, depth }
-
-function queueForPlatform(platform) {
-  const key = routing.normalizePlatformName(platform) || platform || 'default';
-  if (!platformQueues.has(key)) platformQueues.set(key, { chain: Promise.resolve(), depth: 0 });
-  return platformQueues.get(key);
-}
-
+/** Prompts running or waiting for a tab, all platforms. */
 function totalQueueDepth() {
-  let total = 0;
-  for (const queue of platformQueues.values()) total += queue.depth;
-  return total;
-}
-
-/** Runs fn after every earlier queued job for the same platform. */
-function runQueued(fn, platform) {
-  const queue = queueForPlatform(platform);
-  queue.depth++;
-  const run = queue.chain.then(() => fn());
-  queue.chain = run.then(
-    () => {
-      queue.depth--;
-    },
-    () => {
-      queue.depth--;
-    }
-  );
-  return run;
+  return tabPool.waitingCount() + tabPool.leases.size;
 }
 
 async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
-  // Resolve the tab before queueing (like completeChat does) so the
-  // queue key is the platform that will actually run the prompt - never
-  // a pre-connection 'default' bucket that a later, platform-queued
-  // request for the same Enterprise tab could overtake. Two requests
-  // for the same tab therefore always take turns on the per-platform
-  // queue, however they arrive (HTTP, Anthropic, PWA, uploads, WS).
+  // Resolve the platform first (like completeChat does), then lease one of
+  // its tabs: two requests never share a tab, however they arrive (HTTP,
+  // Anthropic, PWA, uploads, WS), and requests run side by side when the
+  // platform has more than one tab open.
   const selection = await waitForResolvedTab({ modelId: options.modelId, platformHint: options.platform }, TAB_WAIT_MS);
   if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
-  const key = selection.platform || options.platform || 'default';
-  return runQueued(() => sendPromptToChrome(promptText, files, { ...options, platform: selection.platform || options.platform }), key);
+  const platform = selection.platform || options.platform;
+  // Raw prompts type into whatever chat the tab has open, so they get a
+  // tab of their own like any other request; prefer one holding no
+  // conversation the bridge may continue.
+  const lease = await acquireTab(platform, { prefer: (t) => !t.currentThreadId, label: 'raw prompt' });
+  try {
+    const text = await sendPromptToChrome(promptText, files, { ...options, platform, tab: lease.tab, strictTab: true });
+    lease.tab.currentThreadId = null;
+    return text;
+  } finally {
+    lease.release();
+  }
 }
 
 // Tools the built-in REPL agent loop offers, in OpenAI format.
@@ -976,7 +1063,8 @@ async function dispatchPrompt(
     desiredModel = undefined,
     toolStyle = undefined,
     style = undefined,
-    suppressModelLog = false
+    suppressModelLog = false,
+    strictTab = false
   } = {}
 ) {
   const resolvedDesired = resolveDesiredModel({ modelId, desiredModel }, modelId);
@@ -984,7 +1072,15 @@ async function dispatchPrompt(
   const filesArray = Array.isArray(files) ? files : files ? [files] : [];
   const resolvedFiles = filesArray.map((f, idx) => resolveFileItem(f, idx + 1)).filter(Boolean);
 
-  let target = tab && tab.ws && tab.ws.readyState === 1 && tabsBySocket.get(tab.ws) === tab ? tab : null;
+  let target = isLiveRecord(tab) ? tab : null;
+  if (!target && tab && strictTab) {
+    // A leased tab may be between page loads (thread switch); wait for it to
+    // reconnect rather than typing into some other tab.
+    const started = Date.now();
+    while (!isLiveRecord(tab) && Date.now() - started < TAB_WAIT_MS) await new Promise((r) => setTimeout(r, 100));
+    if (!isLiveRecord(tab)) throw new BridgeError(`The ${tab.platform} tab this request was using disconnected.`, 503);
+    target = tab;
+  }
   if (!target) {
     const selection = await waitForResolvedTab({ modelId, platformHint: platform || (tab && tab.platform) }, TAB_WAIT_MS);
     if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
@@ -1011,6 +1107,7 @@ async function dispatchPrompt(
       platform: target.platform,
       toolStyle: toolStyleForPlatform(target.platform, toolStyle !== undefined ? toolStyle : style),
       ws: target.ws,
+      tabId: target.tabId !== undefined ? target.tabId : null,
       timer,
       sentAt: Date.now(),
       thread: thread.mode,
@@ -1087,7 +1184,12 @@ async function completeChat(payload, options = {}) {
     resolvedDesiredRaw && routing.normalizePlatformName(platform) === 'Gemini Enterprise' ? resolvedDesiredRaw : null;
   const desiredModel = resolvedDesired ? resolvedDesired.variant : null;
 
-  return runQueued(async () => {
+  // One tab is leased for the whole request (main prompt and fix prompts);
+  // a conversation being continued is locked so no other request writes
+  // into it at the same time. Both are released at the end.
+  let lease = null;
+  let releaseThread = null;
+  try {
     const messages = Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : [];
     const toolChoice = payload.tool_choice;
     const offeredTools = Array.isArray(payload.tools) ? payload.tools : [];
@@ -1101,10 +1203,50 @@ async function completeChat(payload, options = {}) {
     for (const item of payload.files || payload.images || []) collectFile(item);
 
     const mode = effectiveThreadModeForPlatform(platform);
-    const plan =
-      mode === 'auto'
-        ? store.plan(messages, offeredTools, platform, desiredModel)
-        : { mode: mode === 'new' ? 'new' : 'current', desiredModel };
+    let plan;
+    for (;;) {
+      plan =
+        mode === 'auto'
+          ? store.plan(messages, offeredTools, platform, desiredModel)
+          : { mode: mode === 'new' ? 'new' : 'current', desiredModel };
+      // Another request is writing into this conversation: wait for it to
+      // record its reply, then plan again against the new state.
+      if (plan.mode === 'continue' && threadLocks.isLocked(plan.thread.id)) {
+        await threadLocks.wait(plan.thread.id);
+        continue;
+      }
+      break;
+    }
+    const asNewThread = (p) => ({ mode: 'new', platform: p.platform, desiredModel: p.desiredModel, keys: p.keys });
+    if (plan.mode === 'continue') {
+      releaseThread = threadLocks.take(plan.thread.id);
+      // A conversation with no known URL can only be continued in the tab
+      // that still shows it; if no tab does, start over with the full transcript.
+      if (!plan.thread.url) {
+        const threadId = plan.thread.id;
+        if (liveTabsFor(platform).some((t) => t.currentThreadId === threadId)) {
+          try {
+            lease = await acquireTab(platform, { only: (t) => t.currentThreadId === threadId, label: threadId });
+          } catch (err) {
+            if (err.status !== 503) throw err;
+          }
+        }
+        if (!lease) {
+          plan = asNewThread(plan);
+          releaseThread();
+          releaseThread = null;
+        }
+      }
+    }
+    if (!lease) {
+      const held = plan.mode === 'continue' ? plan.thread : null;
+      lease = await acquireTab(platform, {
+        // The tab already showing the conversation saves a page load; a new
+        // conversation prefers a tab that holds none worth keeping.
+        prefer: held ? (t) => t.currentThreadId === held.id || samePagePath(t.url, held.url) : (t) => !t.currentThreadId,
+        label: held ? held.id : plan.mode
+      });
+    }
 
     // The full transcript is also what the harness pays for, so usage is estimated from it.
     // Secret redaction inside the prompt builder reports its count through
@@ -1163,14 +1305,32 @@ async function completeChat(payload, options = {}) {
     }
     const fixPrompts = [];
     const replies = [];
-    let result = await dispatchPrompt(promptText, files, {
-      thread,
-      platform,
-      toolStyle,
-      modelId,
-      desiredModel,
-      suppressModelLog: true
-    });
+    const sendMain = () =>
+      dispatchPrompt(promptText, files, {
+        thread,
+        tab: lease.tab,
+        strictTab: true,
+        platform,
+        toolStyle,
+        modelId,
+        desiredModel,
+        suppressModelLog: true
+      });
+    let result;
+    try {
+      result = await sendMain();
+    } catch (err) {
+      // The tab refused before typing anything (busy, e.g. someone is using
+      // it by hand): try once more on another tab, unless only this tab
+      // holds the conversation.
+      if (err.type !== 'tab_busy' || thread.mode === 'current') throw err;
+      const busyTab = lease.tab;
+      console.log(`\x1b[33m[Bridge] ${platform} tab was busy; retrying on another tab\x1b[0m`);
+      lease.release();
+      lease = null;
+      lease = await acquireTab(platform, { exclude: new Set([busyTab]), label: 'retry' });
+      result = await sendMain();
+    }
     replies.push(result.text || '');
     throwIfPolicyRefusal(result.text, platform);
     let parsed = parseToolCalls(result.text, parseTools);
@@ -1183,6 +1343,8 @@ async function completeChat(payload, options = {}) {
       fixPrompts.push(fixPrompt);
       result = await dispatchPrompt(fixPrompt, [], {
         thread: { mode: 'current' },
+        tab: lease.tab,
+        strictTab: true,
         platform,
         toolStyle,
         modelId,
@@ -1201,14 +1363,17 @@ async function completeChat(payload, options = {}) {
     }));
 
     const threadRecorded = plan.mode !== 'current' && mode === 'auto';
+    let recordedThread = null;
     if (threadRecorded) {
-      store.record(plan, {
+      recordedThread = store.record(plan, {
         url: result.url,
         platform,
         desiredModel,
         reply: { ids: toolCalls.map((c) => c.id), text: parsed.content }
       });
     }
+
+    lease.tab.currentThreadId = recordedThread ? recordedThread.id : null;
 
     const tokenUsage = usageLib.computeUsage({
       fullText,
@@ -1250,7 +1415,10 @@ async function completeChat(payload, options = {}) {
       tokenUsage,
       usage: usageLib.toOpenAIUsage(tokenUsage)
     };
-  }, platform);
+  } finally {
+    if (lease) lease.release();
+    if (releaseThread) releaseThread();
+  }
 }
 
 async function executeCliTool(call) {

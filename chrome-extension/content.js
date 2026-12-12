@@ -618,6 +618,24 @@
 
   const STOP_LABEL_RE = /^(stop|stop generating|stop response|cancel|หยุด)/i;
 
+  function busyError(message) {
+    const err = new Error(message);
+    err.errorType = 'tab_busy';
+    err.code = 'tab_busy';
+    return err;
+  }
+
+  // The send control turns into Stop while an answer streams. Only a short,
+  // stop-like label or a stop class counts, so a plain unlabeled send button
+  // is never mistaken for it.
+  function looksLikeStopControl(el) {
+    if (!el) return false;
+    const label = ariaLabelText(el);
+    if (label && label.length <= 30 && STOP_LABEL_RE.test(label)) return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    return /(^|[\s_-])stop([\s_-]|$)/i.test(cls);
+  }
+
   // The real stop control says exactly "Stop" (or a short variant). Elements
   // matched by class/icon selectors may carry no aria-label at all; those
   // still count, but a present label must be short and stop-like.
@@ -2591,6 +2609,9 @@
     };
 
     const sendBtn = await waitForSendButton(12000);
+    if (sendBtn && looksLikeStopControl(sendBtn)) {
+      throw busyError(`${platform} is still answering another turn; not clicking its Stop button.`);
+    }
     if (sendBtn) {
       await takeSnapshot();
       if (sendBtn.getAttribute('aria-disabled') === 'true') {
@@ -3221,10 +3242,20 @@
     if (msg.safeMode !== undefined) safeModeActive = Boolean(msg.safeMode);
 
     if (isGenerating) {
-      sendToServer({ type: 'ERROR', id, message: `${platform} is currently busy processing another turn.` });
+      sendToServer({
+        type: 'ERROR',
+        id,
+        message: `${platform} is currently busy processing another turn.`,
+        errorType: 'tab_busy',
+        code: 'tab_busy'
+      });
       return;
     }
 
+    // Claim the tab before the first await: a second prompt arriving while
+    // this one waits for the page must be refused, never typed in too.
+    isGenerating = true;
+    setStatus('busy');
     signalPromptStart(id);
 
     // Enterprise page without a chat input (e.g. the 404 at the bare root):
@@ -3242,17 +3273,21 @@
           url: location.href
         });
         signalPromptFinish();
+        isGenerating = false;
         setStatus('ready');
         return;
       }
     }
 
-    isGenerating = true;
-    setStatus('busy');
     try {
       if ((await ensureConversation(msg)) === NAVIGATING) return;
       if (!(await waitFor(() => currentAdapter.findInputBox(), 20000))) {
         throw new Error(`The ${platform} input box did not appear.`);
+      }
+      // The page is still answering something (a turn typed by hand, or one
+      // the bridge gave up on): typing now would land on its Stop button.
+      if (currentAdapter.findStopButton && currentAdapter.findStopButton()) {
+        throw busyError(`${platform} is still answering another turn in this tab.`);
       }
 
       // Select the requested Enterprise model before injecting anything.
@@ -3398,6 +3433,22 @@
     while (outbox.length && socket && socket.readyState === WebSocket.OPEN) socket.send(outbox.shift());
   }
 
+  // This page's Chrome tab id, from the background worker. The bridge uses
+  // it to recognise the same tab after a page load (thread switch).
+  let bridgeTabId = null;
+  let bridgeTabIdPromise = null;
+  function fetchBridgeTabId() {
+    if (bridgeTabId !== null) return Promise.resolve(bridgeTabId);
+    if (!bridgeTabIdPromise) {
+      bridgeTabIdPromise = sendRuntimeMessage({ type: 'BRIDGE_WHOAMI' }).then((res) => {
+        if (res && Number.isInteger(res.tabId)) bridgeTabId = res.tabId;
+        else bridgeTabIdPromise = null;
+        return bridgeTabId;
+      });
+    }
+    return Promise.race([bridgeTabIdPromise, new Promise((r) => setTimeout(() => r(bridgeTabId), 1500))]);
+  }
+
   function isExtensionAlive() {
     try {
       return !!(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
@@ -3420,8 +3471,11 @@
       return;
     }
 
-    socket.onopen = () => {
+    socket.onopen = async () => {
       reconnectFailures = 0;
+      const openedSocket = socket;
+      const tabId = await fetchBridgeTabId();
+      if (socket !== openedSocket || socket.readyState !== WebSocket.OPEN) return;
       const activeModel = currentAdapter.getModelName();
       lastReportedModel = activeModel;
       console.log(`[Agent Bridge] Connected to CLI orchestrator on ${platform} (${activeModel}) [Safe Mode: ${safeModeActive}]`);
@@ -3430,8 +3484,9 @@
       socket.send(
         JSON.stringify({
           type: 'HELLO',
-          version: '2.1.0-threads',
-          capabilities: ['threads', 'prompt-ids'],
+          version: '2.2.0-parallel',
+          capabilities: ['threads', 'prompt-ids', 'tab-id'],
+          ...(Number.isInteger(tabId) ? { tabId } : {}),
           platform,
           model: activeModel,
           ready: enterpriseChatReady(),
