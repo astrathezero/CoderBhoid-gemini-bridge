@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
-const { maskPii, unmaskPii, isPiiMaskEnabled } = require('../lib/pii');
+const { maskPii, unmaskPii, isPiiMaskEnabled, isCardNumber } = require('../lib/pii');
 const { buildFullPrompt, buildDeltaPrompt, buildCorrection } = require('../lib/prompt');
 
 function expectedToken(prefix, value) {
@@ -49,6 +49,40 @@ test('masks a Thai bank account number', () => {
   assert.equal(count, 1);
   assert.equal(text, `'${expectedToken('PII_ACCT', '123-4-56789-0')}'`);
   assert.match(text, /PII_ACCT_[0-9a-f]{8}/);
+});
+
+test('masks a Luhn-valid card number in a PHP test line and restores it', () => {
+  const vault = new Map();
+  const line = "['kind' => 'credit_card', 'name' => 'บัตร', 'card_last4' => '4111111111111111']";
+  const { text, count } = maskPii(line, vault);
+  assert.equal(count, 1);
+  const token = expectedToken('PII_CARD', '4111111111111111');
+  assert.ok(text.includes(`'card_last4' => '${token}'`));
+  assert.ok(!text.includes('4111111111111111'));
+  assert.equal(unmaskPii(text, vault), line);
+});
+
+test('masks grouped card numbers, Amex included', () => {
+  const vault = new Map();
+  for (const card of ['4111 1111 1111 1111', '5555-5555-5555-4444', '3782 822463 10005']) {
+    const { text, count } = maskPii(`card ${card} end`, vault);
+    assert.equal(count, 1, card);
+    assert.equal(text, `card ${expectedToken('PII_CARD', card)} end`);
+  }
+});
+
+test('leaves long digit runs that fail the Luhn check alone', () => {
+  assert.equal(isCardNumber('4111111111111112'), false);
+  assert.equal(isCardNumber('0000000000000000'), false);
+  assert.equal(isCardNumber('4111111111111111'), true);
+  const { text, count } = maskPii('order 4111111111111112 and last4 1111', new Map());
+  assert.equal(count, 0);
+  assert.equal(text, 'order 4111111111111112 and last4 1111');
+});
+
+test('a 13-digit Thai ID is still masked as an ID, not a card', () => {
+  const { text } = maskPii('1100500123456', new Map());
+  assert.equal(text, expectedToken('PII_ID', '1100500123456'));
 });
 
 test('the same value always gets the same token, across vaults and occurrences', () => {
