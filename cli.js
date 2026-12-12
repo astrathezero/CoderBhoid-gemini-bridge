@@ -1303,8 +1303,47 @@ function settlePending(id, fn, fromWs) {
   }
   pendingsById.delete(p.id);
   clearTimeout(p.timer);
+  clearTimeout(p.orphanTimer);
   fn(p);
   return true;
+}
+
+// A prompt whose tab socket closes stays registered only while something
+// can still answer it: a page navigating for a thread switch resumes it on
+// a new socket. After an extension reload or a closed tab nothing will, so
+// fail it soon (retryable 503) instead of holding the tab and the thread
+// lock until the full prompt timeout.
+const ORPHAN_GRACE_MS = Math.max(1000, Number(process.env.BRIDGE_ORPHAN_GRACE_MS) || 20000);
+const NAVIGATION_GRACE_MS = 90000;
+
+function orphanPendings(ws) {
+  for (const p of pendingsById.values()) {
+    if (p.ws !== ws) continue;
+    clearTimeout(p.orphanTimer);
+    const graceMs = p.navigating ? NAVIGATION_GRACE_MS : ORPHAN_GRACE_MS;
+    p.orphanTimer = setTimeout(() => {
+      settlePending(p.id, (q) =>
+        q.reject(
+          new BridgeError(
+            `The ${q.platform} tab answering this request was closed or reloaded before it replied; send the request again.`,
+            503
+          )
+        )
+      );
+    }, graceMs);
+    if (typeof p.orphanTimer.unref === 'function') p.orphanTimer.unref();
+  }
+}
+
+function claimPending(ws, data) {
+  const id = data && (data.navigatingPromptId || data.activePromptId);
+  const p = id ? pendingsById.get(id) : null;
+  if (!p) return;
+  clearTimeout(p.orphanTimer);
+  p.orphanTimer = null;
+  p.ws = ws;
+  if (data.navigatingPromptId) p.navigating = true;
+  else if (data.activePromptId) p.navigating = false;
 }
 
 /**
@@ -2675,6 +2714,7 @@ function start() {
           // record, so tabs of different platforms stay connected side by
           // side instead of fighting over a single "active" slot.
           upsertTab(ws, data);
+          claimPending(ws, data);
         } else if (data.type === 'DIAG_RESULT' && pendingDiagResolver && ws === pendingDiagWs) {
           const resolveDiag = pendingDiagResolver;
           pendingDiagResolver = null;
@@ -2755,6 +2795,7 @@ function start() {
       // Only this socket's tab goes away. In-flight prompts stay registered:
       // if the page navigated (thread switch), the reopened tab answers on a
       // new socket with the same prompt id; otherwise they time out.
+      orphanPendings(ws);
       const tab = removeTab(ws);
       if (tab) {
         const others = liveTabs().filter((t) => t.platform === tab.platform).length;

@@ -2497,6 +2497,9 @@
     promptSignalActive = true;
     inFlightPromptId = id || null;
     sendRuntimeMessage({ type: 'BRIDGE_PROMPT_START', id: inFlightPromptId }).catch(() => {});
+    // Tells the bridge this socket owns the prompt (also after a
+    // navigation resumed it on a fresh page).
+    if (inFlightPromptId) sendToServer({ type: 'STATUS', activePromptId: inFlightPromptId });
   }
 
   function signalPromptFinish() {
@@ -3297,7 +3300,11 @@
     } catch (err) {
       throw new Error(`Could not keep the prompt across page navigation: ${err.message}`);
     }
-    sendToServer({ type: 'STATUS', log: `navigating to ${url} for prompt ${msg.id || ''}` });
+    sendToServer({
+      type: 'STATUS',
+      log: `navigating to ${url} for prompt ${msg.id || ''}`,
+      ...(msg.id ? { navigatingPromptId: msg.id } : {})
+    });
     location.href = url;
     return NAVIGATING;
   }
@@ -3607,6 +3614,7 @@
           version: '2.2.0-parallel',
           capabilities: ['threads', 'prompt-ids', 'tab-id'],
           ...(Number.isInteger(tabId) ? { tabId } : {}),
+          ...(inFlightPromptId ? { activePromptId: inFlightPromptId } : {}),
           platform,
           model: activeModel,
           ready: enterpriseChatReady(),
