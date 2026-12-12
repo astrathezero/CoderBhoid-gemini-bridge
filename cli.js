@@ -20,6 +20,7 @@ const { ThreadStore } = require('./lib/threads');
 const routing = require('./lib/routing');
 const anthropicApi = require('./lib/anthropic');
 const redactModule = require('./lib/redact');
+const pii = require('./lib/pii');
 const usageLib = require('./lib/usage');
 const { TabPool, ThreadLocks } = require('./lib/tabpool');
 const redactSecrets = redactModule.redactSecrets;
@@ -251,6 +252,9 @@ ENVIRONMENT:
   BRIDGE_PARAM_DESC_CHARS   cap per parameter description, 0 = full (default: 120)
   BRIDGE_REDACT_SECRETS     redact secrets in tool results/attachments before
                             they reach the webchat (default: on, 0 = off)
+  BRIDGE_MASK_PII           reversible masking of Thai IDs/bank numbers in
+                            prompts (default: on for Gemini Enterprise only,
+                            1 = on everywhere, 0 = off)
   BRIDGE_MAX_PARALLEL       most prompts in flight per platform (default: 0 =
                             one per open tab of that platform)
   BRIDGE_USAGE_LOG          JSONL file for estimated token usage per request
@@ -1115,8 +1119,19 @@ async function dispatchPrompt(
       visibilityState: target.visibilityState || null,
       hiddenWarning: targetHidden ? HIDDEN_TAB_WARNING : null,
       desiredModel: effectiveDesired ? effectiveDesired.variant : null,
-      resolve: (value) =>
-        resolve({ platform: target.platform, ...(value || {}), model: (value && value.model) || target.model }),
+      // Restore any PII tokens the webchat echoed back (e.g. in a tool
+      // call) before the reply reaches a client. This is the one choke
+      // point for webchat text: non-streaming and streaming clients, the
+      // WS/PWA/REPL paths and tool-call fix prompts all resolve through
+      // here (streaming handlers emit only after completeChat finishes,
+      // so there is no separate partial/chunk path to unmask). Unmasking
+      // is a no-op when the reply carries no known tokens.
+      resolve: (value) => {
+        if (value && typeof value.text === 'string') {
+          value = { ...value, text: pii.unmaskPii(value.text) };
+        }
+        resolve({ platform: target.platform, ...(value || {}), model: (value && value.model) || target.model });
+      },
       reject
     };
     pendingsById.set(id, pending);

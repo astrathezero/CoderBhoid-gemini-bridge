@@ -274,6 +274,8 @@ Before any prompt reaches a webchat, the bridge redacts secrets inside tool resu
 - Disable with `BRIDGE_REDACT_SECRETS=0`.
 - If Gemini Enterprise still blocks a prompt (`ucs-banned-answer` / `CUSTOMER_POLICY_VIOLATION` / security-policy refusal in English or Thai), the bridge fails fast with **HTTP 400** (`content_policy`) instead of waiting for timeout or returning refusal text as a normal reply.
 
+Thai ID and bank numbers are masked reversibly (`lib/pii.js`): standalone 13-digit Thai national/tax IDs (plain or dashed `1-1005-00123-45-6`) and Thai bank accounts (`123-4-56789-0`) are replaced with deterministic `PII_ID_…` / `PII_ACCT_…` tokens before the prompt reaches Gemini Enterprise, and restored in the model's reply so tool calls still work. This is on by default only for Gemini Enterprise; set `BRIDGE_MASK_PII=1` to force it everywhere or `BRIDGE_MASK_PII=0` to turn it off. Note that any standalone 13-digit run matches — including millisecond timestamps — which round-trip harmlessly through the same vault.
+
 ---
 
 ## Control Panel (Installable PWA)

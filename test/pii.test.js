@@ -1,0 +1,211 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('crypto');
+const { maskPii, unmaskPii, isPiiMaskEnabled } = require('../lib/pii');
+const { buildFullPrompt, buildDeltaPrompt, buildCorrection } = require('../lib/prompt');
+
+function expectedToken(prefix, value) {
+  const hex = crypto.createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 8);
+  return `${prefix}_${hex}`;
+}
+
+/** Runs fn with BRIDGE_MASK_PII set to value (deleted when undefined), restoring the old value after. */
+function withMaskEnv(value, fn) {
+  const prev = process.env.BRIDGE_MASK_PII;
+  if (value === undefined) delete process.env.BRIDGE_MASK_PII;
+  else process.env.BRIDGE_MASK_PII = value;
+  try {
+    return fn();
+  } finally {
+    if (prev === undefined) delete process.env.BRIDGE_MASK_PII;
+    else process.env.BRIDGE_MASK_PII = prev;
+  }
+}
+
+/* ---------------- maskPii: matching values ---------------- */
+
+test('masks a standalone 13-digit Thai ID with a deterministic token', () => {
+  const vault = new Map();
+  const { text, count } = maskPii(`'1100500123456'`, vault);
+  assert.equal(count, 1);
+  assert.equal(text, `'${expectedToken('PII_ID', '1100500123456')}'`);
+  assert.match(text, /PII_ID_[0-9a-f]{8}/);
+  assert.ok(!text.includes('1100500123456'));
+  assert.equal(vault.get(expectedToken('PII_ID', '1100500123456')), '1100500123456');
+});
+
+test('masks a dashed Thai ID', () => {
+  const vault = new Map();
+  const { text, count } = maskPii('id 1-1005-00123-45-6 end', vault);
+  assert.equal(count, 1);
+  assert.equal(text, `id ${expectedToken('PII_ID', '1-1005-00123-45-6')} end`);
+});
+
+test('masks a Thai bank account number', () => {
+  const vault = new Map();
+  const { text, count } = maskPii(`'123-4-56789-0'`, vault);
+  assert.equal(count, 1);
+  assert.equal(text, `'${expectedToken('PII_ACCT', '123-4-56789-0')}'`);
+  assert.match(text, /PII_ACCT_[0-9a-f]{8}/);
+});
+
+test('the same value always gets the same token, across vaults and occurrences', () => {
+  const first = maskPii('1100500123456 and 1100500123456', new Map());
+  assert.equal(first.count, 2);
+  const token = expectedToken('PII_ID', '1100500123456');
+  assert.equal(first.text, `${token} and ${token}`);
+
+  const second = maskPii('1100500123456', new Map());
+  assert.equal(second.text, token);
+});
+
+test('round-trip restores the original text exactly', () => {
+  const vault = new Map();
+  const input = `php: $id = '1100500123456'; $tax = "0105565001560"; $acct = '123-4-56789-0'; $dashed = 1-1005-00123-45-6;`;
+  const { text, count } = maskPii(input, vault);
+  assert.equal(count, 4);
+  assert.ok(!text.includes('1100500123456'));
+  assert.ok(!text.includes('0105565001560'));
+  assert.ok(!text.includes('123-4-56789-0'));
+  assert.ok(!text.includes('1-1005-00123-45-6'));
+  assert.equal(unmaskPii(text, vault), input);
+});
+
+test('uses the module-level default vault when none is passed', () => {
+  const { text, count } = maskPii('id 1100500123456');
+  assert.equal(count, 1);
+  assert.equal(unmaskPii(text), 'id 1100500123456');
+});
+
+test('unknown tokens are left as-is by unmaskPii', () => {
+  assert.equal(unmaskPii('token PII_ID_deadbeef here', new Map()), 'token PII_ID_deadbeef here');
+  assert.equal(unmaskPii('plain text, nothing to restore', new Map()), 'plain text, nothing to restore');
+});
+
+/* ---------------- maskPii: values that must not be masked ---------------- */
+
+test('does not mask digit runs of the wrong length or glued to letters', () => {
+  const vault = new Map();
+  const cases = [
+    '123456789012', // 12 digits
+    '12345678901234', // 14 digits
+    '70319820', // 8 digits
+    '2026-09-18', // a date, not a dashed ID/account
+    '0105565001560abc', // 13 digits glued to letters
+    'abc1100500123456', // 13 digits glued to a letter in front
+    '1123-4-56789-0', // bank shape inside a longer dashed run
+    '123-4-56789-01' // bank shape as the head of a longer dashed run
+  ];
+  for (const input of cases) {
+    assert.deepEqual(maskPii(input, vault), { text: input, count: 0 }, input);
+  }
+  // Note: a millisecond timestamp such as 1733990000000 is a standalone
+  // 13-digit run, so it WILL be masked. That is acceptable (it round-trips
+  // through the vault), so it is deliberately not asserted here.
+});
+
+/* ---------------- unmaskPii inside JSON tool calls ---------------- */
+
+test('unmaskPii restores tokens inside a JSON tool-call arguments string', () => {
+  const vault = new Map();
+  const { text: maskedPrompt } = maskPii(`$row = ['id' => '1100500123456'];`, vault);
+  const token = maskedPrompt.match(/PII_ID_[0-9a-f]{8}/)[0];
+
+  const reply = JSON.stringify({
+    name: 'edit_file',
+    arguments: { old_string: `$row = ['id' => '${token}'];`, new_string: `$row = ['id' => '${token}', 'ok' => true];` }
+  });
+  const restored = unmaskPii(reply, vault);
+  const parsed = JSON.parse(restored);
+  assert.equal(parsed.arguments.old_string, `$row = ['id' => '1100500123456'];`);
+  assert.equal(parsed.arguments.new_string, `$row = ['id' => '1100500123456', 'ok' => true];`);
+});
+
+/* ---------------- isPiiMaskEnabled ---------------- */
+
+test('isPiiMaskEnabled: env forces on/off, unset means Gemini Enterprise only', () => {
+  assert.equal(isPiiMaskEnabled('Gemini Enterprise', {}), true);
+  assert.equal(isPiiMaskEnabled('Gemini', {}), false);
+  assert.equal(isPiiMaskEnabled(undefined, {}), false);
+  assert.equal(isPiiMaskEnabled('Gemini', { BRIDGE_MASK_PII: '1' }), true);
+  assert.equal(isPiiMaskEnabled('Gemini Enterprise', { BRIDGE_MASK_PII: '0' }), false);
+  assert.equal(isPiiMaskEnabled(undefined, { BRIDGE_MASK_PII: '1' }), true);
+});
+
+/* ---------------- prompt builder integration ---------------- */
+
+const TOOLS = [
+  {
+    type: 'function',
+    function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }
+  }
+];
+const sys = { role: 'system', content: 'You are an agent.' };
+const user = { role: 'user', content: 'What is in test.php?' };
+const call = { id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"test.php"}' } };
+const assistant = { role: 'assistant', content: null, tool_calls: [call] };
+const piiToolResult = {
+  role: 'tool',
+  tool_call_id: 'call_1',
+  content: `<?php $id = '1100500123456'; $acct = '123-4-56789-0'; ?>`
+};
+const MESSAGES = [sys, user, assistant, piiToolResult];
+
+test('full prompt masks IDs for Gemini Enterprise but keeps them for Gemini', () => {
+  withMaskEnv(undefined, () => {
+    const enterprise = buildFullPrompt(MESSAGES, { tools: TOOLS, platform: 'Gemini Enterprise' });
+    assert.ok(!enterprise.includes('1100500123456'), enterprise);
+    assert.ok(!enterprise.includes('123-4-56789-0'), enterprise);
+    assert.match(enterprise, /PII_ID_[0-9a-f]{8}/);
+    assert.match(enterprise, /PII_ACCT_[0-9a-f]{8}/);
+
+    const gemini = buildFullPrompt(MESSAGES, { tools: TOOLS, platform: 'Gemini' });
+    assert.ok(gemini.includes('1100500123456'), gemini);
+    assert.ok(gemini.includes('123-4-56789-0'), gemini);
+  });
+});
+
+test('BRIDGE_MASK_PII=0 disables masking for Gemini Enterprise; =1 forces it for Gemini', () => {
+  withMaskEnv('0', () => {
+    const text = buildFullPrompt(MESSAGES, { tools: TOOLS, platform: 'Gemini Enterprise' });
+    assert.ok(text.includes('1100500123456'), text);
+  });
+  withMaskEnv('1', () => {
+    const text = buildFullPrompt(MESSAGES, { tools: TOOLS, platform: 'Gemini' });
+    assert.ok(!text.includes('1100500123456'), text);
+    assert.match(text, /PII_ID_[0-9a-f]{8}/);
+  });
+});
+
+test('an explicit maskPii:false option skips masking', () => {
+  withMaskEnv(undefined, () => {
+    const text = buildFullPrompt(MESSAGES, { tools: TOOLS, platform: 'Gemini Enterprise', maskPii: false });
+    assert.ok(text.includes('1100500123456'), text);
+  });
+});
+
+test('the lone-user-message early return is masked too', () => {
+  withMaskEnv(undefined, () => {
+    const text = buildFullPrompt([{ role: 'user', content: 'my id is 1100500123456' }], { platform: 'Gemini Enterprise' });
+    assert.ok(!text.includes('1100500123456'), text);
+    assert.match(text, /PII_ID_[0-9a-f]{8}/);
+  });
+});
+
+test('delta prompt and correction prompts mask for Gemini Enterprise', () => {
+  withMaskEnv(undefined, () => {
+    const delta = buildDeltaPrompt([piiToolResult], {
+      tools: TOOLS,
+      allMessages: MESSAGES,
+      platform: 'Gemini Enterprise'
+    });
+    assert.ok(!delta.includes('1100500123456'), delta);
+    assert.match(delta, /PII_ID_[0-9a-f]{8}/);
+
+    const correction = buildCorrection(['the id 1100500123456 was not quoted'], TOOLS, { platform: 'Gemini Enterprise' });
+    assert.ok(!correction.includes('1100500123456'), correction);
+    assert.match(correction, /PII_ID_[0-9a-f]{8}/);
+  });
+});
