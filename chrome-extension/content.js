@@ -2659,6 +2659,18 @@
       return false;
     };
 
+    // Poll instead of sleeping the full window: return as soon as the page
+    // shows the turn started, keep the same upper bound before the next
+    // fallback so a slow page is never sent the prompt twice.
+    const waitSubmissionStarted = async (maxWaitMs, pollMs = 50) => {
+      const deadline = Date.now() + maxWaitMs;
+      while (Date.now() < deadline) {
+        if (didSubmissionStart()) return true;
+        await bridgeSleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+      }
+      return didSubmissionStart();
+    };
+
     logStatus('submitPrompt: waiting for send button...');
     const waitForSendButton = async (timeoutMs) => {
       const start = Date.now();
@@ -2700,8 +2712,7 @@
       // 1. Simulated human pointer click
       logStatus('submitPrompt: clicking send button');
       simulateHumanClick(sendBtn);
-      await bridgeSleep(1200);
-      if (didSubmissionStart()) {
+      if (await waitSubmissionStarted(1200)) {
         logStatus('submitPrompt: started after simulateHumanClick');
         return submitSnapshot;
       }
@@ -2712,8 +2723,7 @@
       } catch (e) {
         logStatus('submitPrompt: click threw ' + (e && e.message));
       }
-      await bridgeSleep(1000);
-      if (didSubmissionStart()) {
+      if (await waitSubmissionStarted(1000)) {
         logStatus('submitPrompt: started after sendBtn.click()');
         return submitSnapshot;
       }
@@ -2721,8 +2731,7 @@
       if (sendBtn.form && typeof sendBtn.form.requestSubmit === 'function') {
         try {
           sendBtn.form.requestSubmit(sendBtn);
-          await bridgeSleep(1000);
-          if (didSubmissionStart()) {
+          if (await waitSubmissionStarted(1000)) {
             logStatus('submitPrompt: started after form.requestSubmit');
             return submitSnapshot;
           }
@@ -2740,8 +2749,7 @@
           logStatus(`submitPrompt: trying trusted click at (${x}, ${y})`);
           const clickRes = await sendRuntimeMessage({ type: 'TRUSTED_CLICK', x, y });
           logStatus(`submitPrompt: trusted click result=${JSON.stringify(clickRes)}`);
-          await bridgeSleep(1200);
-          if (didSubmissionStart()) {
+          if (await waitSubmissionStarted(1200)) {
             logStatus('submitPrompt: started after trusted click');
             return submitSnapshot;
           }
@@ -2759,8 +2767,7 @@
       logStatus('submitPrompt: trying trusted Enter key');
       const keyRes = await sendRuntimeMessage({ type: 'TRUSTED_KEY' });
       logStatus(`submitPrompt: trusted Enter result=${JSON.stringify(keyRes)}`);
-      await bridgeSleep(1200);
-      if (didSubmissionStart()) {
+      if (await waitSubmissionStarted(1200)) {
         logStatus('submitPrompt: started after trusted Enter');
         return submitSnapshot;
       }
@@ -3204,7 +3211,7 @@
     let last = value();
     let since = Date.now();
     while (Date.now() - t0 < timeoutMs) {
-      await sleep(250);
+      await sleep(100);
       const v = value();
       if (v !== last) {
         last = v;
@@ -3302,11 +3309,11 @@
       const target = thread.target || {};
       await waitFor(() => currentAdapter.findInputBox(), 20000);
       if (target.mode === 'new') {
-        await sleep(800);
+        await sleep(250);
         // Let the freshly loaded page finish swapping chats before the
         // blank check: a lingering summary from the previous chat must
         // not be mistaken for (or hidden behind) the blank state.
-        await waitStable(() => currentAdapter.getResponseCount(), 1000, 6000);
+        await waitStable(() => currentAdapter.getResponseCount(), 500, 6000);
         if (!isBlankChat()) throw new Error(`Could not open a new ${platform} chat.`);
       } else if (target.mode === 'continue' && target.url) {
         if (!samePath(location.href, target.url)) throw new Error(`Could not reopen the ${platform} conversation ${target.url}`);
@@ -3322,12 +3329,12 @@
       if (btn) {
         btn.click();
         if (await waitFor(() => isBlankChat() && currentAdapter.findInputBox(), 6000)) {
-          await sleep(600);
+          await sleep(150);
           // The SPA may only momentarily look blank while it swaps the
           // old conversation out. Wait for the response count to settle
           // and re-check blank before trusting it; the pre-send identity
           // snapshot in submitPrompt is the final guard either way.
-          await waitStable(() => currentAdapter.getResponseCount(), 1000, 6000);
+          await waitStable(() => currentAdapter.getResponseCount(), 400, 6000);
           if (isBlankChat()) return 'ok';
         }
       }
@@ -3449,7 +3456,7 @@
         ? Math.floor((hasFiles ? 2500 : 1200) + Math.random() * 1200)
         : hasFiles
         ? 1200
-        : 300;
+        : 100; // submitPrompt still waits for an enabled send button
       await sleep(delayMs);
 
       const submitSnapshot = await submitPrompt(baselineText);

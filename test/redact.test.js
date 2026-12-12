@@ -801,3 +801,30 @@ test('BRIDGE_REDACT_SECRETS=0 leaves tool results untouched end to end', { timeo
   const prompt = tab.prompts[tab.prompts.length - 1];
   assert.ok(prompt.text.includes('hunter2-secret'));
 });
+
+test('ternary branches and type annotations are code, not secrets', () => {
+  const keep = [
+    'return original === undefined ? token : original;',
+    'function auth(token: string) {}',
+    '  password: number;',
+    '  password: string | undefined;',
+    'def f(token: str, secret: bytes): pass',
+  ];
+  for (const s of keep) assert.equal(redactSecrets(s).text, s);
+  assert.equal(redactSecrets('api_token: abcdef123456').text, 'api_token: [REDACTED]');
+});
+
+test('compared literals are redacted for Gemini Enterprise tool results only', () => {
+  const src = 'if (password === "hunter2-secret") {}';
+  assert.equal(redactSecrets(src).text, src);
+  assert.equal(redactSecrets(src, { comparisons: true }).text, 'if (password === "[REDACTED]") {}');
+  assert.equal(redactSecrets("'s3cret-value' != user.apiKey", { comparisons: true }).text, "'[REDACTED]' != user.apiKey");
+  assert.equal(redactSecrets('if (name === "longusername") {}', { comparisons: true }).count, 0);
+  const msgs = [
+    { role: 'user', content: 'read it' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: src }
+  ];
+  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini Enterprise' }).includes('password === "[REDACTED]"'));
+  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini' }).includes('hunter2-secret'));
+});

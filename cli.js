@@ -96,10 +96,35 @@ function getMimeType(filePath) {
   return MIME_MAP[ext] || 'application/octet-stream';
 }
 
+// Uploaded files live in memory as base64 until used. Bound them so a
+// long-running bridge does not grow without limit: oldest go first.
 const stagedFiles = new Map();
+const STAGED_FILE_TTL_MS = 60 * 60 * 1000;
+const STAGED_FILES_MAX = 50;
+const STAGED_BYTES_MAX = 200 * 1024 * 1024;
+
+function pruneStagedFiles(now = Date.now()) {
+  let total = 0;
+  for (const [id, f] of stagedFiles) {
+    if (now - (f.stagedAt || 0) > STAGED_FILE_TTL_MS) stagedFiles.delete(id);
+    else total += f.size || 0;
+  }
+  for (const [id, f] of stagedFiles) {
+    if (stagedFiles.size <= STAGED_FILES_MAX && total <= STAGED_BYTES_MAX) break;
+    stagedFiles.delete(id);
+    total -= f.size || 0;
+  }
+}
+
+function stageFile(fileId, f) {
+  f.stagedAt = Date.now();
+  stagedFiles.set(fileId, f);
+  pruneStagedFiles(f.stagedAt);
+}
 
 function resolveFileItem(item, index = 1) {
   if (!item) return null;
+  pruneStagedFiles();
 
   // Staged file reference by ID (e.g. file-...)
   if (typeof item === 'string' && stagedFiles.has(item)) {
@@ -253,6 +278,9 @@ ENVIRONMENT:
   BRIDGE_PARAM_DESC_CHARS   cap per parameter description, 0 = full (default: 120)
   BRIDGE_REDACT_SECRETS     redact secrets in tool results/attachments before
                             they reach the webchat (default: on, 0 = off)
+  BRIDGE_REDACT_COMPARISONS also redact literals compared to sensitive names
+                            (password === "...") in tool results
+                            (default: on for Gemini Enterprise, 0 = off, 1 = all)
   BRIDGE_MASK_PII           reversible masking of Thai IDs/bank numbers in
                             prompts (default: on for Gemini Enterprise only,
                             1 = on everywhere, 0 = off)
@@ -391,7 +419,27 @@ const TAB_WAIT_MS = envInt('BRIDGE_TAB_WAIT_MS', 10000);
 
 let lastThreadSaveWarnAt = 0;
 /** Saves the thread stores after a recorded turn; save failures never fail the request. */
+// Saves are debounced: a burst of turns (parallel tabs, tool loops) writes
+// the file once, off the request path. Pending saves flush on exit.
+let threadSaveTimer = null;
 function persistThreadStores() {
+  if (!THREADS_FILE || threadSaveTimer) return;
+  threadSaveTimer = setTimeout(flushThreadStores, 1000);
+  if (typeof threadSaveTimer.unref === 'function') threadSaveTimer.unref();
+}
+process.on('exit', () => {
+  if (threadSaveTimer) flushThreadStores();
+});
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.once(sig, () => {
+    if (threadSaveTimer) flushThreadStores();
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  });
+}
+
+function flushThreadStores() {
+  if (threadSaveTimer) clearTimeout(threadSaveTimer);
+  threadSaveTimer = null;
   if (!THREADS_FILE) return;
   const err = saveThreadStores(threadStoresByPlatform, THREADS_FILE);
   if (!err) return;
@@ -1554,7 +1602,16 @@ async function completeChat(payload, options = {}) {
     let deltaRedacted = 0;
     let fullBreakdown = null;
     let deltaBreakdown = null;
-    const fullText = promptBuilder.buildFullPrompt(messages, {
+    // A continue turn sends only the delta; the full transcript is needed
+    // just for the usage estimate, so when the thread already knows its
+    // size from the last turn, estimate instead of rebuilding (and
+    // re-redacting) the whole history every turn.
+    const priorThread = plan.mode === 'continue' ? plan.thread : null;
+    const canSkipFull = Boolean(priorThread && priorThread.transcriptChars > 0);
+    const priorChars = canSkipFull
+      ? priorThread.transcriptChars + ((priorThread.reply && priorThread.reply.text) || '').length
+      : 0;
+    const fullText = canSkipFull ? '' : promptBuilder.buildFullPrompt(messages, {
       tools: offeredTools,
       toolChoice,
       toolDoc: TOOL_DOC,
@@ -1598,6 +1655,7 @@ async function completeChat(payload, options = {}) {
     // (delta when continuing, full otherwise) drives the log line below
     // and the usage-log breakdown field (success and failed lines).
     const sentBreakdown = plan.mode === 'continue' ? deltaBreakdown : fullBreakdown;
+    const fullChars = canSkipFull ? priorChars + promptText.length : fullText.length;
     logBreakdownTokens = usageLib.breakdownTokens(sentBreakdown);
 
     const redactedSecretsCount =
@@ -1733,6 +1791,7 @@ async function completeChat(payload, options = {}) {
         url: result.url,
         platform,
         desiredModel,
+        transcriptChars: fullChars,
         reply: { ids: toolCalls.map((c) => c.id), text: parsed.content }
       });
       // Keep the on-disk threads in step so a restart continues this
@@ -1744,6 +1803,7 @@ async function completeChat(payload, options = {}) {
 
     const tokenUsage = usageLib.computeUsage({
       fullText,
+      fullChars,
       sentText: promptText,
       threadMode: plan.mode,
       recorded: threadRecorded,
@@ -2526,7 +2586,7 @@ function start() {
           const stagedResults = [];
           for (const f of filesToStage) {
             const fileId = `file-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-            stagedFiles.set(fileId, f);
+            stageFile(fileId, f);
             stagedResults.push({
               id: fileId,
               object: 'file',
