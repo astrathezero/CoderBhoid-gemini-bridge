@@ -46,6 +46,8 @@ Options:
   --platform <name>  Only platforms whose name contains <name>
                      (case-insensitive substring)
   --json             Machine-readable JSON output of the same data
+  --by-source        Group prompt composition by source (openai/anthropic)
+                     in addition to platform and model
   -h, --help         Show this help
 
 Token numbers are estimates from character counts (ceil(chars/4)).`;
@@ -114,6 +116,42 @@ function usageNumbers(entry) {
     transcript_tokens: numValue(u.transcript_tokens),
     cache_read_input_tokens: numValue(u.cache_read_input_tokens)
   };
+}
+
+/* Prompt composition breakdown, as stored on usage lines written by the
+ * bridge: token estimates under *_tokens keys. Character-key breakdowns are
+ * also accepted and converted with ceil(chars/4), mirroring lib/usage.js. */
+const BREAKDOWN_TOKEN_KEYS = [
+  'system_tokens',
+  'tools_tokens',
+  'tool_results_tokens',
+  'conversation_tokens',
+  'framing_tokens'
+];
+const BREAKDOWN_CHAR_TO_TOKEN = {
+  system: 'system_tokens',
+  tools: 'tools_tokens',
+  tool_results: 'tool_results_tokens',
+  conversation: 'conversation_tokens',
+  framing: 'framing_tokens'
+};
+
+function breakdownTokensOf(entry) {
+  const b = entry && entry.breakdown;
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return null;
+  const out = {};
+  for (const k of BREAKDOWN_TOKEN_KEYS) out[k] = 0;
+  if (BREAKDOWN_TOKEN_KEYS.some((k) => k in b)) {
+    for (const k of BREAKDOWN_TOKEN_KEYS) out[k] = Math.max(0, numValue(b[k]));
+    return out;
+  }
+  if (Object.keys(BREAKDOWN_CHAR_TO_TOKEN).some((k) => k in b)) {
+    for (const [charKey, tokenKey] of Object.entries(BREAKDOWN_CHAR_TO_TOKEN)) {
+      out[tokenKey] = Math.ceil(Math.max(0, numValue(b[charKey])) / 4);
+    }
+    return out;
+  }
+  return null;
 }
 
 /* ---------- parsing ---------- */
@@ -214,11 +252,14 @@ function emptyDayTotals() {
  * @param {object} [opts]
  * @param {number} [opts.days]      Only the last N local days (today included).
  * @param {string} [opts.platform]  Case-insensitive platform substring filter.
+ * @param {boolean} [opts.bySource] Also group prompt composition by the
+ *   entry source (openai/anthropic/...).
  * @param {Date|string|number} [opts.now]  "Now" for the open window, the
  *   --days cutoff and generatedAt. Defaults to the current time.
  * @returns {{generatedAt: string, skipped: number, corrupt: number,
- *   filters: {days: number|null, platform: string|null},
- *   byDay: Array, totals: object, windows: Array, quotaEstimates: Array}}
+ *   filters: {days: number|null, platform: string|null, bySource: boolean},
+ *   byDay: Array, totals: object, windows: Array, quotaEstimates: Array,
+ *   composition: {skipped: number, rows: Array, totals: Array}}}
  *
  * Windows are computed per platform in entry order: a window starts at the
  * first request after the previous quota event of that platform (or at the
@@ -254,6 +295,7 @@ function buildReport(entries, opts = {}) {
       ? null
       : String(options.platform);
   const needle = platformFilter ? platformFilter.toLowerCase() : null;
+  const bySource = Boolean(options.bySource || options['by-source'] || options.by_source);
   const cutoffMs =
     days === null ? null : new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1)).getTime();
 
@@ -421,15 +463,117 @@ function buildReport(entries, opts = {}) {
     });
   }
 
+  // --- C. prompt composition by platform + model (+ source) ---
+  // Request lines carrying a breakdown, split into full (thread != continue)
+  // and delta (thread === 'continue') rows per group. Quota events are not
+  // requests and never count here; request lines without a breakdown are
+  // ignored and counted in composition.skipped.
+  const emptyCompSums = () => ({
+    requests: 0,
+    sent_tokens: 0,
+    system_tokens: 0,
+    tools_tokens: 0,
+    tool_results_tokens: 0,
+    conversation_tokens: 0,
+    framing_tokens: 0
+  });
+  const compRow = (ids, kind, sums) => {
+    const n = sums.requests || 1;
+    const avg = (v) => Math.round(v / n);
+    const share = (v) => (sums.sent_tokens > 0 ? Math.round((v / sums.sent_tokens) * 100) : 0);
+    return {
+      platform: ids.platform,
+      model: ids.model,
+      served_model: ids.served_model,
+      source: ids.source,
+      kind,
+      requests: sums.requests,
+      avg_sent_tokens: avg(sums.sent_tokens),
+      avg_system_tokens: avg(sums.system_tokens),
+      avg_tools_tokens: avg(sums.tools_tokens),
+      avg_tool_results_tokens: avg(sums.tool_results_tokens),
+      avg_conversation_tokens: avg(sums.conversation_tokens),
+      avg_framing_tokens: avg(sums.framing_tokens),
+      system_share_pct: share(sums.system_tokens),
+      tools_share_pct: share(sums.tools_tokens)
+    };
+  };
+  const compGroups = new Map();
+  const compTotalsByKind = { full: emptyCompSums(), delta: emptyCompSums() };
+  let compositionSkipped = 0;
+  for (const p of prepared) {
+    if (p.quota) continue;
+    const b = breakdownTokensOf(p.entry);
+    if (!b) {
+      compositionSkipped++;
+      continue;
+    }
+    const modelStr =
+      p.entry.model === undefined || p.entry.model === null || String(p.entry.model) === ''
+        ? 'unknown'
+        : String(p.entry.model);
+    const sourceStr =
+      p.entry.source === undefined || p.entry.source === null || String(p.entry.source) === ''
+        ? 'unknown'
+        : String(p.entry.source);
+    const kind = p.entry.thread === 'continue' ? 'delta' : 'full';
+    const key = `${p.platform}\0${modelStr}\0${bySource ? sourceStr : ''}`;
+    let group = compGroups.get(key);
+    if (!group) {
+      group = {
+        platform: p.platform,
+        model: modelStr,
+        source: bySource ? sourceStr : null,
+        servedValues: new Set(),
+        kinds: new Map()
+      };
+      compGroups.set(key, group);
+    }
+    if (typeof p.entry.served_model === 'string' && p.entry.served_model !== '') {
+      group.servedValues.add(p.entry.served_model);
+    }
+    let sums = group.kinds.get(kind);
+    if (!sums) group.kinds.set(kind, (sums = emptyCompSums()));
+    const sent = usageNumbers(p.entry).sent_tokens;
+    for (const target of [sums, compTotalsByKind[kind]]) {
+      target.requests++;
+      target.sent_tokens += sent;
+      for (const k of BREAKDOWN_TOKEN_KEYS) target[k] += b[k] || 0;
+    }
+  }
+  const compositionRows = [];
+  for (const group of compGroups.values()) {
+    let servedModel = null;
+    if (group.servedValues.size === 1) {
+      const only = [...group.servedValues][0];
+      if (only !== group.model) servedModel = only;
+    }
+    const ids = { platform: group.platform, model: group.model, served_model: servedModel, source: group.source };
+    for (const kind of ['full', 'delta']) {
+      const sums = group.kinds.get(kind);
+      if (!sums) continue;
+      compositionRows.push(compRow(ids, kind, sums));
+    }
+  }
+  const compositionTotals = [];
+  for (const kind of ['full', 'delta']) {
+    const sums = compTotalsByKind[kind];
+    if (!sums.requests) continue;
+    // Totals aggregate every source when grouping by source, so source is null.
+    compositionTotals.push(compRow({ platform: 'Total', model: null, served_model: null, source: null }, kind, sums));
+  }
+  const composition = { skipped: compositionSkipped, rows: compositionRows, totals: compositionTotals };
+
   return {
     generatedAt: now.toISOString(),
     skipped,
     corrupt,
-    filters: { days, platform: platformFilter },
+    filters: { days, platform: platformFilter, bySource },
     byDay,
     totals,
     windows,
-    quotaEstimates
+    quotaEstimates,
+    composition
   };
 }
 
@@ -462,6 +606,24 @@ function formatTextReport(report, opts = {}) {
   const estimates = report.quotaEstimates || report.estimates || [];
   const totals = zeroTotalsOf(report);
   const skipped = firstNumber(report, ['skipped', 'skippedLines']) || 0;
+  // Prompt composition (section C): tolerate a bare rows array as well as
+  // the {skipped, rows, totals} object buildReport produces.
+  let compRows = [];
+  let compTotals = [];
+  let compSkipped = 0;
+  if (Array.isArray(report.composition)) {
+    compRows = report.composition;
+    compTotals = report.compositionTotals || [];
+    compSkipped = firstNumber(report, ['compositionSkipped']) || 0;
+  } else if (report.composition && typeof report.composition === 'object') {
+    compRows = report.composition.rows || [];
+    compTotals = report.composition.totals || [];
+    compSkipped = numValue(report.composition.skipped);
+  }
+  const compBySource =
+    (report.filters && report.filters.bySource) ||
+    compRows.some((r) => r && r.source !== undefined && r.source !== null) ||
+    compTotals.some((r) => r && r.source !== undefined && r.source !== null);
 
   let timeZone = 'local';
   try {
@@ -546,6 +708,53 @@ function formatTextReport(report, opts = {}) {
         `minimum ${formatNumber(e.min_requests)} requests and ~${formatNumber(e.min_sent_tokens)} sent tokens per window.`
     );
   }
+  lines.push('');
+  lines.push('C. Prompt composition by provider and model');
+  if (compRows.length === 0 && compTotals.length === 0) {
+    lines.push('(no prompt composition data)');
+  } else {
+    const headers = [
+      'Platform',
+      'Model',
+      ...(compBySource ? ['Source'] : []),
+      'Kind',
+      'Requests',
+      'Avg sent tokens',
+      'Avg system tokens',
+      'Avg tools tokens',
+      'Avg tool results tokens',
+      'Avg conversation tokens',
+      'System share (%)',
+      'Tools share (%)'
+    ];
+    const compLine = (r, isTotal) => {
+      const modelLabel = isTotal
+        ? ''
+        : `${r.model || 'unknown'}${r.served_model && r.served_model !== r.model ? ` (${r.served_model})` : ''}`;
+      return [
+        r.platform || (isTotal ? 'Total' : 'unknown'),
+        modelLabel,
+        ...(compBySource ? [r.source || ''] : []),
+        r.kind || '',
+        formatNumber(r.requests),
+        formatNumber(r.avg_sent_tokens),
+        formatNumber(r.avg_system_tokens),
+        formatNumber(r.avg_tools_tokens),
+        formatNumber(r.avg_tool_results_tokens),
+        formatNumber(r.avg_conversation_tokens),
+        `${formatNumber(r.system_share_pct)}%`,
+        `${formatNumber(r.tools_share_pct)}%`
+      ];
+    };
+    const tableRows = [
+      ...compRows.map((r) => compLine(r, false)),
+      ...compTotals.map((r) => compLine({ ...r, platform: r.platform || 'Total' }, true))
+    ];
+    lines.push(...renderTable(headers, tableRows));
+  }
+  lines.push(
+    `Skipped ${formatNumber(compSkipped)} request line(s) without a prompt breakdown (older lines).`
+  );
   lines.push(
     'Token numbers are estimates from character counts (ceil(chars/4)), not exact counts reported by the webchat; ' +
       'treat the quota estimate as rough.'
@@ -557,7 +766,7 @@ function formatTextReport(report, opts = {}) {
 /* ---------- CLI ---------- */
 
 function parseArgs(argv) {
-  const args = { file: undefined, days: undefined, platform: undefined, json: false, help: false };
+  const args = { file: undefined, days: undefined, platform: undefined, json: false, help: false, bySource: false };
   const list = Array.isArray(argv) ? argv : [];
   const valueAfter = (i, flag) => {
     if (i + 1 >= list.length) throw new Error(`${flag} requires a value`);
@@ -569,6 +778,8 @@ function parseArgs(argv) {
       args.help = true;
     } else if (arg === '--json') {
       args.json = true;
+    } else if (arg === '--by-source' || arg === '--bySource') {
+      args.bySource = true;
     } else if (arg === '--file') {
       args.file = valueAfter(i, '--file');
       i++;
@@ -620,12 +831,14 @@ function emptyJsonReport(args, now) {
     corrupt: 0,
     filters: {
       days: args && args.days !== undefined ? args.days : null,
-      platform: args && args.platform ? String(args.platform) : null
+      platform: args && args.platform ? String(args.platform) : null,
+      bySource: Boolean(args && args.bySource)
     },
     byDay: [],
     totals: emptyDayTotals(),
     windows: [],
-    quotaEstimates: []
+    quotaEstimates: [],
+    composition: { skipped: 0, rows: [], totals: [] }
   };
 }
 
@@ -674,7 +887,7 @@ function main(argv) {
   }
 
   const parsed = parseLines(text);
-  const report = buildReport(parsed, { days: args.days, platform: args.platform, now: new Date() });
+  const report = buildReport(parsed, { days: args.days, platform: args.platform, bySource: args.bySource, now: new Date() });
   if (args.json) console.log(JSON.stringify(report, null, 2));
   else console.log(formatTextReport(report, { file: displayPath }));
   return 0;

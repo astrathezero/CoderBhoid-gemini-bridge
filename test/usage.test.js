@@ -298,6 +298,99 @@ test('quota windows are seeded from an existing log file', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('breakdown field is stored on success and failed lines and summed in summary', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-'));
+  const file = path.join(dir, 'usage.jsonl');
+  const rec = new usage.UsageRecorder({ filePath: file });
+  const u = usage.computeUsage({ fullText: chars(4000), sentText: chars(4000), replies: [chars(40)] });
+  const breakdown = {
+    system_tokens: 700,
+    tools_tokens: 200,
+    tool_results_tokens: 50,
+    conversation_tokens: 40,
+    framing_tokens: 10
+  };
+  rec.record({
+    source: 'openai',
+    platform: 'Gemini Enterprise',
+    model: 'gemini-enterprise',
+    served_model: 'Gemini Enterprise (Auto)',
+    thread: 'new',
+    breakdown,
+    usage: u
+  });
+  const failedUsage = { ...u, input_tokens: 0, output_tokens: 0, transcript_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, sent_tokens: 25 };
+  rec.recordFailed({
+    source: 'openai',
+    platform: 'Gemini Enterprise',
+    model: 'gemini-enterprise',
+    thread: 'continue',
+    error: '502',
+    breakdown: { system_tokens: 5, tools_tokens: 0, tool_results_tokens: 10, conversation_tokens: 7, framing_tokens: 3 },
+    usage: failedUsage
+  });
+  // A line without a breakdown omits the field entirely.
+  rec.record({ source: 'anthropic', platform: 'Claude', model: 'claude-x', usage: u });
+
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 3);
+  assert.deepEqual(lines[0].breakdown, breakdown);
+  assert.equal(lines[1].ok, false);
+  assert.deepEqual(lines[1].breakdown, { system_tokens: 5, tools_tokens: 0, tool_results_tokens: 10, conversation_tokens: 7, framing_tokens: 3 });
+  assert.equal('breakdown' in lines[2], false, 'unknown breakdown is omitted, not zero-filled on the line');
+
+  // Character-count breakdowns are converted to token estimates (ceil/4).
+  rec.record({
+    source: 'openai',
+    platform: 'Gemini',
+    model: 'gemini-web',
+    breakdown: { system: 401, tools: 400, tool_results: 0, conversation: 8, framing: 1 },
+    usage: u
+  });
+  const lines2 = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines2[3].breakdown, {
+    system_tokens: 101,
+    tools_tokens: 100,
+    tool_results_tokens: 0,
+    conversation_tokens: 2,
+    framing_tokens: 1
+  });
+
+  const s = rec.summary();
+  assert.deepEqual(s.totals.breakdown, {
+    system_tokens: 700 + 5 + 101,
+    tools_tokens: 200 + 0 + 100,
+    tool_results_tokens: 50 + 10,
+    conversation_tokens: 40 + 7 + 2,
+    framing_tokens: 10 + 3 + 1
+  });
+  assert.deepEqual(s.by_platform['Gemini Enterprise'].breakdown, {
+    system_tokens: 705,
+    tools_tokens: 200,
+    tool_results_tokens: 60,
+    conversation_tokens: 47,
+    framing_tokens: 13
+  });
+  assert.deepEqual(s.by_platform.Claude.breakdown, {
+    system_tokens: 0,
+    tools_tokens: 0,
+    tool_results_tokens: 0,
+    conversation_tokens: 0,
+    framing_tokens: 0
+  });
+  assert.deepEqual(s.by_model['gemini-enterprise'].breakdown, s.by_platform['Gemini Enterprise'].breakdown);
+  assert.deepEqual(s.by_model['gemini-web'].breakdown, {
+    system_tokens: 101,
+    tools_tokens: 100,
+    tool_results_tokens: 0,
+    conversation_tokens: 2,
+    framing_tokens: 1
+  });
+  assert.deepEqual(usage.breakdownTokens({ system: 401, tools: 400, tool_results: 0, conversation: 8, framing: 1, total: 810 }), lines2[3].breakdown);
+  assert.equal(usage.breakdownTokens(null), null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('BRIDGE_USAGE_LOG resolution', () => {
   assert.equal(usage.resolveLogPath(undefined, '/d/u.jsonl'), '/d/u.jsonl');
   assert.equal(usage.resolveLogPath('off', '/d/u.jsonl'), null);

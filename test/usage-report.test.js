@@ -9,7 +9,8 @@ const { spawnSync } = require('node:child_process');
 const {
   parseLines,
   buildReport,
-  formatTextReport
+  formatTextReport,
+  parseArgs
 } = require('../scripts/usage-report');
 
 // Fixed local base time (2026-01-15 10:00 local). Offsets are in minutes.
@@ -34,13 +35,21 @@ function req(atIso, opts = {}) {
     out = 0,
     transcript = 0,
     cacheRead = 0,
-    fixes = 0
+    fixes = 0,
+    model = 'test-model',
+    source = 'openai',
+    served_model,
+    thread,
+    breakdown
   } = opts;
   return {
     at: atIso,
-    source: 'openai',
+    source,
     platform,
-    model: 'test-model',
+    model,
+    ...(served_model !== undefined ? { served_model } : {}),
+    ...(thread !== undefined ? { thread } : {}),
+    ...(breakdown !== undefined ? { breakdown } : {}),
     fixes,
     ...(ok !== undefined ? { ok } : {}),
     ...(error !== undefined ? { error } : {}),
@@ -307,6 +316,7 @@ test('--json shape is stable (pure report and CLI)', () => {
   const report = reportFor(entries);
   assert.deepEqual(Object.keys(report).sort(), [
     'byDay',
+    'composition',
     'corrupt',
     'filters',
     'generatedAt',
@@ -315,6 +325,7 @@ test('--json shape is stable (pure report and CLI)', () => {
     'totals',
     'windows'
   ]);
+  assert.deepEqual(report.composition, { skipped: 2, rows: [], totals: [] });
   assert.deepEqual(Object.keys(report.byDay[0]).sort(), [
     'cache_read_input_tokens',
     'date',
@@ -381,6 +392,7 @@ test('missing or empty file prints one line and exits 0', () => {
     const missingJson = JSON.parse(missingJsonRun.stdout);
     assert.deepEqual(Object.keys(missingJson).sort(), [
       'byDay',
+      'composition',
       'corrupt',
       'filters',
       'generatedAt',
@@ -389,6 +401,7 @@ test('missing or empty file prints one line and exits 0', () => {
       'totals',
       'windows'
     ]);
+    assert.deepEqual(missingJson.composition, { skipped: 0, rows: [], totals: [] });
     assert.deepEqual(missingJson.windows, []);
 
     const empty = path.join(dir, 'empty.jsonl');
@@ -397,6 +410,217 @@ test('missing or empty file prints one line and exits 0', () => {
     assert.equal(emptyRun.status, 0, emptyRun.stderr);
     assert.equal(emptyRun.stdout.trim().split('\n').length, 1);
     assert.match(emptyRun.stdout, /No usage data in/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* ---------------- C. prompt composition ---------------- */
+
+const bk = ({ system = 0, tools = 0, tool_results = 0, conversation = 0, framing = 0 } = {}) => ({
+  system_tokens: system,
+  tools_tokens: tools,
+  tool_results_tokens: tool_results,
+  conversation_tokens: conversation,
+  framing_tokens: framing
+});
+
+test('composition groups by platform+model, splits full/delta, totals per kind, skips lines without breakdown', () => {
+  const entries = [
+    req(at(0), {
+      platform: 'Gemini Enterprise',
+      model: 'gemini-enterprise',
+      served_model: 'Gemini Enterprise (Auto)',
+      thread: 'new',
+      sent: 1000,
+      breakdown: bk({ system: 700, tools: 200, tool_results: 50, conversation: 50 })
+    }),
+    req(at(1), {
+      platform: 'Gemini Enterprise',
+      model: 'gemini-enterprise',
+      served_model: 'Gemini Enterprise (Auto)',
+      thread: 'current',
+      sent: 1000,
+      breakdown: bk({ system: 500, tools: 300, tool_results: 100, conversation: 100 })
+    }),
+    req(at(2), {
+      platform: 'Gemini Enterprise',
+      model: 'gemini-enterprise',
+      served_model: 'Gemini Enterprise (Auto)',
+      thread: 'continue',
+      sent: 200,
+      breakdown: bk({ system: 100, tools: 0, tool_results: 50, conversation: 50 })
+    }),
+    // served_model equal to the requested model is not shown.
+    req(at(3), {
+      platform: 'Claude',
+      model: 'claude-x',
+      served_model: 'claude-x',
+      thread: 'new',
+      sent: 400,
+      breakdown: bk({ system: 100, tools: 0, tool_results: 0, conversation: 300 })
+    }),
+    // Older line without breakdown: ignored here, counted as skipped.
+    req(at(4), { platform: 'Claude', model: 'claude-x', thread: 'new', sent: 999 }),
+    // Quota events are not request lines and do not count as skipped here.
+    quota(at(5), 'Claude')
+  ];
+
+  const report = reportFor(entries);
+  assert.equal(report.composition.skipped, 1);
+  assert.equal(report.composition.rows.length, 3);
+
+  const [geFull, geDelta, claudeFull] = report.composition.rows;
+  assert.deepEqual(
+    {
+      platform: geFull.platform,
+      model: geFull.model,
+      served_model: geFull.served_model,
+      source: geFull.source,
+      kind: geFull.kind,
+      requests: geFull.requests,
+      avg_sent_tokens: geFull.avg_sent_tokens,
+      avg_system_tokens: geFull.avg_system_tokens,
+      avg_tools_tokens: geFull.avg_tools_tokens,
+      avg_tool_results_tokens: geFull.avg_tool_results_tokens,
+      avg_conversation_tokens: geFull.avg_conversation_tokens,
+      system_share_pct: geFull.system_share_pct,
+      tools_share_pct: geFull.tools_share_pct
+    },
+    {
+      platform: 'Gemini Enterprise',
+      model: 'gemini-enterprise',
+      served_model: 'Gemini Enterprise (Auto)',
+      source: null,
+      kind: 'full',
+      requests: 2,
+      avg_sent_tokens: 1000,
+      avg_system_tokens: 600,
+      avg_tools_tokens: 250,
+      avg_tool_results_tokens: 75,
+      avg_conversation_tokens: 75,
+      system_share_pct: 60,
+      tools_share_pct: 25
+    }
+  );
+  assert.equal(geDelta.kind, 'delta');
+  assert.equal(geDelta.requests, 1);
+  assert.equal(geDelta.served_model, 'Gemini Enterprise (Auto)');
+  assert.equal(geDelta.avg_sent_tokens, 200);
+  assert.equal(geDelta.system_share_pct, 50);
+  assert.equal(geDelta.tools_share_pct, 0);
+  assert.equal(claudeFull.platform, 'Claude');
+  assert.equal(claudeFull.served_model, null, 'served == model -> omitted');
+
+  // Total row per kind aggregates across groups.
+  assert.equal(report.composition.totals.length, 2);
+  const [fullTotal, deltaTotal] = report.composition.totals;
+  assert.equal(fullTotal.kind, 'full');
+  assert.equal(fullTotal.platform, 'Total');
+  assert.equal(fullTotal.requests, 3);
+  assert.equal(fullTotal.avg_sent_tokens, 800); // (1000+1000+400)/3
+  assert.equal(fullTotal.avg_system_tokens, Math.round(1300 / 3));
+  assert.equal(fullTotal.avg_tools_tokens, Math.round(500 / 3));
+  assert.equal(fullTotal.system_share_pct, Math.round((1300 / 2400) * 100));
+  assert.equal(fullTotal.tools_share_pct, Math.round((500 / 2400) * 100));
+  assert.equal(deltaTotal.kind, 'delta');
+  assert.equal(deltaTotal.requests, 1);
+  assert.equal(deltaTotal.avg_sent_tokens, 200);
+
+  const text = formatTextReport(report, { file: 'usage.jsonl' });
+  assert.match(text, /C\. Prompt composition by provider and model/);
+  assert.match(text, /gemini-enterprise \(Gemini Enterprise \(Auto\)\)/);
+  assert.match(text, /Avg sent tokens/);
+  assert.match(text, /System share \(%\)/);
+  assert.match(text, /Skipped 1 request line\(s\) without a prompt breakdown/);
+  // Total rows are present (one per kind).
+  assert.ok(text.includes('Total'), text);
+});
+
+test('composition omits served_model when it is inconsistent within a group', () => {
+  const entries = [
+    req(at(0), { model: 'm1', served_model: 'served-a', thread: 'new', sent: 100, breakdown: bk({ system: 10 }) }),
+    req(at(1), { model: 'm1', served_model: 'served-b', thread: 'continue', sent: 100, breakdown: bk({ system: 20 }) })
+  ];
+  const report = reportFor(entries);
+  assert.equal(report.composition.rows.length, 2, 'full and delta rows still split');
+  assert.equal(report.composition.rows[0].served_model, null);
+  assert.equal(report.composition.rows[1].served_model, null);
+});
+
+test('composition respects --days and --platform filters', () => {
+  const now = new Date(2026, 0, 16, 12, 0, 0);
+  const mk = (d, h) => new Date(2026, 0, d, h, 0, 0).toISOString();
+  const entries = [
+    req(mk(13, 10), { platform: 'Gemini Enterprise', model: 'ge', thread: 'new', sent: 100, breakdown: bk({ system: 90 }) }),
+    req(mk(16, 9), { platform: 'Gemini Enterprise', model: 'ge', thread: 'new', sent: 200, breakdown: bk({ system: 100 }) }),
+    req(mk(16, 10), { platform: 'Claude', model: 'cx', thread: 'new', sent: 400, breakdown: bk({ system: 200 }) }),
+    req(mk(16, 11), { platform: 'Claude', model: 'cx', thread: 'new', sent: 10 })
+  ];
+
+  const last1 = buildReport(entries, { now, days: 1 });
+  assert.deepEqual(
+    last1.composition.rows.map((r) => r.platform),
+    ['Gemini Enterprise', 'Claude'],
+    'the Jan 13 line is outside the last-day window'
+  );
+  assert.equal(last1.composition.skipped, 1, 'only in-window lines without breakdown count');
+
+  const claudeOnly = buildReport(entries, { now, platform: 'claude' });
+  assert.equal(claudeOnly.composition.rows.length, 1);
+  assert.equal(claudeOnly.composition.rows[0].platform, 'Claude');
+  assert.equal(claudeOnly.composition.skipped, 1);
+});
+
+test('--by-source adds source to the composition grouping (report, args, and CLI --json)', () => {
+  const entries = [
+    req(at(0), { source: 'openai', model: 'm1', thread: 'new', sent: 1000, breakdown: bk({ system: 700 }) }),
+    req(at(1), { source: 'anthropic', model: 'm1', thread: 'new', sent: 500, breakdown: bk({ system: 100 }) }),
+    req(at(2), { source: 'openai', model: 'm1', thread: 'continue', sent: 100, breakdown: bk({ system: 10 }) })
+  ];
+
+  const grouped = reportFor(entries);
+  assert.equal(grouped.composition.rows.length, 2, 'without --by-source, openai+anthropic merge into full+delta');
+  assert.equal(grouped.composition.rows[0].source, null);
+
+  const bySource = reportFor(entries, { bySource: true });
+  assert.equal(bySource.filters.bySource, true);
+  assert.equal(bySource.composition.rows.length, 3);
+  assert.deepEqual(
+    bySource.composition.rows.map((r) => [r.source, r.kind, r.requests]),
+    [
+      ['openai', 'full', 1],
+      ['openai', 'delta', 1],
+      ['anthropic', 'full', 1]
+    ]
+  );
+  const anthropicRow = bySource.composition.rows.find((r) => r.source === 'anthropic');
+  assert.equal(anthropicRow.avg_sent_tokens, 500);
+  assert.equal(anthropicRow.system_share_pct, 20);
+
+  const text = formatTextReport(bySource, { file: 'usage.jsonl' });
+  assert.match(text, /Source/);
+  assert.match(text, /anthropic/);
+
+  assert.equal(parseArgs(['--by-source']).bySource, true);
+  assert.equal(parseArgs([]).bySource, false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-report-'));
+  try {
+    const file = path.join(dir, 'usage.jsonl');
+    fs.writeFileSync(file, textOf(entries));
+    const script = path.join(__dirname, '..', 'scripts', 'usage-report.js');
+    const run = spawnSync(process.execPath, [script, '--file', file, '--json', '--by-source'], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const json = JSON.parse(run.stdout);
+    assert.equal(json.filters.bySource, true);
+    assert.equal(json.composition.rows.length, 3);
+    assert.ok(json.composition.rows.some((r) => r.source === 'anthropic'));
+
+    const textRun = spawnSync(process.execPath, [script, '--file', file, '--by-source'], { encoding: 'utf8' });
+    assert.equal(textRun.status, 0, textRun.stderr);
+    assert.match(textRun.stdout, /C\. Prompt composition by provider and model/);
+    assert.match(textRun.stdout, /anthropic/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -349,7 +349,13 @@ test('a successful request, then a quota failure, are logged with the closed quo
   };
 
   // One successful request reaches the log as a normal success line.
-  let r = await postJson(base, '/v1/chat/completions', openAIBody());
+  let r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [
+      { role: 'system', content: 'You are a helpful agent.' },
+      { role: 'user', content: 'anything at all' }
+    ]
+  });
   assert.equal(r.status, 200, r.text);
   assert.equal(tab.prompts.length, 1);
 
@@ -365,11 +371,15 @@ test('a successful request, then a quota failure, are logged with the closed quo
   assert.equal('ok' in success, false, 'successful lines keep having no ok field');
   assert.equal(success.platform, 'Gemini Enterprise');
   assert.ok(success.usage.sent_tokens > 0, JSON.stringify(success.usage));
+  assert.ok(success.breakdown && success.breakdown.system_tokens > 0, JSON.stringify(success.breakdown));
+  assert.ok(success.breakdown.conversation_tokens > 0, JSON.stringify(success.breakdown));
+  assert.ok(bridge.output().includes('[OpenAI Proxy] breakdown:'), 'console breakdown line printed');
 
   assert.equal(failed.ok, false);
   assert.equal(failed.error, 'quota_exceeded');
   assert.equal(failed.platform, 'Gemini Enterprise');
   assert.ok(failed.usage.sent_tokens > 0, JSON.stringify(failed.usage));
+  assert.ok(failed.breakdown && failed.breakdown.conversation_tokens > 0, JSON.stringify(failed.breakdown));
   assert.deepEqual(
     (({ input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens, transcript_tokens, fix_tokens, estimated }) => ({
       input_tokens,

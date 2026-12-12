@@ -1412,6 +1412,40 @@ function newCallId(prefix = 'call_') {
   return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
 }
 
+/** Formats an estimated token count: 98.1k from 1,000 up, the plain number below. */
+function formatBreakdownTokens(tok) {
+  return tok >= 1000 ? `${(tok / 1000).toFixed(1)}k` : String(tok);
+}
+
+/**
+ * One-line prompt composition from a prompt.js character breakdown, e.g.
+ * `[OpenAI Proxy] breakdown: system 98.1k tok (71%) | tools 22.4k (16%) | ...`.
+ * Only parts > 0 are shown; percentages are of the total token estimate.
+ */
+function formatPromptBreakdown(breakdown, tokenBreakdown) {
+  if (!breakdown || !tokenBreakdown) return null;
+  const totalTok = Math.ceil(Math.max(0, breakdown.total || 0) / 4);
+  if (!totalTok) return null;
+  const parts = [
+    ['system', 'system', breakdown.system],
+    ['tools', 'tools', breakdown.tools],
+    ['tool results', 'tool_results', breakdown.tool_results],
+    ['conversation', 'conversation', breakdown.conversation],
+    ['framing', 'framing', breakdown.framing]
+  ];
+  const tokenKeyFor = { system: 'system_tokens', tools: 'tools_tokens', tool_results: 'tool_results_tokens', conversation: 'conversation_tokens', framing: 'framing_tokens' };
+  const shown = [];
+  for (const [label, charKey, chars] of parts) {
+    if (!(chars > 0)) continue;
+    const tok = tokenBreakdown[tokenKeyFor[charKey]] || 0;
+    const pct = ` (${Math.round((tok / totalTok) * 100)}%)`;
+    const tokWord = shown.length === 0 ? ' tok' : '';
+    shown.push(`${label} ${formatBreakdownTokens(tok)}${tokWord}${pct}`);
+  }
+  if (!shown.length) return null;
+  return `[OpenAI Proxy] breakdown: ${shown.join(' | ')}`;
+}
+
 /**
  * One OpenAI chat request end to end: pick the webchat conversation, send the
  * full transcript or only the new part, read tool calls back, and ask the
@@ -1452,6 +1486,7 @@ async function completeChat(payload, options = {}) {
   let logPlanMode = null;
   let logPlatform = platform;
   let logServedModel = null;
+  let logBreakdownTokens = null;
   try {
     const messages = Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : [];
     const toolChoice = payload.tool_choice;
@@ -1517,6 +1552,8 @@ async function completeChat(payload, options = {}) {
     // for the prompt actually sent (full or delta) plus any attached files.
     let fullRedacted = 0;
     let deltaRedacted = 0;
+    let fullBreakdown = null;
+    let deltaBreakdown = null;
     const fullText = promptBuilder.buildFullPrompt(messages, {
       tools: offeredTools,
       toolChoice,
@@ -1525,6 +1562,9 @@ async function completeChat(payload, options = {}) {
       platform,
       toolStyle,
       style: toolStyle,
+      onBreakdown: (b) => {
+        fullBreakdown = b;
+      },
       onRedact: (n) => {
         fullRedacted = n;
       }
@@ -1543,6 +1583,9 @@ async function completeChat(payload, options = {}) {
         platform,
         toolStyle,
         style: toolStyle,
+        onBreakdown: (b) => {
+          deltaBreakdown = b;
+        },
         onRedact: (n) => {
           deltaRedacted = n;
         }
@@ -1550,6 +1593,12 @@ async function completeChat(payload, options = {}) {
       thread = { mode: 'continue', url: plan.thread.url || null };
       if (!thread.url) thread = { mode: 'current' };
     }
+
+    // Both builders run above; the breakdown of the prompt actually sent
+    // (delta when continuing, full otherwise) drives the log line below
+    // and the usage-log breakdown field (success and failed lines).
+    const sentBreakdown = plan.mode === 'continue' ? deltaBreakdown : fullBreakdown;
+    logBreakdownTokens = usageLib.breakdownTokens(sentBreakdown);
 
     const redactedSecretsCount =
       (plan.mode === 'continue' ? deltaRedacted : fullRedacted) + redactResolvedTextFiles(files);
@@ -1561,6 +1610,10 @@ async function completeChat(payload, options = {}) {
     console.log(
       `\x1b[90m[OpenAI Proxy] sending ${plan.mode === 'continue' ? 'delta' : 'full transcript'} (style=${toolStyle}): ${promptText.length} chars, ${offeredTools.length} tools\x1b[0m`
     );
+    const breakdownLine = formatPromptBreakdown(sentBreakdown, logBreakdownTokens);
+    if (breakdownLine) {
+      console.log(`\x1b[90m${breakdownLine}\x1b[0m`);
+    }
     if (promptText.length > 120000) {
       console.log(
         '\x1b[33m[OpenAI Proxy] Very long prompt. Webchats may refuse or truncate it; disable unused MCP servers or tools in the harness, or lower BRIDGE_TOOL_DESC_CHARS.\x1b[0m'
@@ -1706,6 +1759,7 @@ async function completeChat(payload, options = {}) {
       thread: plan.mode,
       fixes: retries,
       tool_calls: toolCalls.length,
+      ...(logBreakdownTokens ? { breakdown: logBreakdownTokens } : {}),
       usage: tokenUsage
     });
     console.log(`\x1b[90m[Usage] ${usageLib.formatUsageLine(tokenUsage)}\x1b[0m`);
@@ -1747,6 +1801,7 @@ async function completeChat(payload, options = {}) {
         ok: false,
         error: (err && (err.type || err.errorType)) || (err && err.status ? String(err.status) : 'error'),
         fixes: Math.max(0, typedPrompts.length - 1),
+        ...(logBreakdownTokens ? { breakdown: logBreakdownTokens } : {}),
         usage: {
           input_tokens: 0,
           cache_read_input_tokens: 0,
