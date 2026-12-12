@@ -85,6 +85,47 @@ test('a 13-digit Thai ID is still masked as an ID, not a card', () => {
   assert.equal(text, expectedToken('PII_ID', '1100500123456'));
 });
 
+test('masks e-mail addresses from a PHP test and restores them', () => {
+  const vault = new Map();
+  const line = "['to' => 'payee@vendor.test, boss@vendor.test'], replyTo 'acc@seller.test'.";
+  const { text, count } = maskPii(line, vault);
+  assert.equal(count, 3);
+  assert.ok(text.includes(expectedToken('PII_EMAIL', 'payee@vendor.test')));
+  assert.ok(!text.includes('@'));
+  assert.equal(unmaskPii(text, vault), line);
+});
+
+test('leaves SSH remotes, noreply trailers and npm scopes alone', () => {
+  const line = 'git@github.com:owner/repo.git <noreply@anthropic.com> @types/node user@localhost';
+  assert.deepEqual(maskPii(line, new Map()), { text: line, count: 0 });
+});
+
+test('masks Thai phone numbers in dashed, +66 and plain mobile forms', () => {
+  const vault = new Map();
+  const line = "['phone' => '02-111-2222'] 081-234-5678, +66 81 234 5678, 0812345678";
+  const { text, count } = maskPii(line, vault);
+  assert.equal(count, 4);
+  for (const phone of ['02-111-2222', '081-234-5678', '+66 81 234 5678', '0812345678']) assert.ok(!text.includes(phone), phone);
+  assert.equal(unmaskPii(text, vault), line);
+});
+
+test('masks a US SSN but not unissued numbers or dates', () => {
+  const { text, count } = maskPii('ssn 123-45-6789 vs 000-12-3456 vs 2026-12-07', new Map());
+  assert.equal(count, 1);
+  assert.equal(text, `ssn ${expectedToken('PII_SSN', '123-45-6789')} vs 000-12-3456 vs 2026-12-07`);
+});
+
+test('masks undashed account numbers only under an account key', () => {
+  const vault = new Map();
+  const line = `'account_no' => '1234567890', bankAccount: "123 456 7890", 'payment_account_id' => '5', ts 1733990000`;
+  const { text, count } = maskPii(line, vault);
+  assert.equal(count, 2);
+  assert.ok(text.includes(`'account_no' => '${expectedToken('PII_ACCT', '1234567890')}'`));
+  assert.ok(text.includes("'payment_account_id' => '5'"));
+  assert.ok(text.includes('ts 1733990000'));
+  assert.equal(unmaskPii(text, vault), line);
+});
+
 test('the same value always gets the same token, across vaults and occurrences', () => {
   const first = maskPii('1100500123456 and 1100500123456', new Map());
   assert.equal(first.count, 2);
