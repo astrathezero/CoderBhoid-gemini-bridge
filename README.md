@@ -9,7 +9,7 @@
     <a href="https://github.com/astrathezero/CoderBhoid-gemini-bridge"><img src="https://img.shields.io/badge/extension-v1.2.0-EC5E27?style=for-the-badge" alt="Extension Version" /></a>
     <a href="https://github.com/CoderBhoid/gemini-bridge"><img src="https://img.shields.io/badge/upstream-CoderBhoid%2Fgemini--bridge-7C3AED?style=for-the-badge&logo=github" alt="Upstream" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License" /></a>
-    <img src="https://img.shields.io/badge/tests-152%20passing-brightgreen?style=for-the-badge" alt="Tests" />
+    <img src="https://img.shields.io/badge/tests-196%20passing-brightgreen?style=for-the-badge" alt="Tests" />
   </p>
 </div>
 
@@ -35,7 +35,8 @@ This repository builds on [Bhoid's original Gemini Bridge](https://github.com/Co
 | **Installable PWA Control Panel** | Live dashboard served at `http://localhost:8765/` (`pwa/`) with SSE status feed, prompt console, file attachment staging, activity feed, masked session indicator, and an MV3 background worker (`background.js`) with `ON`/`IDLE`/`OFF` toolbar badge and one-click tab focus/open. |
 | **Paseo Planner–Coder Relay** | `npm run relay` (`scripts/relay.js`, `lib/relay.js`) automates a two-agent workflow: Gemini Enterprise plans in read-only mode (saved to `.bridge/plans/`), a fast coder agent implements in build mode, and an optional `--review` loop checks the diff and `--test` results. |
 | **Docker + noVNC Headless Mode** | Always-on containerized Chromium + Xvfb + noVNC + supervisord (`deploy/`) with persistent profile (`deploy/chrome-data/`), multi-tab `BRIDGE_URLS`, optional `noVNC_PASSWORD`, and `npm run docker:reset` / `docker:test`. |
-| **Automated Test Suite** | 152 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
+| **Background Service (macOS / Windows 11)** | `npm run service:install` runs the bridge in the background next to your own Chrome: a launchd LaunchAgent on macOS, a per-user Scheduled Task on Windows 11 (no admin, no NSSM). It starts at login, restarts after a crash, writes log files, and reads settings from an optional env file (`scripts/service/`). |
+| **Automated Test Suite** | 196 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
 
 ---
 
@@ -142,8 +143,19 @@ npm run service:uninstall   # remove the service (logs and env file are kept)
 | Mechanism | launchd LaunchAgent `com.gemini-bridge` (`KeepAlive`, `RunAtLoad`) | Scheduled Task `GeminiBridge` at logon, hidden, no admin and no NSSM; a supervisor script restarts node after 5 s |
 | Logs | `~/Library/Logs/gemini-bridge/bridge.log`, `bridge.err.log` | `%LOCALAPPDATA%\gemini-bridge\logs\bridge.log` |
 | Env file (optional) | `~/.config/gemini-bridge/service.env` | `%APPDATA%\gemini-bridge\service.env` |
+| Status | macOS: tested (install, restart after `kill`, uninstall) | Windows 11: written, not yet run on a Windows machine |
 
-The env file holds `KEY=VALUE` lines (`PORT`, `BRIDGE_MASK_PII`, `BRIDGE_POLICY_BLOCK`, `BRIDGE_HOST`, …). Install creates it from [`scripts/service/service.env.example`](scripts/service/service.env.example) if it is missing; that file sets `BRIDGE_TOOL_DESC_CHARS=200` and `BRIDGE_PARAM_DESC_CHARS=60` (instead of 500 and 120) to keep the first prompt of a thread shorter. The file is read each time the bridge starts, so after editing it run `npm run service:restart`. Set `GEMINI_BRIDGE_ENV_FILE` to use another path. The macOS install records the absolute path of `node` (from `command -v node`, or `NODE_BIN`). After you switch Node versions (nvm/Homebrew), run install again. The scripts live in [`scripts/service/`](scripts/service/).
+**Settings (env file).**
+- The file holds `KEY=VALUE` lines: `PORT`, `BRIDGE_MASK_PII`, `BRIDGE_POLICY_BLOCK`, `BRIDGE_HOST` and the other variables under [Environment Variables](#environment-variables). Lines starting with `#` are ignored.
+- Install creates it from [`scripts/service/service.env.example`](scripts/service/service.env.example) if it is missing, and never overwrites an existing one. The example sets `BRIDGE_TOOL_DESC_CHARS=200` and `BRIDGE_PARAM_DESC_CHARS=60` (instead of 500 and 120) to shorten the first prompt of a thread.
+- The file is read each time the bridge starts. After editing it, run `npm run service:restart`.
+- Set `GEMINI_BRIDGE_ENV_FILE` to use a file somewhere else.
+
+**Good to know.**
+- The macOS install records the absolute path of `node` (from `command -v node`, or `NODE_BIN`). After you switch Node versions (nvm/Homebrew), run `npm run service:install` again.
+- **macOS privacy prompt:** if the repo is in OneDrive, iCloud Drive, Desktop or Documents, the first start blocks until you allow `node` to access that folder. Until you do, the logs stay empty and install times out. Allow it in the dialog, or under System Settings → Privacy & Security → Files & Folders, and the bridge comes up on its own. macOS asks again after a Node upgrade. A repo outside those folders avoids the prompt.
+- **Windows:** the task runs `conhost.exe --headless` so no console window appears. If node exits, the supervisor (`run.ps1`) starts it again after 5 s; the log is rotated at 10 MB.
+- The scripts live in [`scripts/service/`](scripts/service/). Docker users don't need any of this: see the next section.
 
 ### Alternative: Always-On Docker + noVNC Mode (No Desktop Browser Needed)
 
@@ -584,6 +596,8 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_USAGE_LOG` | `.bridge/usage.jsonl` | Per-request token usage log, one JSON line each (`0` disables) |
 | `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
 | `PASEO_BIN` | `paseo` | Paseo executable path used by `npm run relay` |
+| `GEMINI_BRIDGE_ENV_FILE` | `~/.config/gemini-bridge/service.env` (macOS), `%APPDATA%\gemini-bridge\service.env` (Windows) | Env file the background service loads at each start |
+| `NODE_BIN` | `command -v node` | macOS `service:install` only: the node binary the LaunchAgent runs |
 
 ---
 
@@ -651,7 +665,8 @@ The three input fields add up to the full transcript. Responses carry them in th
 ├── deploy/                   # Always-on Docker + noVNC headless container (Dockerfile, compose, scripts)
 ├── pwa/                      # Installable Control Panel server & static assets
 ├── scripts/                  # relay.js, make-pwa-icons.js, ask_hydrogen.py
-├── test/                     # 152 unit & integration tests (node:test)
+│   └── service/              # Background service: launch.js, macos/ (launchd), windows/ (Scheduled Task)
+├── test/                     # 196 unit & integration tests (node:test)
 ├── phone-bridge/             # Optional Android Termux / ADB offload scripts
 ├── skills/hydrogen/          # Google Antigravity /hydrogen skill
 └── examples/                 # Antigravity SDK integration example
