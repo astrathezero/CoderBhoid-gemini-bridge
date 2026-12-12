@@ -125,6 +125,26 @@ Once running:
 - **Anthropic API Base URL**: `http://localhost:8765`
 - **Interactive CLI**: type directly at the `gemini-bridge>` prompt
 
+### Run the Bridge as a Background Service (macOS / Windows 11)
+
+Instead of keeping `npm start` open in a terminal, install the bridge as a per-user service. It starts at login and restarts if it crashes. It runs next to your own Chrome, with no REPL. Stop any bridge you started by hand on the same port first: install refuses to take a port that is in use.
+
+```bash
+npm run service:install     # install + start, waits until /v1/models answers
+npm run service:status      # state, pid, health check, last log lines
+npm run service:restart
+npm run service:logs        # follow the log
+npm run service:uninstall   # remove the service (logs and env file are kept)
+```
+
+| | macOS | Windows 11 |
+|---|---|---|
+| Mechanism | launchd LaunchAgent `com.gemini-bridge` (`KeepAlive`, `RunAtLoad`) | Scheduled Task `GeminiBridge` at logon, hidden, no admin and no NSSM; a supervisor script restarts node after 5 s |
+| Logs | `~/Library/Logs/gemini-bridge/bridge.log`, `bridge.err.log` | `%LOCALAPPDATA%\gemini-bridge\logs\bridge.log` |
+| Env file (optional) | `~/.config/gemini-bridge/service.env` | `%APPDATA%\gemini-bridge\service.env` |
+
+The env file holds `KEY=VALUE` lines (`PORT`, `BRIDGE_MASK_PII`, `BRIDGE_POLICY_BLOCK`, `BRIDGE_HOST`, …). Install creates it from [`scripts/service/service.env.example`](scripts/service/service.env.example) if it is missing. It is read each time the bridge starts, so after editing it run `npm run service:restart`. Set `GEMINI_BRIDGE_ENV_FILE` to use another path. The macOS install records the absolute path of `node` (from `command -v node`, or `NODE_BIN`). After you switch Node versions (nvm/Homebrew), run install again. The scripts live in [`scripts/service/`](scripts/service/).
+
 ### Alternative: Always-On Docker + noVNC Mode (No Desktop Browser Needed)
 
 If you don't want to keep a Chrome window open on your desktop (or want to run Gemini Bridge 24/7 on a server), use the included **Docker + noVNC** container under [`deploy/`](deploy/README.md). It runs a real Chromium browser inside Xvfb with the extension preloaded and a persistent profile (`deploy/chrome-data/`), so you only sign in once via noVNC (`http://127.0.0.1:6080`) and close the viewer tab afterwards.
