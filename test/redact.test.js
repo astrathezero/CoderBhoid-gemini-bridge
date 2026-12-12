@@ -403,6 +403,8 @@ async function startBridge(extraEnv = {}) {
   delete env.BRIDGE_DEFAULT_PLATFORM;
   delete env.BRIDGE_REDACT_SECRETS;
   if (extraEnv.BRIDGE_REDACT_SECRETS) env.BRIDGE_REDACT_SECRETS = extraEnv.BRIDGE_REDACT_SECRETS;
+  delete env.BRIDGE_POLICY_BLOCK;
+  if (extraEnv.BRIDGE_POLICY_BLOCK) env.BRIDGE_POLICY_BLOCK = extraEnv.BRIDGE_POLICY_BLOCK;
   let lastOutput = '';
   for (let attempt = 0; attempt < 5; attempt++) {
     const port = await freePort();
@@ -528,7 +530,7 @@ async function postJson(base, pathname, body, headers = {}) {
 const POLICY_REFUSAL_REPLY = 'Gemini Enterprise cannot reply as the input prompt is a security policy violation.';
 
 test('both API paths redact tool results, and a policy refusal becomes a content_policy error', { timeout: 90000 }, async (t) => {
-  const bridge = await startBridge();
+  const bridge = await startBridge({ BRIDGE_POLICY_BLOCK: 'error' });
   t.after(() => stopBridge(bridge));
   const { base, port } = bridge;
   const tab = await connectTab(port, {
@@ -676,7 +678,7 @@ test('both API paths redact tool results, and a policy refusal becomes a content
 });
 
 test('extension content_policy ERROR and Thai policy refusal become fast 400 content_policy on both APIs', { timeout: 90000 }, async (t) => {
-  const bridge = await startBridge();
+  const bridge = await startBridge({ BRIDGE_POLICY_BLOCK: 'error' });
   t.after(() => stopBridge(bridge));
   const { base, port } = bridge;
   const tab = await connectTab(port, {

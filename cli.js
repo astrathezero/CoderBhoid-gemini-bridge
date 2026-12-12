@@ -255,6 +255,10 @@ ENVIRONMENT:
   BRIDGE_MASK_PII           reversible masking of Thai IDs/bank numbers in
                             prompts (default: on for Gemini Enterprise only,
                             1 = on everywhere, 0 = off)
+  BRIDGE_POLICY_BLOCK       Gemini Enterprise policy blocks: reply (default)
+                            reports the block to the agent as a normal
+                            content_filter/refusal reply, error fails the
+                            request with HTTP 400 content_policy
   BRIDGE_MAX_PARALLEL       most prompts in flight per platform (default: 0 =
                             one per open tab of that platform)
   BRIDGE_USAGE_LOG          JSONL file for estimated token usage per request
@@ -414,6 +418,30 @@ function bridgeErrorForExtensionError(data, platform) {
     err.reasons = reasons;
   }
   return err;
+}
+
+/**
+ * Synthetic completeChat() result for a policy block in `reply` mode: every
+ * field the OpenAI/Anthropic handlers read after a successful completeChat,
+ * with empty/zero values where the webchat produced nothing usable. The
+ * notice itself is the only "reply" text (counted as output tokens).
+ */
+function policyBlockResult(err, platform) {
+  const content = redactModule.policyBlockNotice(err);
+  const tokenUsage = usageLib.computeUsage({ replies: [content] });
+  return {
+    platform,
+    content,
+    toolCalls: [],
+    finishReason: 'content_filter',
+    problems: [],
+    retries: 0,
+    threadMode: 'current',
+    sentText: '',
+    rawText: content,
+    tokenUsage,
+    usage: usageLib.toOpenAIUsage(tokenUsage)
+  };
 }
 
 const TEXT_ATTACH_EXT_RE =
@@ -1592,21 +1620,29 @@ async function handleChatCompletions(req, res) {
   }
 
   let out;
+  let policyBlocked = false;
   try {
     out = await completeChat(payload, { platform: selection.platform, toolStyle: toolStyleForPlatform(selection.platform), source: 'openai' });
   } catch (err) {
-    if (keepAlive) clearInterval(keepAlive);
-    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
-    if (stream) {
-      const errType = err.type || 'bridge_error';
-      const errCode = errType === 'content_policy' ? 'content_policy' : err.status || 502;
-      res.write(`data: ${JSON.stringify({ error: { message: err.message, type: errType, code: errCode } })}\n\n`);
-      res.write('data: [DONE]\n\n');
-      res.end();
+    if (err.type === 'content_policy' && redactModule.policyBlockMode() === 'reply') {
+      logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+      console.log('\x1b[33m[Bridge] Gemini Enterprise blocked the prompt; told the agent (content_filter)\x1b[0m');
+      out = policyBlockResult(err, selection.platform);
+      policyBlocked = true;
     } else {
-      sendJsonError(res, err.status || 500, err.message, err.type);
+      if (keepAlive) clearInterval(keepAlive);
+      logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+      if (stream) {
+        const errType = err.type || 'bridge_error';
+        const errCode = errType === 'content_policy' ? 'content_policy' : err.status || 502;
+        res.write(`data: ${JSON.stringify({ error: { message: err.message, type: errType, code: errCode } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      } else {
+        sendJsonError(res, err.status || 500, err.message, err.type);
+      }
+      return;
     }
-    return;
   }
   if (keepAlive) clearInterval(keepAlive);
 
@@ -1643,7 +1679,9 @@ async function handleChatCompletions(req, res) {
 
   const message = { role: 'assistant', content: out.toolCalls.length ? out.content || null : out.content };
   if (out.toolCalls.length) message.tool_calls = out.toolCalls;
-  res.writeHead(200, { 'Content-Type': 'application/json', 'X-Bridge-Thread': out.threadMode });
+  const responseHeaders = { 'Content-Type': 'application/json', 'X-Bridge-Thread': out.threadMode };
+  if (policyBlocked) responseHeaders['X-Bridge-Policy-Block'] = 'content_policy';
+  res.writeHead(200, responseHeaders);
   res.end(
     JSON.stringify({
       id: completionId,
@@ -1811,6 +1849,7 @@ async function handleAnthropicMessages(req, res) {
   }
 
   let out;
+  let policyBlocked = false;
   try {
     out = await completeChat(openAI, {
       platform: selection.platform,
@@ -1820,18 +1859,25 @@ async function handleAnthropicMessages(req, res) {
       source: 'anthropic'
     });
   } catch (err) {
-    if (keepAlive) clearInterval(keepAlive);
-    const mapped = anthropicErrorFor(err);
-    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
-    if (stream) {
-      try {
-        res.write(anthropicApi.sse('error', anthropicApi.anthropicError(mapped.type, err.message)));
-      } catch {}
-      res.end();
+    if (err.type === 'content_policy' && redactModule.policyBlockMode() === 'reply') {
+      logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+      console.log('\x1b[33m[Bridge] Gemini Enterprise blocked the prompt; told the agent (content_filter)\x1b[0m');
+      out = policyBlockResult(err, selection.platform);
+      policyBlocked = true;
     } else {
-      sendAnthropicError(res, mapped.status, mapped.type, err.message);
+      if (keepAlive) clearInterval(keepAlive);
+      const mapped = anthropicErrorFor(err);
+      logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+      if (stream) {
+        try {
+          res.write(anthropicApi.sse('error', anthropicApi.anthropicError(mapped.type, err.message)));
+        } catch {}
+        res.end();
+      } else {
+        sendAnthropicError(res, mapped.status, mapped.type, err.message);
+      }
+      return;
     }
-    return;
   }
   if (keepAlive) clearInterval(keepAlive);
 
@@ -1869,7 +1915,9 @@ async function handleAnthropicMessages(req, res) {
     return;
   }
 
-  res.writeHead(200, { 'Content-Type': 'application/json', 'X-Bridge-Thread': out.threadMode });
+  const responseHeaders = { 'Content-Type': 'application/json', 'X-Bridge-Thread': out.threadMode };
+  if (policyBlocked) responseHeaders['X-Bridge-Policy-Block'] = 'content_policy';
+  res.writeHead(200, responseHeaders);
   res.end(JSON.stringify(anthropicResponse));
 }
 

@@ -272,7 +272,7 @@ Before any prompt reaches a webchat, the bridge redacts secrets inside tool resu
 - Sensitive keys (`password`, `secret`, `token`, `api_key`, `authorization`, `cookie`, `session`, etc.) in JSON, `.env`, YAML, and nested string literals — whole-key matched, never mangling source-code identifiers, `process.env.*`, booleans, or `<placeholder>` / `${VAR}` templates.
 - `Bearer` tokens, JWTs, PEM private key blocks, AWS/Google/GitHub/OpenAI/Slack/Telegram token patterns, and passwords in `scheme://user:pass@host` URLs.
 - Disable with `BRIDGE_REDACT_SECRETS=0`.
-- If Gemini Enterprise still blocks a prompt (`ucs-banned-answer` / `CUSTOMER_POLICY_VIOLATION` / security-policy refusal in English or Thai), the bridge fails fast with **HTTP 400** (`content_policy`) instead of waiting for timeout or returning refusal text as a normal reply.
+- If Gemini Enterprise still blocks a prompt (`ucs-banned-answer` / `CUSTOMER_POLICY_VIOLATION` / security-policy refusal in English or Thai), the bridge fails fast instead of waiting for a timeout. By default (`BRIDGE_POLICY_BLOCK=reply`) it reports the block to the calling agent as a normal, successful reply — OpenAI `finish_reason: "content_filter"` / Anthropic `stop_reason: "refusal"`, with an `X-Bridge-Policy-Block: content_policy` header on non-streaming responses — carrying a notice that the organization's security policy rejected the prompt (likely personal data or credentials in a tool result) and advising narrower reads or asking the user, so the agent's model can change approach instead of surfacing an opaque API failure. Set `BRIDGE_POLICY_BLOCK=error` to restore the original behaviour: the request fails with **HTTP 400** (`content_policy`).
 
 Thai ID and bank numbers are masked reversibly (`lib/pii.js`): standalone 13-digit Thai national/tax IDs (plain or dashed `1-1005-00123-45-6`) and Thai bank accounts (`123-4-56789-0`) are replaced with deterministic `PII_ID_…` / `PII_ACCT_…` tokens before the prompt reaches Gemini Enterprise, and restored in the model's reply so tool calls still work. This is on by default only for Gemini Enterprise; set `BRIDGE_MASK_PII=1` to force it everywhere or `BRIDGE_MASK_PII=0` to turn it off. Note that any standalone 13-digit run matches — including millisecond timestamps — which round-trip harmlessly through the same vault.
 
@@ -559,6 +559,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_TOOL_DESC_CHARS` | `500` | Max chars per tool description in prompt (`0` = full) |
 | `BRIDGE_PARAM_DESC_CHARS` | `120` | Max chars per parameter description in prompt (`0` = full) |
 | `BRIDGE_REDACT_SECRETS` | `1` (on) | Redact secrets in tool results/attachments (`0` disables) |
+| `BRIDGE_POLICY_BLOCK` | `reply` | Gemini Enterprise policy blocks: `reply` reports them to the agent as a normal `content_filter`/`refusal` reply, `error` fails with HTTP 400 `content_policy` |
 | `BRIDGE_MAX_PARALLEL` | `0` (one per tab) | Most prompts in flight per platform at once (`1` = one at a time) |
 | `BRIDGE_USAGE_LOG` | `.bridge/usage.jsonl` | Per-request token usage log, one JSON line each (`0` disables) |
 | `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
