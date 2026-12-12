@@ -278,8 +278,9 @@ ENVIRONMENT:
   BRIDGE_PARAM_DESC_CHARS   cap per parameter description, 0 = full (default: 120)
   BRIDGE_REDACT_SECRETS     redact secrets in tool results/attachments before
                             they reach the webchat (default: on, 0 = off)
-  BRIDGE_REDACT_COMPARISONS also redact literals compared to sensitive names
-                            (password === "...") in tool results
+  BRIDGE_REDACT_STRICT      also redact literals compared to sensitive names
+                            (password === "...") and every username/password
+                            value in tool results
                             (default: on for Gemini Enterprise, 0 = off, 1 = all)
   BRIDGE_MASK_PII           reversible masking of Thai IDs/bank numbers in
                             prompts (default: on for Gemini Enterprise only,

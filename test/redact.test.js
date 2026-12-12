@@ -828,3 +828,22 @@ test('compared literals are redacted for Gemini Enterprise tool results only', (
   assert.ok(buildFullPrompt(msgs, { platform: 'Gemini Enterprise' }).includes('password === "[REDACTED]"'));
   assert.ok(buildFullPrompt(msgs, { platform: 'Gemini' }).includes('hunter2-secret'));
 });
+
+test('login pairs are redacted for Gemini Enterprise tool results only', () => {
+  const src = "admin: { username: 'e2eadmin', password: 'e2e-' + randomBytes(9).toString('hex') },";
+  assert.equal(redactSecrets(src).text, src);
+  assert.equal(
+    redactSecrets(src, { logins: true }).text,
+    "admin: { username: '[REDACTED]', password: '[REDACTED]' + randomBytes(9).toString('hex') },"
+  );
+  assert.equal(redactSecrets('["username" => "admin"]', { logins: true }).text, '["username" => "[REDACTED]"]');
+  assert.equal(redactSecrets("const name = 'Alice';", { logins: true }).count, 0);
+  assert.equal(redactSecrets("password: '<your-password>'", { logins: true }).count, 0);
+  const msgs = [
+    { role: 'user', content: 'read it' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: src }
+  ];
+  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini Enterprise' }).includes("username: '[REDACTED]'"));
+  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini' }).includes('e2eadmin'));
+});

@@ -303,7 +303,7 @@ Webchats have no native function-calling API, so Gemini Bridge translates tool l
 Before any prompt reaches a webchat, the bridge redacts secrets inside tool results and attached text files, replacing values with `[REDACTED]` while preserving keys and structure:
 - Sensitive keys (`password`, `secret`, `token`, `api_key`, `authorization`, `cookie`, `session`, etc.) in JSON, `.env`, YAML, and nested string literals — whole-key matched, never mangling source-code identifiers, `process.env.*`, booleans, or `<placeholder>` / `${VAR}` templates.
 - `Bearer` tokens, JWTs, PEM private key blocks, AWS/Google/GitHub/OpenAI/Slack/Telegram token patterns, and passwords in `scheme://user:pass@host` URLs.
-- For Gemini Enterprise only, string literals compared against a sensitive name (`password === "hunter2-secret"`) are redacted too: its DLP policy blocks the whole prompt over them. `BRIDGE_REDACT_COMPARISONS=0` turns this off, `1` applies it to every platform.
+- For Gemini Enterprise only, redaction is stricter, because its DLP policy blocks the whole prompt over test fixtures: string literals compared against a sensitive name (`password === "hunter2-secret"`) and every quoted username/password value (`username: 'e2eadmin'`, `"password" => "x"`) are redacted too. `BRIDGE_REDACT_STRICT=0` turns this off, `1` applies it to every platform.
 - Disable with `BRIDGE_REDACT_SECRETS=0`.
 - If Gemini Enterprise still blocks a prompt (`ucs-banned-answer` / `CUSTOMER_POLICY_VIOLATION` / security-policy refusal in English or Thai), the bridge fails fast instead of waiting for a timeout. By default (`BRIDGE_POLICY_BLOCK=reply`) it reports the block to the calling agent as a normal, successful reply — OpenAI `finish_reason: "content_filter"` / Anthropic `stop_reason: "refusal"`, with an `X-Bridge-Policy-Block: content_policy` header on non-streaming responses — carrying a notice that the organization's security policy rejected the prompt (likely personal data or credentials in a tool result) and advising narrower reads or asking the user, so the agent's model can change approach instead of surfacing an opaque API failure. Set `BRIDGE_POLICY_BLOCK=error` to restore the original behaviour: the request fails with **HTTP 400** (`content_policy`).
 
@@ -592,7 +592,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_TOOL_DESC_CHARS` | `500` | Max chars per tool description in prompt (`0` = full) |
 | `BRIDGE_PARAM_DESC_CHARS` | `120` | Max chars per parameter description in prompt (`0` = full) |
 | `BRIDGE_REDACT_SECRETS` | `1` (on) | Redact secrets in tool results/attachments (`0` disables) |
-| `BRIDGE_REDACT_COMPARISONS` | on for Enterprise | Also redact literals compared to sensitive names in tool results (`0` off, `1` all platforms) |
+| `BRIDGE_REDACT_STRICT` | on for Enterprise | Also redact literals compared to sensitive names and all username/password values in tool results (`0` off, `1` all platforms; old name `BRIDGE_REDACT_COMPARISONS`) |
 | `BRIDGE_POLICY_BLOCK` | `reply` | Gemini Enterprise policy blocks: `reply` reports them to the agent as a normal `content_filter`/`refusal` reply, `error` fails with HTTP 400 `content_policy` |
 | `BRIDGE_MAX_PARALLEL` | `0` (one per tab) | Most prompts in flight per platform at once (`1` = one at a time) |
 | `BRIDGE_USAGE_LOG` | `.bridge/usage.jsonl` | Per-request token usage log, one JSON line each (`0` disables) |
