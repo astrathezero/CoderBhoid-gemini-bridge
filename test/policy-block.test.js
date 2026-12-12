@@ -470,3 +470,135 @@ test('a policy block saves the prompt as sent (masked) to BRIDGE_BLOCKED_DIR', {
   assert.ok(body.includes(tab.prompts[tab.prompts.length - 1].text || tab.prompts[tab.prompts.length - 1].prompt));
   await waitFor(base, async () => bridge.output().includes('[Bridge] blocked prompt saved:'), 'saved log line');
 });
+
+/* ---------------- reply blocks: one automatic retry ---------------- */
+
+test('policyRetrySettings / isLikelyReplyBlock: on by default with a 10 s floor', () => {
+  const { policyRetrySettings, isLikelyReplyBlock } = require('../lib/redact');
+  assert.deepEqual(policyRetrySettings({}), { enabled: true, minMs: 10000 });
+  assert.deepEqual(policyRetrySettings({ BRIDGE_POLICY_RETRY: 'off', BRIDGE_POLICY_RETRY_MIN_MS: '2500' }), { enabled: false, minMs: 2500 });
+  assert.deepEqual(policyRetrySettings({ BRIDGE_POLICY_RETRY_MIN_MS: 'x' }), { enabled: true, minMs: 10000 });
+  assert.equal(isLikelyReplyBlock(19000, { enabled: true, minMs: 10000 }), true);
+  assert.equal(isLikelyReplyBlock(6000, { enabled: true, minMs: 10000 }), false);
+  assert.equal(isLikelyReplyBlock(undefined, { enabled: true, minMs: 10000 }), false);
+});
+
+test('policyBlockNotice for a reply block tells the agent its tool results were fine', () => {
+  const notice = policyBlockNotice({ reasons: ['CUSTOMER_POLICY_VIOLATION'], likelyReplyBlock: true, policyRetried: true });
+  assert.match(notice, /^\[gemini-bridge\] BLOCKED BY GEMINI ENTERPRISE POLICY \(content_policy: CUSTOMER_POLICY_VIOLATION\)\. /);
+  assert.match(notice, /rejected the model's own reply rather than your prompt/);
+  assert.match(notice, /twice \(the bridge already retried once\)/);
+  assert.match(notice, /Your tool results were probably fine/);
+  assert.ok(!/Do not repeat the same request/.test(notice), notice);
+  assert.ok(!notice.includes('\n'));
+});
+
+/** A fake Enterprise tab that answers each PROMPT from a script of { delayMs, block | text }. */
+function connectScriptedTab(port, url, script) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const prompts = [];
+    ws.on('message', (data) => {
+      let msg;
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (msg.type !== 'PROMPT') return;
+      prompts.push(msg);
+      const step = script[Math.min(prompts.length - 1, script.length - 1)];
+      setTimeout(() => {
+        if (step.block) {
+          ws.send(
+            JSON.stringify({
+              type: 'ERROR',
+              id: msg.id,
+              url,
+              message: 'Gemini Enterprise blocked the prompt (CUSTOMER_POLICY_VIOLATION).',
+              errorType: 'content_policy',
+              code: 'content_policy',
+              answerSkippedReasons: ['CUSTOMER_POLICY_VIOLATION'],
+              reasons: ['CUSTOMER_POLICY_VIOLATION']
+            })
+          );
+        } else {
+          ws.send(JSON.stringify({ type: 'RESPONSE', id: msg.id, text: step.text, url }));
+        }
+      }, step.delayMs || 0);
+    });
+    ws.on('error', reject);
+    ws.on('open', () => {
+      ws.send(
+        JSON.stringify({
+          type: 'HELLO',
+          platform: 'Gemini Enterprise',
+          model: 'Gemini Enterprise (Auto)',
+          url,
+          ready: true,
+          focused: true,
+          capabilities: ['threads', 'prompt-ids'],
+          version: 'test',
+          signedIn: true,
+          account: 'te***@example.com'
+        })
+      );
+      setTimeout(() => resolve({ ws, prompts }), 100);
+    });
+  });
+}
+
+test('a late block (likely the reply) is retried once; an early block (the prompt) is not', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '300' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const url = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s11';
+  const ask = (content) => postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: [{ role: 'user', content }] });
+
+  // Late block, then a clean answer: the agent only ever sees the answer.
+  let tab = await connectScriptedTab(port, url, [{ delayMs: 400, block: true }, { text: 'second try passed' }]);
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  let r = await ask('first question');
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.choices[0].message.content, 'second try passed');
+  assert.equal(r.headers.get('x-bridge-policy-block'), null);
+  assert.equal(tab.prompts.length, 2);
+  assert.equal(tab.prompts[1].text, tab.prompts[0].text, 'the retry resends the same prompt');
+  await waitFor(base, async () => bridge.output().includes('blocked the reply after 0s'), 'retry log line');
+  tab.ws.close();
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 0, 'tab gone');
+
+  // Late block twice: one retry only, then the reply-block notice.
+  tab = await connectScriptedTab(port, url, [{ delayMs: 400, block: true }]);
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  r = await ask('second question');
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+  assert.match(r.json.choices[0].message.content, /rejected the model's own reply/);
+  assert.equal(tab.prompts.length, 2);
+  tab.ws.close();
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 0, 'tab gone');
+
+  // Early block: the prompt itself; resending would only repeat it.
+  tab = await connectScriptedTab(port, url, [{ delayMs: 0, block: true }, { text: 'should not be asked' }]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  r = await ask('third question');
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+  assert.match(r.json.choices[0].message.content, /Do not repeat the same request/);
+  assert.equal(tab.prompts.length, 1);
+});
+
+test('BRIDGE_POLICY_RETRY=0 turns the retry off', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '300', BRIDGE_POLICY_RETRY: '0' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s12', [
+    { delayMs: 400, block: true },
+    { text: 'should not be asked' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: [{ role: 'user', content: 'q' }] });
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+  assert.equal(tab.prompts.length, 1);
+});

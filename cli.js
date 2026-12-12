@@ -293,6 +293,10 @@ ENVIRONMENT:
   BRIDGE_BLOCKED_DIR        folder keeping each prompt a policy blocked, as
                             sent (default: .bridge/blocked, newest 200,
                             0 = off)
+  BRIDGE_POLICY_RETRY       resend once when Enterprise blocks what is likely
+                            the model's own reply (default: on, 0 = off)
+  BRIDGE_POLICY_RETRY_MIN_MS a block arriving at least this long after sending
+                            counts as a reply block (default: 10000)
   BRIDGE_MAX_PARALLEL       most prompts in flight per platform (default: 0 =
                             one per open tab of that platform)
   BRIDGE_USAGE_LOG          JSONL file for estimated token usage per request
@@ -1740,7 +1744,8 @@ async function completeChat(payload, options = {}) {
     // A tab_busy refusal happens before anything is typed, so only an
     // attempt that succeeds or fails any other way counts as sent (for the
     // failed-request usage line in the catch below).
-    const sendMain = async () => {
+    const sendOnce = async () => {
+      const startedAt = Date.now();
       try {
         const r = await dispatchPrompt(promptText, files, {
           thread,
@@ -1753,10 +1758,43 @@ async function completeChat(payload, options = {}) {
           suppressModelLog: true
         });
         typedPrompts.push(promptText);
+        // A refusal sentence in place of an answer is the same block as an
+        // ERROR frame: raise it here so the retry below sees both.
+        throwIfPolicyRefusal(r.text, r.platform || platform);
         return r;
       } catch (err) {
-        if (!isTabBusyError(err)) typedPrompts.push(promptText);
+        if (!isTabBusyError(err) && !typedPrompts.includes(promptText)) typedPrompts.push(promptText);
+        if (err && err.type === 'content_policy') err.elapsedMs = Date.now() - startedAt;
         throw err;
+      }
+    };
+    // Enterprise policy block that arrived only after a full generation:
+    // most likely Model Armor rejected the model's reply, not the prompt,
+    // and a fresh generation usually passes. Resend once into the same
+    // thread; an early block (the prompt itself) would only repeat.
+    const policyRetry = redactModule.policyRetrySettings();
+    let policyRetried = false;
+    const sendMain = async () => {
+      try {
+        return await sendOnce();
+      } catch (err) {
+        if (!err || err.type !== 'content_policy') throw err;
+        err.likelyReplyBlock = redactModule.isLikelyReplyBlock(err.elapsedMs, policyRetry);
+        if (policyRetried || !policyRetry.enabled || !err.likelyReplyBlock) throw err;
+        policyRetried = true;
+        console.log(
+          `\x1b[33m[Bridge] ${platform} blocked the reply after ${Math.round(err.elapsedMs / 1000)}s (likely the model's own reply); retrying once\x1b[0m`
+        );
+        logActivity('system', { message: `${platform} blocked the model's reply; retrying once.` });
+        try {
+          return await sendOnce();
+        } catch (again) {
+          if (again && again.type === 'content_policy') {
+            again.policyRetried = true;
+            again.likelyReplyBlock = true;
+          }
+          throw again;
+        }
       }
     };
     let result;
