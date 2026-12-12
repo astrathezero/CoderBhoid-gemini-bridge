@@ -143,7 +143,7 @@ npm run service:uninstall   # remove the service (logs and env file are kept)
 | Logs | `~/Library/Logs/gemini-bridge/bridge.log`, `bridge.err.log` | `%LOCALAPPDATA%\gemini-bridge\logs\bridge.log` |
 | Env file (optional) | `~/.config/gemini-bridge/service.env` | `%APPDATA%\gemini-bridge\service.env` |
 
-The env file holds `KEY=VALUE` lines (`PORT`, `BRIDGE_MASK_PII`, `BRIDGE_POLICY_BLOCK`, `BRIDGE_HOST`, …). Install creates it from [`scripts/service/service.env.example`](scripts/service/service.env.example) if it is missing. It is read each time the bridge starts, so after editing it run `npm run service:restart`. Set `GEMINI_BRIDGE_ENV_FILE` to use another path. The macOS install records the absolute path of `node` (from `command -v node`, or `NODE_BIN`). After you switch Node versions (nvm/Homebrew), run install again. The scripts live in [`scripts/service/`](scripts/service/).
+The env file holds `KEY=VALUE` lines (`PORT`, `BRIDGE_MASK_PII`, `BRIDGE_POLICY_BLOCK`, `BRIDGE_HOST`, …). Install creates it from [`scripts/service/service.env.example`](scripts/service/service.env.example) if it is missing; that file sets `BRIDGE_TOOL_DESC_CHARS=200` and `BRIDGE_PARAM_DESC_CHARS=60` (instead of 500 and 120) to keep the first prompt of a thread shorter. The file is read each time the bridge starts, so after editing it run `npm run service:restart`. Set `GEMINI_BRIDGE_ENV_FILE` to use another path. The macOS install records the absolute path of `node` (from `command -v node`, or `NODE_BIN`). After you switch Node versions (nvm/Homebrew), run install again. The scripts live in [`scripts/service/`](scripts/service/).
 
 ### Alternative: Always-On Docker + noVNC Mode (No Desktop Browser Needed)
 
