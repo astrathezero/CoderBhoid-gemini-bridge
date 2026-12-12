@@ -594,6 +594,9 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_POLICY_BLOCK` | `reply` | Gemini Enterprise policy blocks: `reply` reports them to the agent as a normal `content_filter`/`refusal` reply, `error` fails with HTTP 400 `content_policy` |
 | `BRIDGE_MAX_PARALLEL` | `0` (one per tab) | Most prompts in flight per platform at once (`1` = one at a time) |
 | `BRIDGE_USAGE_LOG` | `.bridge/usage.jsonl` | Per-request token usage log, one JSON line each (`0` disables) |
+| `BRIDGE_THREADS_FILE` | `.bridge/threads.json` | Saved conversation threads restored after a restart, so continuations send only the delta (`0` disables) |
+| `BRIDGE_BUSY_WAIT_MS` | `180000` | How long a request waits for a busy tab (`tab_busy`) to free up before failing (`0` fails fast) |
+| `BRIDGE_QUOTA_COOLDOWN_MS` | `1800000` | After a Gemini Enterprise daily-quota error (HTTP 429 `quota_exceeded`), refuse new requests for this many ms without typing into the page (`0` = off) |
 | `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
 | `PASEO_BIN` | `paseo` | Paseo executable path used by `npm run relay` |
 | `GEMINI_BRIDGE_ENV_FILE` | `~/.config/gemini-bridge/service.env` (macOS), `%APPDATA%\gemini-bridge\service.env` (Windows) | Env file the background service loads at each start |
@@ -633,7 +636,7 @@ Webchats report no token counts, so every number is an estimate (`chars / 4`). E
 | `output_tokens` | Reply tokens, tool-call fix replies included |
 | `sent_tokens` | What actually went to the webchat, fix prompts included |
 
-The three input fields add up to the full transcript. Responses carry them in the API's own shape: Anthropic `usage` (also in the streaming `message_delta`), and OpenAI `usage.prompt_tokens_details.cached_tokens`. Every request is appended to `BRIDGE_USAGE_LOG`; in Docker it lands in `deploy/bridge-data/usage.jsonl`.
+The three input fields add up to the full transcript. Responses carry them in the API's own shape: Anthropic `usage` (also in the streaming `message_delta`), and OpenAI `usage.prompt_tokens_details.cached_tokens`. Every request is appended to `BRIDGE_USAGE_LOG`; in Docker it lands in `deploy/bridge-data/usage.jsonl`. Failed requests and quota events are logged too, and `npm run usage` summarises them by day and by quota window.
 - `POST /upload`, `POST /v1/files` — Stage or immediately send file attachments
 - `GET /api/status`, `GET /api/events`, `POST /api/prompt`, `POST /api/open-tab`, `GET /api/activity`, `POST /api/activity/clear` — Control Panel API
 

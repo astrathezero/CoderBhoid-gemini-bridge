@@ -20,7 +20,7 @@
  *            detail: { channelId, requestId, found, turnId, state,
  *                      isPartial, hasError, hasAnswerData, text,
  *                      summaryCount, turnIds, summaryIds, summaryId,
- *                      answerSkippedReasons, banned }
+ *                      answerSkippedReasons, banned, usageLimit }
  *            turnIds/summaryIds list every summary's identity in
  *            document order (semantic turn/request id, and a stable
  *            per-element stamp), so the content script can tell an
@@ -319,6 +319,42 @@
     return { banned, reasons };
   }
 
+  // Enterprise daily quota exhausted: the latest summary carries a
+  // `ucs-usage-limit-card` whose shadow tree holds `.title` / `.body`
+  // text (localized). The answer then fails with state=FAILED, so the
+  // title/body are surfaced separately for the content script to finish
+  // as `quota_exceeded` instead of the generic FAILED error.
+  function usageLimitInfo(summary) {
+    try {
+      const scope = (summary && summary.shadowRoot) || summary;
+      if (!scope) return null;
+      const cards = queryAllDeep('ucs-usage-limit-card', scope);
+      if (!cards.length) return null;
+      const card = cards[0];
+      let title = '';
+      let body = '';
+      try {
+        const root = card.shadowRoot;
+        if (root && typeof root.querySelector === 'function') {
+          const titleEl = root.querySelector('.title');
+          const bodyEl = root.querySelector('.body');
+          title = titleEl ? String(titleEl.textContent || '').trim() : '';
+          body = bodyEl ? String(bodyEl.textContent || '').trim() : '';
+        }
+      } catch {}
+      // Fall back to the card's own text when the shadow tree exposing
+      // .title/.body is not readable (or is absent entirely).
+      if (!title && !body) {
+        try {
+          body = String(card.textContent || '').trim();
+        } catch {}
+      }
+      return { title, body };
+    } catch {
+      return null;
+    }
+  }
+
   function getLatestAnswer() {
     const empty = {
       found: false,
@@ -333,7 +369,8 @@
       summaryIds: [],
       summaryId: null,
       answerSkippedReasons: [],
-      banned: false
+      banned: false,
+      usageLimit: null
     };
     try {
       const summaries = queryAllDeep('ucs-summary').filter((el) => !isInQuestionBlock(el));
@@ -380,7 +417,8 @@
         summaryIds,
         summaryId: summaryIds.length ? summaryIds[summaryIds.length - 1] : null,
         answerSkippedReasons: policyBlock.reasons,
-        banned: policyBlock.banned
+        banned: policyBlock.banned,
+        usageLimit: usageLimitInfo(last)
       };
     } catch {
       return empty;
@@ -415,7 +453,8 @@
           summaryIds: [],
           summaryId: null,
           answerSkippedReasons: [],
-          banned: false
+          banned: false,
+          usageLimit: null
         };
       }
       dispatchEvent(RESPONSE_EVENT, {
@@ -435,7 +474,14 @@
         answerSkippedReasons: Array.isArray(payload.answerSkippedReasons)
           ? payload.answerSkippedReasons.filter((v) => typeof v === 'string' && v)
           : [],
-        banned: Boolean(payload.banned)
+        banned: Boolean(payload.banned),
+        usageLimit:
+          payload.usageLimit &&
+          typeof payload.usageLimit === 'object' &&
+          typeof payload.usageLimit.title === 'string' &&
+          typeof payload.usageLimit.body === 'string'
+            ? { title: payload.usageLimit.title, body: payload.usageLimit.body }
+            : null
       });
     } catch {}
   }

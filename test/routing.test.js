@@ -245,7 +245,7 @@ function freePort() {
 }
 
 async function startBridge(extraEnv = {}) {
-  const env = { ...process.env, BRIDGE_TAB_WAIT_MS: '800', ...extraEnv };
+  const env = { ...process.env, BRIDGE_THREADS_FILE: 'off', BRIDGE_USAGE_LOG: 'off', BRIDGE_TAB_WAIT_MS: '800', ...extraEnv };
   delete env.BRIDGE_DEFAULT_PLATFORM;
   if (extraEnv.BRIDGE_DEFAULT_PLATFORM) env.BRIDGE_DEFAULT_PLATFORM = extraEnv.BRIDGE_DEFAULT_PLATFORM;
   let lastOutput = '';

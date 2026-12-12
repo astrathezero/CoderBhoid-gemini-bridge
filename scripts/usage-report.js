@@ -1,0 +1,699 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * Reports token usage from a bridge usage log (.bridge/usage.jsonl).
+ *
+ *   node scripts/usage-report.js [--file <path>] [--days N]
+ *                                [--platform <name>] [--json] [-h|--help]
+ *   npm run usage [-- --days 7 --platform "Gemini Enterprise"]
+ *
+ * Input is one JSON object per line: successful requests, failed requests
+ * (`ok: false`, lines without `ok` are successful) and quota events
+ * (`type: "quota_exceeded"`). Blank/corrupt lines are skipped and counted.
+ *
+ * All token numbers in the log are estimates from character counts
+ * (ceil(chars / 4)); the webchats report no exact counts.
+ */
+
+const fs = require('fs');
+const path = require('path');
+
+let resolveLogPath;
+try {
+  ({ resolveLogPath } = require('../lib/usage'));
+} catch {
+  resolveLogPath = null;
+}
+if (typeof resolveLogPath !== 'function') {
+  // Same semantics as lib/usage.js resolveLogPath (kept in sync manually).
+  resolveLogPath = (envValue, defaultPath) => {
+    if (envValue === undefined || envValue === null || envValue === '') return defaultPath;
+    if (/^(0|off|false|no|none)$/i.test(String(envValue).trim())) return null;
+    return path.resolve(String(envValue));
+  };
+}
+
+const HELP = `Usage: node scripts/usage-report.js [options]
+       npm run usage [-- <options>]
+
+Report bridge token usage by local day and by quota window per platform.
+
+Options:
+  --file <path>      Usage log file (default: .bridge/usage.jsonl;
+                     env BRIDGE_USAGE_LOG overrides the default)
+  --days <N>         Only the last N local days, today included (default: all)
+  --platform <name>  Only platforms whose name contains <name>
+                     (case-insensitive substring)
+  --json             Machine-readable JSON output of the same data
+  -h, --help         Show this help
+
+Token numbers are estimates from character counts (ceil(chars/4)).`;
+
+/* ---------- small helpers ---------- */
+
+const pad2 = (n) => String(n).padStart(2, '0');
+
+function parseDate(value) {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : null;
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const d = new Date(value);
+  return Number.isFinite(d.getTime()) ? d : null;
+}
+
+/** Local calendar date (YYYY-MM-DD) of a Date, in the local time zone. */
+function localDateKey(date) {
+  const d = date instanceof Date ? date : parseDate(date);
+  if (!d) return null;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+/** Local date-time as `YYYY-MM-DD HH:MM`. */
+function formatLocalDateTime(date) {
+  const d = date instanceof Date ? date : parseDate(date);
+  if (!d) return '';
+  return `${localDateKey(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function formatNumber(n) {
+  const v = Math.round(Number(n) || 0);
+  const sign = v < 0 ? '-' : '';
+  return sign + String(Math.abs(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/** e.g. 5h12m, 45m, 30s, 2d1h12m. */
+function formatDuration(ms) {
+  const totalSeconds = Math.floor(Math.max(0, Number(ms) || 0) / 1000);
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (days > 0) return `${days}d${hours}h${minutes}m`;
+  if (hours > 0) return `${hours}h${minutes}m`;
+  if (minutes > 0) return `${minutes}m`;
+  return `${seconds}s`;
+}
+
+function numValue(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+function isQuotaEvent(entry) {
+  return !!entry && entry.type === 'quota_exceeded';
+}
+
+function isFailedRequest(entry) {
+  return !!entry && !isQuotaEvent(entry) && entry.ok === false;
+}
+
+function usageNumbers(entry) {
+  const u = (entry && entry.usage) || {};
+  return {
+    sent_tokens: numValue(u.sent_tokens),
+    output_tokens: numValue(u.output_tokens),
+    transcript_tokens: numValue(u.transcript_tokens),
+    cache_read_input_tokens: numValue(u.cache_read_input_tokens)
+  };
+}
+
+/* ---------- parsing ---------- */
+
+/**
+ * Parse JSONL text into entries.
+ *
+ * Returns `{ entries, skipped, corrupt }` where `entries` are the parsed
+ * objects in file order, `skipped` counts every line that was not kept
+ * (blank lines, unparsable lines, non-object lines and lines without a
+ * valid `at` timestamp) and `corrupt` counts the non-blank lines among
+ * those. A trailing newline at end of file is not counted as a blank line.
+ */
+function parseLines(text) {
+  const entries = [];
+  let skipped = 0;
+  let corrupt = 0;
+  if (text === undefined || text === null) return { entries, skipped, corrupt };
+  let body = String(text);
+  if (body.charCodeAt(0) === 0xfeff) body = body.slice(1);
+  if (body === '') return { entries, skipped, corrupt };
+
+  const lines = body.split(/\r\n|\r|\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+
+  for (const line of lines) {
+    if (line.trim() === '') {
+      skipped++;
+      continue;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      skipped++;
+      corrupt++;
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parseDate(parsed.at)) {
+      skipped++;
+      corrupt++;
+      continue;
+    }
+    entries.push(parsed);
+  }
+  return { entries, skipped, corrupt };
+}
+
+function firstNumber(obj, keys) {
+  for (const k of keys) {
+    if (obj && typeof obj[k] === 'number' && Number.isFinite(obj[k])) return obj[k];
+  }
+  return undefined;
+}
+
+/** Accept a parseLines() result, a bare entries array, or opts overrides. */
+function unwrapEntries(entries, opts) {
+  let list = [];
+  let skipped;
+  let corrupt;
+  if (Array.isArray(entries)) {
+    list = entries;
+    skipped = firstNumber(entries, ['skipped', 'skippedLines']);
+    corrupt = firstNumber(entries, ['corrupt', 'corruptLines']);
+  } else if (entries && typeof entries === 'object') {
+    if (Array.isArray(entries.entries)) list = entries.entries;
+    else if (Array.isArray(entries.lines)) list = entries.lines;
+    skipped = firstNumber(entries, ['skipped', 'skippedLines']);
+    corrupt = firstNumber(entries, ['corrupt', 'corruptLines']);
+  }
+  const optSkipped = firstNumber(opts, ['skipped', 'skippedLines']);
+  const optCorrupt = firstNumber(opts, ['corrupt', 'corruptLines']);
+  if (optSkipped !== undefined) skipped = optSkipped;
+  if (optCorrupt !== undefined) corrupt = optCorrupt;
+  return { list, skipped: skipped || 0, corrupt: corrupt || 0 };
+}
+
+/* ---------- report building (pure) ---------- */
+
+function emptyDayTotals() {
+  return {
+    ok: 0,
+    failed: 0,
+    sent_tokens: 0,
+    output_tokens: 0,
+    transcript_tokens: 0,
+    cache_read_input_tokens: 0,
+    fixes: 0,
+    quota_events: 0
+  };
+}
+
+/**
+ * Build the report data from parsed entries.
+ *
+ * @param {Array|{entries: Array, skipped?: number, corrupt?: number}} entries
+ *   Output of parseLines(), or a bare array of entry objects.
+ * @param {object} [opts]
+ * @param {number} [opts.days]      Only the last N local days (today included).
+ * @param {string} [opts.platform]  Case-insensitive platform substring filter.
+ * @param {Date|string|number} [opts.now]  "Now" for the open window, the
+ *   --days cutoff and generatedAt. Defaults to the current time.
+ * @returns {{generatedAt: string, skipped: number, corrupt: number,
+ *   filters: {days: number|null, platform: string|null},
+ *   byDay: Array, totals: object, windows: Array, quotaEstimates: Array}}
+ *
+ * Windows are computed per platform in entry order: a window starts at the
+ * first request after the previous quota event of that platform (or at the
+ * first request in the file) and ends at the next quota event; the last
+ * window is open. After a quota event, failed requests (the harness
+ * retrying with `error: "quota_exceeded"`) stay in the just-closed window;
+ * a new window starts at the first successful request after the event.
+ * `requests` on a window / in the estimate is ok + failed.
+ */
+function buildReport(entries, opts = {}) {
+  const options = opts || {};
+  const unwrapped = unwrapEntries(entries, options);
+  let skipped = unwrapped.skipped;
+  let corrupt = unwrapped.corrupt;
+
+  let now;
+  if (options.now !== undefined && options.now !== null) {
+    now = parseDate(options.now);
+    if (!now) throw new TypeError('opts.now must be a valid date');
+  } else {
+    now = new Date();
+  }
+
+  let days = null;
+  if (options.days !== undefined && options.days !== null) {
+    days = Number(options.days);
+    if (!Number.isInteger(days) || days < 1) {
+      throw new RangeError('--days must be a positive integer');
+    }
+  }
+  const platformFilter =
+    options.platform === undefined || options.platform === null || String(options.platform) === ''
+      ? null
+      : String(options.platform);
+  const needle = platformFilter ? platformFilter.toLowerCase() : null;
+  const cutoffMs =
+    days === null ? null : new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1)).getTime();
+
+  const prepared = [];
+  for (const entry of unwrapped.list) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      skipped++;
+      corrupt++;
+      continue;
+    }
+    const date = parseDate(entry.at);
+    if (!date) {
+      skipped++;
+      corrupt++;
+      continue;
+    }
+    const rawPlatform = entry.platform === undefined || entry.platform === null ? '' : String(entry.platform);
+    if (needle && !rawPlatform.toLowerCase().includes(needle)) continue;
+    if (cutoffMs !== null && date.getTime() < cutoffMs) continue;
+    prepared.push({
+      entry,
+      date,
+      platform: rawPlatform === '' ? 'unknown' : rawPlatform,
+      quota: isQuotaEvent(entry),
+      failed: isFailedRequest(entry)
+    });
+  }
+
+  // --- A. by day (local date) ---
+  const dayMap = new Map();
+  const totals = emptyDayTotals();
+  for (const p of prepared) {
+    const key = localDateKey(p.date);
+    let row = dayMap.get(key);
+    if (!row) {
+      row = { date: key, ...emptyDayTotals() };
+      dayMap.set(key, row);
+    }
+    if (p.quota) {
+      row.quota_events++;
+      totals.quota_events++;
+      continue;
+    }
+    const u = usageNumbers(p.entry);
+    const fixes = numValue(p.entry.fixes);
+    if (p.failed) {
+      row.failed++;
+      totals.failed++;
+    } else {
+      row.ok++;
+      totals.ok++;
+    }
+    for (const target of [row, totals]) {
+      target.sent_tokens += u.sent_tokens;
+      target.output_tokens += u.output_tokens;
+      target.transcript_tokens += u.transcript_tokens;
+      target.cache_read_input_tokens += u.cache_read_input_tokens;
+      target.fixes += fixes;
+    }
+  }
+  const byDay = [...dayMap.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+
+  // --- B. quota windows per platform ---
+  const states = new Map();
+  const stateFor = (platform) => {
+    let s = states.get(platform);
+    if (!s) {
+      s = { platform, windows: [], current: null, lastClosed: null, awaitingFirstSuccess: false };
+      states.set(platform, s);
+    }
+    return s;
+  };
+  const startWindow = (state, startMs) => {
+    const w = {
+      platform: state.platform,
+      startMs,
+      endMs: null,
+      ended_in_quota: false,
+      ok: 0,
+      failed: 0,
+      sent_tokens: 0,
+      output_tokens: 0
+    };
+    state.windows.push(w);
+    state.current = w;
+    state.awaitingFirstSuccess = false;
+    return w;
+  };
+  const addToWindow = (w, p) => {
+    const u = usageNumbers(p.entry);
+    if (p.failed) w.failed++;
+    else w.ok++;
+    w.sent_tokens += u.sent_tokens;
+    w.output_tokens += u.output_tokens;
+  };
+
+  for (const p of prepared) {
+    const state = stateFor(p.platform);
+    if (p.quota) {
+      if (state.current) {
+        state.current.endMs = p.date.getTime();
+        state.current.ended_in_quota = true;
+        state.lastClosed = state.current;
+        state.current = null;
+      }
+      // A quota event with no collecting window (file starts with one, or
+      // several quota events in a row) closes nothing; the next window
+      // still starts at the first successful request after it.
+      state.awaitingFirstSuccess = true;
+      continue;
+    }
+    if (!state.current) {
+      if (state.awaitingFirstSuccess && state.lastClosed && p.failed) {
+        // Retries after a quota event belong to the closed window.
+        addToWindow(state.lastClosed, p);
+        continue;
+      }
+      startWindow(state, p.date.getTime());
+    }
+    addToWindow(state.current, p);
+  }
+
+  const nowMs = now.getTime();
+  const windows = [];
+  for (const state of states.values()) {
+    for (const w of state.windows) {
+      const endForDuration = w.ended_in_quota ? w.endMs : nowMs;
+      windows.push({
+        platform: w.platform,
+        start: new Date(w.startMs).toISOString(),
+        end: w.ended_in_quota ? new Date(w.endMs).toISOString() : null,
+        open: !w.ended_in_quota,
+        ended_in_quota: w.ended_in_quota,
+        duration_ms: Math.max(0, Math.round(endForDuration - w.startMs)),
+        ok: w.ok,
+        failed: w.failed,
+        requests: w.ok + w.failed,
+        sent_tokens: w.sent_tokens,
+        output_tokens: w.output_tokens
+      });
+    }
+  }
+
+  // Rough per-platform quota estimate from closed windows.
+  const closedByPlatform = new Map();
+  for (const w of windows) {
+    if (!w.ended_in_quota) continue;
+    let arr = closedByPlatform.get(w.platform);
+    if (!arr) closedByPlatform.set(w.platform, (arr = []));
+    arr.push(w);
+  }
+  const quotaEstimates = [];
+  for (const [platform, closed] of closedByPlatform) {
+    if (closed.length < 2) continue;
+    const reqs = closed.map((w) => w.requests);
+    const sents = closed.map((w) => w.sent_tokens);
+    const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+    quotaEstimates.push({
+      platform,
+      closed_windows: closed.length,
+      avg_requests: Math.round(mean(reqs)),
+      min_requests: Math.min(...reqs),
+      avg_sent_tokens: Math.round(mean(sents)),
+      min_sent_tokens: Math.min(...sents)
+    });
+  }
+
+  return {
+    generatedAt: now.toISOString(),
+    skipped,
+    corrupt,
+    filters: { days, platform: platformFilter },
+    byDay,
+    totals,
+    windows,
+    quotaEstimates
+  };
+}
+
+/* ---------- text formatting ---------- */
+
+function renderTable(headers, rows) {
+  const widths = headers.map((h, i) => {
+    let w = String(h).length;
+    for (const r of rows) w = Math.max(w, String(r[i]).length);
+    return w;
+  });
+  const line = (cells) => cells.map((c, i) => String(c).padEnd(widths[i])).join('  ').trimEnd();
+  return [line(headers), widths.map((w) => '-'.repeat(w)).join('  '), ...rows.map(line)];
+}
+
+function zeroTotalsOf(report) {
+  if (report && report.totals) return { ...emptyDayTotals(), ...report.totals };
+  const t = emptyDayTotals();
+  const days = (report && (report.byDay || report.days)) || [];
+  for (const d of days) {
+    for (const k of Object.keys(t)) t[k] += numValue(d[k]);
+  }
+  return t;
+}
+
+function formatTextReport(report, opts = {}) {
+  const options = opts || {};
+  const byDay = report.byDay || report.days || [];
+  const windows = report.windows || report.byWindow || [];
+  const estimates = report.quotaEstimates || report.estimates || [];
+  const totals = zeroTotalsOf(report);
+  const skipped = firstNumber(report, ['skipped', 'skippedLines']) || 0;
+
+  let timeZone = 'local';
+  try {
+    timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
+  } catch {
+    timeZone = 'local';
+  }
+
+  const lines = [];
+  lines.push(options.file ? `Usage report: ${options.file}` : 'Usage report');
+  lines.push(`Time zone: ${timeZone}`);
+  lines.push('');
+
+  lines.push('By day (local date)');
+  const dayHeaders = [
+    'Date',
+    'OK',
+    'Failed',
+    'Sent tokens',
+    'Output tokens',
+    'Transcript tokens',
+    'Cache read tokens',
+    'Fixes',
+    'Quota events'
+  ];
+  const dayRow = (d, label) => [
+    label || d.date,
+    formatNumber(d.ok),
+    formatNumber(d.failed),
+    formatNumber(d.sent_tokens),
+    formatNumber(d.output_tokens),
+    formatNumber(d.transcript_tokens),
+    formatNumber(d.cache_read_input_tokens),
+    formatNumber(d.fixes),
+    formatNumber(d.quota_events)
+  ];
+  lines.push(...renderTable(dayHeaders, [...byDay.map((d) => dayRow(d)), dayRow(totals, 'Total')]));
+  lines.push('');
+
+  lines.push('By quota window (per platform)');
+  if (windows.length === 0) {
+    lines.push('(no quota windows)');
+  } else {
+    const headers = [
+      'Platform',
+      'Start',
+      'End',
+      'Duration',
+      'OK',
+      'Failed',
+      'Sent tokens',
+      'Output tokens',
+      'Ended in quota'
+    ];
+    const rows = windows.map((w) => [
+      w.platform,
+      formatLocalDateTime(w.start),
+      w.end ? formatLocalDateTime(w.end) : 'open',
+      formatDuration(w.duration_ms),
+      formatNumber(w.ok),
+      formatNumber(w.failed),
+      formatNumber(w.sent_tokens),
+      formatNumber(w.output_tokens),
+      w.ended_in_quota ? 'yes' : 'no'
+    ]);
+    lines.push(...renderTable(headers, rows));
+  }
+  lines.push('');
+
+  for (const w of windows) {
+    if (!w.ended_in_quota) continue;
+    const requests = typeof w.requests === 'number' ? w.requests : numValue(w.ok) + numValue(w.failed);
+    lines.push(
+      `${w.platform} hit its quota after ${formatNumber(requests)} requests ` +
+        `(~${formatNumber(w.sent_tokens)} tokens sent) in ${formatDuration(w.duration_ms)}`
+    );
+  }
+  for (const e of estimates) {
+    lines.push(
+      `${e.platform} quota estimate (from ${formatNumber(e.closed_windows)} closed windows): ` +
+        `average ${formatNumber(e.avg_requests)} requests and ~${formatNumber(e.avg_sent_tokens)} sent tokens per window; ` +
+        `minimum ${formatNumber(e.min_requests)} requests and ~${formatNumber(e.min_sent_tokens)} sent tokens per window.`
+    );
+  }
+  lines.push(
+    'Token numbers are estimates from character counts (ceil(chars/4)), not exact counts reported by the webchat; ' +
+      'treat the quota estimate as rough.'
+  );
+  lines.push(`Skipped ${formatNumber(skipped)} blank/corrupt line(s).`);
+  return lines.join('\n');
+}
+
+/* ---------- CLI ---------- */
+
+function parseArgs(argv) {
+  const args = { file: undefined, days: undefined, platform: undefined, json: false, help: false };
+  const list = Array.isArray(argv) ? argv : [];
+  const valueAfter = (i, flag) => {
+    if (i + 1 >= list.length) throw new Error(`${flag} requires a value`);
+    return list[i + 1];
+  };
+  for (let i = 0; i < list.length; i++) {
+    const arg = String(list[i]);
+    if (arg === '-h' || arg === '--help') {
+      args.help = true;
+    } else if (arg === '--json') {
+      args.json = true;
+    } else if (arg === '--file') {
+      args.file = valueAfter(i, '--file');
+      i++;
+    } else if (arg.startsWith('--file=')) {
+      args.file = arg.slice('--file='.length);
+    } else if (arg === '--days') {
+      args.days = valueAfter(i, '--days');
+      i++;
+    } else if (arg.startsWith('--days=')) {
+      args.days = arg.slice('--days='.length);
+    } else if (arg === '--platform') {
+      args.platform = valueAfter(i, '--platform');
+      i++;
+    } else if (arg.startsWith('--platform=')) {
+      args.platform = arg.slice('--platform='.length);
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  if (args.days !== undefined) {
+    const days = Number(args.days);
+    if (!Number.isInteger(days) || days < 1) throw new Error('--days must be a positive integer');
+    args.days = days;
+  }
+  return args;
+}
+
+function resolveInputFile(args) {
+  if (args.file !== undefined && args.file !== null && String(args.file) !== '') {
+    return { filePath: path.resolve(String(args.file)), displayPath: String(args.file), disabled: false };
+  }
+  const defaultPath = path.resolve('.bridge', 'usage.jsonl');
+  const resolved = resolveLogPath(process.env.BRIDGE_USAGE_LOG, defaultPath);
+  if (resolved === null) {
+    return { filePath: null, displayPath: '.bridge/usage.jsonl', disabled: true };
+  }
+  const envValue = process.env.BRIDGE_USAGE_LOG;
+  const displayPath =
+    envValue === undefined || envValue === null || String(envValue).trim() === ''
+      ? '.bridge/usage.jsonl'
+      : String(envValue);
+  return { filePath: resolved, displayPath, disabled: false };
+}
+
+function emptyJsonReport(args, now) {
+  return {
+    generatedAt: (now || new Date()).toISOString(),
+    skipped: 0,
+    corrupt: 0,
+    filters: {
+      days: args && args.days !== undefined ? args.days : null,
+      platform: args && args.platform ? String(args.platform) : null
+    },
+    byDay: [],
+    totals: emptyDayTotals(),
+    windows: [],
+    quotaEstimates: []
+  };
+}
+
+function printNoData(message, args) {
+  // Missing/empty is a one-line message even in --json mode; there it is a
+  // compact one-line JSON document with the same keys as a normal report.
+  if (args.json) console.log(JSON.stringify(emptyJsonReport(args)));
+  else console.log(message);
+}
+
+function main(argv) {
+  let args;
+  try {
+    args = parseArgs(argv === undefined ? process.argv.slice(2) : argv);
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    console.error(HELP);
+    return 2;
+  }
+  if (args.help) {
+    console.log(HELP);
+    return 0;
+  }
+
+  const { filePath, displayPath, disabled } = resolveInputFile(args);
+  if (disabled || !filePath) {
+    printNoData('No usage log configured (BRIDGE_USAGE_LOG disables it); nothing to report.', args);
+    return 0;
+  }
+
+  let text;
+  try {
+    text = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+      printNoData(`No usage data found at ${displayPath}; nothing to report.`, args);
+      return 0;
+    }
+    console.error(`Error reading ${displayPath}: ${err.message}`);
+    return 1;
+  }
+
+  if (text.trim() === '') {
+    printNoData(`No usage data in ${displayPath}; nothing to report.`, args);
+    return 0;
+  }
+
+  const parsed = parseLines(text);
+  const report = buildReport(parsed, { days: args.days, platform: args.platform, now: new Date() });
+  if (args.json) console.log(JSON.stringify(report, null, 2));
+  else console.log(formatTextReport(report, { file: displayPath }));
+  return 0;
+}
+
+if (require.main === module) {
+  process.exitCode = main();
+}
+
+module.exports = {
+  parseLines,
+  buildReport,
+  formatTextReport,
+  parseArgs,
+  localDateKey,
+  formatLocalDateTime,
+  formatDuration,
+  formatNumber,
+  isQuotaEvent,
+  isFailedRequest,
+  main
+};

@@ -16,7 +16,8 @@ const tools = require('./tools');
 const pwa = require('./pwa/server');
 const { parseToolCalls } = require('./lib/toolcalls');
 const promptBuilder = require('./lib/prompt');
-const { ThreadStore } = require('./lib/threads');
+const { ThreadStore, saveThreadStores, loadThreadStores } = require('./lib/threads');
+const { sendWithBusyWait } = require('./lib/busywait');
 const routing = require('./lib/routing');
 const anthropicApi = require('./lib/anthropic');
 const redactModule = require('./lib/redact');
@@ -263,6 +264,16 @@ ENVIRONMENT:
                             one per open tab of that platform)
   BRIDGE_USAGE_LOG          JSONL file for estimated token usage per request
                             (default: .bridge/usage.jsonl, 0 = off)
+  BRIDGE_THREADS_FILE       file holding saved conversation threads so later
+                            turns still send only the delta after a restart
+                            (default: .bridge/threads.json, 0 = off)
+  BRIDGE_BUSY_WAIT_MS       how long a request waits for a busy webchat tab
+                            (tab_busy) to free up before failing
+                            (default: 180000, 0 = fail fast)
+  BRIDGE_QUOTA_COOLDOWN_MS  ms to refuse new requests (HTTP 429, before
+                            typing anything) after Gemini Enterprise
+                            reports the daily quota is used up
+                            (default: 1800000, 0 = off)
 
 ENDPOINTS:
   GET  /v1/models             OpenAI-compatible models list (Anthropic shape when an anthropic-version header is sent)
@@ -311,6 +322,12 @@ const THREAD_MODE = THREAD_MODES.includes(requestedThreadMode) ? requestedThread
 const TOOL_RETRIES = envInt('BRIDGE_TOOL_RETRIES', 2);
 // Most prompts in flight per platform at once (0 = one per open tab).
 const MAX_PARALLEL = envInt('BRIDGE_MAX_PARALLEL', 0);
+// How long a tab_busy refusal waits for a tab to free up before the request
+// fails (0 = old fail-fast behaviour).
+const BUSY_WAIT_MS = envInt('BRIDGE_BUSY_WAIT_MS', 180000);
+// How long new requests are refused (HTTP 429, before anything is typed)
+// after Gemini Enterprise reports the daily quota is used up (0 = off).
+const QUOTA_COOLDOWN_MS = envInt('BRIDGE_QUOTA_COOLDOWN_MS', 1800000);
 const TOOL_STYLE_SETTING = promptBuilder.normalizeToolStyle(process.env.BRIDGE_TOOL_STYLE || 'auto');
 
 /** Prompt style for a platform: BRIDGE_TOOL_STYLE, resolved per platform. */
@@ -348,8 +365,46 @@ const pendingsById = new Map(); // id -> { id, resolve, reject, timer, ws, platf
 let promptSeq = 0;
 // Recent STATUS log lines from webchat tabs (submit steps, navigation), for /api/status.
 const extensionLog = [];
+// Conversation threads are saved to disk so a restart (launchd, service
+// restart) does not lose them: without this every ongoing harness
+// conversation looks new again and the bridge resends the full transcript
+// instead of the delta. Resolved like BRIDGE_USAGE_LOG below, except that
+// an explicitly empty value also disables persistence (path.resolve would
+// otherwise turn it into the working directory).
+const threadsFileEnv = process.env.BRIDGE_THREADS_FILE;
+const THREADS_FILE =
+  threadsFileEnv !== undefined && threadsFileEnv !== null && String(threadsFileEnv).trim() === ''
+    ? null
+    : usageLib.resolveLogPath(threadsFileEnv, path.join(__dirname, '.bridge', 'threads.json'));
 const threadStoresByPlatform = new Map(); // platform -> ThreadStore
+if (THREADS_FILE) {
+  const restored = loadThreadStores(THREADS_FILE, {
+    warn: (message) => console.log(`\x1b[33m[Bridge] ${message}\x1b[0m`)
+  });
+  for (const [key, store] of restored) threadStoresByPlatform.set(key, store);
+  const restoredCount = [...threadStoresByPlatform.values()].reduce((n, s) => n + s.threads.length, 0);
+  if (restoredCount > 0) {
+    console.log(`\x1b[32m[Bridge] restored ${restoredCount} conversation thread(s) from ${THREADS_FILE}\x1b[0m`);
+  }
+}
 const TAB_WAIT_MS = envInt('BRIDGE_TAB_WAIT_MS', 10000);
+
+let lastThreadSaveWarnAt = 0;
+/** Saves the thread stores after a recorded turn; save failures never fail the request. */
+function persistThreadStores() {
+  if (!THREADS_FILE) return;
+  const err = saveThreadStores(threadStoresByPlatform, THREADS_FILE);
+  if (!err) return;
+  // Saving runs after every recorded turn; warn at most once a minute so a
+  // broken path does not become a log line per request.
+  const now = Date.now();
+  if (now - lastThreadSaveWarnAt >= 60000) {
+    lastThreadSaveWarnAt = now;
+    console.log(
+      `\x1b[33m[Bridge] could not save conversation threads to ${THREADS_FILE}: ${err.message || err}\x1b[0m`
+    );
+  }
+}
 
 class BridgeError extends Error {
   constructor(message, status = 502, type = null) {
@@ -361,6 +416,102 @@ class BridgeError extends Error {
       this.code = type;
     }
   }
+}
+
+// Gemini Enterprise daily quota: once the usage-limit card appears every
+// further prompt would fail the same way, so the bridge refuses new
+// requests for BRIDGE_QUOTA_COOLDOWN_MS instead of typing each one into
+// the page for the harness to retry. Keyed like the thread stores / tab
+// pool (canonical platform name), so Enterprise variants share one block.
+const quotaBlockedUntil = new Map(); // platform key -> timestamp (ms)
+// Quota events still to be written to the usage log for a platform. The
+// event is only recorded (and printed) once the triggering request's failed
+// line has been logged, so the window it closes includes that failure;
+// completeChat / the raw-prompt path flush it via flushPendingQuotaEvent().
+const pendingQuotaEvents = new Set(); // platform keys with an unrecorded quota event
+const quotaEventReportedAt = new Map(); // platform key -> timestamp (ms) of the last marked quota event
+const QUOTA_EVENT_DEDUP_MS = 10 * 60 * 1000; // with a 0ms cooldown, one event per 10 min per platform
+
+function quotaPlatformKey(platform) {
+  return routing.normalizePlatformName(platform) || platform || 'Gemini';
+}
+
+function activeQuotaBlockedUntil(platform) {
+  const key = quotaPlatformKey(platform);
+  const until = quotaBlockedUntil.get(key) || 0;
+  if (!until) return 0;
+  if (until <= Date.now()) {
+    quotaBlockedUntil.delete(key);
+    return 0;
+  }
+  return until;
+}
+
+/**
+ * Records a quota failure: starts (or extends) the platform's cooldown,
+ * stamps retryAfterSec on the error for the Retry-After header, and logs
+ * once when a cooldown starts. It also marks a quota event for the usage
+ * log (flushed by flushPendingQuotaEvent once the triggering request's
+ * failed line is recorded): when a new cooldown starts, or — with a 0ms
+ * cooldown (no refusal) — when the platform was not reported over quota
+ * within the last 10 minutes, so a retry storm logs one event, not dozens.
+ */
+function noteQuotaExceeded(platform, err) {
+  if (!platform) return err;
+  const key = quotaPlatformKey(platform);
+  const now = Date.now();
+  if (QUOTA_COOLDOWN_MS > 0) {
+    const alreadyBlocked = (quotaBlockedUntil.get(key) || 0) > now;
+    quotaBlockedUntil.set(key, now + QUOTA_COOLDOWN_MS);
+    if (err) err.retryAfterSec = Math.max(1, Math.ceil(QUOTA_COOLDOWN_MS / 1000));
+    if (!alreadyBlocked) {
+      console.log(
+        `\x1b[33m[Bridge] ${key} quota reached; refusing requests for ${Math.ceil(QUOTA_COOLDOWN_MS / 60000)} min\x1b[0m`
+      );
+      pendingQuotaEvents.add(key);
+    }
+  } else {
+    let lastReportedAt = quotaEventReportedAt.get(key) || 0;
+    // After a restart the recorder may have seeded the last quota time from
+    // the log file; that counts as reported too.
+    try {
+      const seeded = usageRecorder.summary().quota_windows[key];
+      const seededMs = seeded && seeded.last_quota_at ? Date.parse(seeded.last_quota_at) : 0;
+      if (seededMs > lastReportedAt) lastReportedAt = seededMs;
+    } catch {}
+    if (now - lastReportedAt >= QUOTA_EVENT_DEDUP_MS) {
+      quotaEventReportedAt.set(key, now);
+      pendingQuotaEvents.add(key);
+    }
+  }
+  return err;
+}
+
+/** Throws the 429 the caller gets while the platform's quota cooldown runs. */
+function throwIfQuotaBlocked(platform) {
+  const until = activeQuotaBlockedUntil(platform);
+  if (!until) return;
+  const when = new Date(until);
+  const hh = String(when.getHours()).padStart(2, '0');
+  const mm = String(when.getMinutes()).padStart(2, '0');
+  const err = new BridgeError(
+    `${quotaPlatformKey(platform)} daily quota reached; not sending until ${hh}:${mm} (local) — set BRIDGE_QUOTA_COOLDOWN_MS=0 or restart the bridge to retry sooner`,
+    429,
+    'quota_exceeded'
+  );
+  err.retryAfterSec = Math.max(1, Math.ceil((until - Date.now()) / 1000));
+  throw err;
+}
+
+/** Blocked platforms for /api/status: { [platform]: { blockedUntil: ISO } }. */
+function quotaStatus() {
+  const out = {};
+  const now = Date.now();
+  for (const [key, until] of quotaBlockedUntil) {
+    if (until > now) out[key] = { blockedUntil: new Date(until).toISOString() };
+    else quotaBlockedUntil.delete(key);
+  }
+  return out;
 }
 
 /**
@@ -390,7 +541,10 @@ function uniqueReasonStrings(values) {
  * CUSTOMER_POLICY_VIOLATION), or one whose message is itself the
  * Enterprise policy refusal (English or Thai), becomes the same HTTP
  * 400 content_policy error the text path produces — immediately,
- * instead of a generic 502.
+ * instead of a generic 502. A frame tagged `quota_exceeded`, or an
+ * Enterprise frame whose message is the daily-quota card text (Thai or
+ * English), becomes HTTP 429 quota_exceeded and starts the quota
+ * cooldown (see noteQuotaExceeded).
  */
 function bridgeErrorForExtensionError(data, platform) {
   const message = String((data && data.message) || 'The webchat reported an error.');
@@ -399,6 +553,19 @@ function bridgeErrorForExtensionError(data, platform) {
     ...(data && Array.isArray(data.reasons) ? data.reasons : [])
   ]);
   const taggedType = data && typeof data.errorType === 'string' ? data.errorType : data && typeof data.code === 'string' ? data.code : null;
+  const taggedQuota = Boolean(data && (data.errorType === 'quota_exceeded' || data.code === 'quota_exceeded'));
+  const textIsQuota =
+    Boolean(platform) &&
+    promptBuilder.isGeminiEnterprisePlatform(platform) &&
+    redactModule.isQuotaMessage(message);
+  if (taggedQuota || textIsQuota) {
+    const err = new BridgeError(message, 429, 'quota_exceeded');
+    if (reasons.length) {
+      err.answerSkippedReasons = reasons;
+      err.reasons = reasons;
+    }
+    return noteQuotaExceeded(platform, err);
+  }
   const reasonIsPolicy = reasons.some((r) => /CUSTOMER_POLICY_VIOLATION|POLICY/i.test(r));
   const textIsPolicy =
     (!platform || promptBuilder.isGeminiEnterprisePlatform(platform)) && redactModule.isPolicyRefusal(message);
@@ -555,8 +722,9 @@ const tabPool = new TabPool({
   capFor: parallelCapFor,
   keyOf: (p) => routing.normalizePlatformName(p) || p || 'default',
   // A prompt still in flight in a tab (e.g. its lease holder gave up on it)
-  // keeps the tab out of the pool until it answers or times out.
-  isBusy: (tab) => !!tabInFlight(tab)
+  // keeps the tab out of the pool until it answers or times out; a tab that
+  // refused with tab_busy is cooled down the same way (see markBusy below).
+  isBusy: (tab) => !!tabInFlight(tab) || (tab.busyUntil && tab.busyUntil > Date.now())
 });
 const threadLocks = new ThreadLocks();
 
@@ -584,7 +752,8 @@ function selectTabFor({ modelId, platformHint } = {}) {
   const tabs = liveTabs();
   // Annotate the live records (not copies, so identity checks keep working)
   // with busy state; routing prefers idle tabs over busy ones.
-  for (const tab of tabs) tab.busy = !!tabInFlight(tab) || tabPool.isLeased(tab);
+  for (const tab of tabs)
+    tab.busy = !!tabInFlight(tab) || tabPool.isLeased(tab) || (tab.busyUntil && tab.busyUntil > Date.now());
   return routing.selectPlatform({
     modelId,
     platformHint,
@@ -713,6 +882,7 @@ function upsertTab(ws, data) {
       lastLoggedAt: 0,
       warnedNoThreads: false,
       tabId: null,
+      busyUntil: 0,
       currentThreadId: null
     };
     tabsBySocket.set(ws, tab);
@@ -819,6 +989,38 @@ const usageRecorder = new usageLib.UsageRecorder({
   onError: (err) => console.log(`\x1b[33m[Usage] could not write the usage log, keeping totals in memory only: ${err.message}\x1b[0m`)
 });
 
+/**
+ * Writes a pending quota event (marked by noteQuotaExceeded) to the usage
+ * log, closing the platform's current quota window, and prints the window
+ * totals. Called after the triggering request's failed line is recorded so
+ * the closed window includes that failure. Returns the event, or null when
+ * no event is pending for the platform.
+ */
+function flushPendingQuotaEvent(platform) {
+  const key = quotaPlatformKey(platform);
+  if (!pendingQuotaEvents.has(key)) return null;
+  pendingQuotaEvents.delete(key);
+  quotaEventReportedAt.set(key, Date.now());
+  const event = usageRecorder.recordQuotaEvent(key);
+  const w = event.window;
+  const since = new Date(w.since);
+  const hh = String(since.getHours()).padStart(2, '0');
+  const mm = String(since.getMinutes()).padStart(2, '0');
+  const fmt = (n) => String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  console.log(
+    `\x1b[33m[Usage] ${key} quota reached after ${fmt(w.requests)} requests (${fmt(w.failed)} failed), ~${fmt(w.sent_tokens)} tokens sent, ~${fmt(w.output_tokens)} out since ${hh}:${mm} (est.)\x1b[0m`
+  );
+  return event;
+}
+
+function isQuotaError(err) {
+  return Boolean(err && (err.type === 'quota_exceeded' || err.errorType === 'quota_exceeded'));
+}
+
+function isTabBusyError(err) {
+  return Boolean(err && (err.type === 'tab_busy' || err.errorType === 'tab_busy'));
+}
+
 function logActivity(type, data = {}) {
   const entry = { type, at: Date.now(), ...data };
   for (const key of ['prompt', 'response', 'message']) {
@@ -844,6 +1046,8 @@ async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
   const selection = await waitForResolvedTab({ modelId: options.modelId, platformHint: options.platform }, TAB_WAIT_MS);
   if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
   const platform = selection.platform || options.platform;
+  // Same quota cooldown as completeChat: never type into a quota-blocked tab.
+  throwIfQuotaBlocked(platform);
   // Raw prompts type into whatever chat the tab has open, so they get a
   // tab of their own like any other request; prefer one holding no
   // conversation the bridge may continue.
@@ -852,6 +1056,11 @@ async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
     const text = await sendPromptToChrome(promptText, files, { ...options, platform, tab: lease.tab, strictTab: true });
     lease.tab.currentThreadId = null;
     return text;
+  } catch (err) {
+    // Raw prompts have no failed usage line, but a quota failure still
+    // closes/logs the platform's quota window here.
+    if (isQuotaError(err)) flushPendingQuotaEvent(platform);
+    throw err;
   } finally {
     lease.release();
   }
@@ -1216,6 +1425,9 @@ async function completeChat(payload, options = {}) {
   const selection = await waitForResolvedTab({ modelId, platformHint: options.platform }, TAB_WAIT_MS);
   if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
   const platform = selection.platform;
+  // Quota cooldown: fail fast with 429 before planning, leasing a tab or
+  // typing anything into the page (the daily quota cannot succeed yet).
+  throwIfQuotaBlocked(platform);
   const toolStyle = toolStyleForPlatform(platform, options.toolStyle !== undefined ? options.toolStyle : options.style);
   const store = threadStoreFor(platform);
   // Enterprise variant named by the model id (or an explicit desiredModel):
@@ -1232,6 +1444,14 @@ async function completeChat(payload, options = {}) {
   // into it at the same time. Both are released at the end.
   let lease = null;
   let releaseThread = null;
+  // Failure logging (see the catch below): every prompt actually handed to
+  // the tab — the main prompt once an attempt gets past a tab_busy refusal,
+  // plus each fix prompt sent — and the plan/platform/model known by then.
+  // Declared out here so the catch can read them.
+  const typedPrompts = [];
+  let logPlanMode = null;
+  let logPlatform = platform;
+  let logServedModel = null;
   try {
     const messages = Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : [];
     const toolChoice = payload.tool_choice;
@@ -1348,33 +1568,73 @@ async function completeChat(payload, options = {}) {
     }
     const fixPrompts = [];
     const replies = [];
-    const sendMain = () =>
-      dispatchPrompt(promptText, files, {
-        thread,
-        tab: lease.tab,
-        strictTab: true,
-        platform,
-        toolStyle,
-        modelId,
-        desiredModel,
-        suppressModelLog: true
-      });
+    logPlanMode = plan.mode;
+    // A tab_busy refusal happens before anything is typed, so only an
+    // attempt that succeeds or fails any other way counts as sent (for the
+    // failed-request usage line in the catch below).
+    const sendMain = async () => {
+      try {
+        const r = await dispatchPrompt(promptText, files, {
+          thread,
+          tab: lease.tab,
+          strictTab: true,
+          platform,
+          toolStyle,
+          modelId,
+          desiredModel,
+          suppressModelLog: true
+        });
+        typedPrompts.push(promptText);
+        return r;
+      } catch (err) {
+        if (!isTabBusyError(err)) typedPrompts.push(promptText);
+        throw err;
+      }
+    };
     let result;
-    try {
-      result = await sendMain();
-    } catch (err) {
-      // The tab refused before typing anything (busy, e.g. someone is using
-      // it by hand): try once more on another tab, unless only this tab
-      // holds the conversation.
-      if (err.type !== 'tab_busy' || thread.mode === 'current') throw err;
-      const busyTab = lease.tab;
-      console.log(`\x1b[33m[Bridge] ${platform} tab was busy; retrying on another tab\x1b[0m`);
-      lease.release();
-      lease = null;
-      lease = await acquireTab(platform, { exclude: new Set([busyTab]), label: 'retry' });
-      result = await sendMain();
-    }
+    // The tab refused before typing anything (tab_busy: still generating,
+    // e.g. a prompt from before a restart). That is not a failed request
+    // while time remains: cool the tab down, release it, and wait for a tab
+    // to free up — the same tab only in 'current' mode, where the
+    // conversation lives in whatever chat is open; any tab in 'continue'
+    // (the prompt carries the conversation URL) and 'new' modes.
+    let busyTab = null;
+    result = await sendWithBusyWait({
+      send: sendMain,
+      waitMs: BUSY_WAIT_MS,
+      markBusy: () => {
+        busyTab = lease.tab;
+        busyTab.busyUntil = Date.now() + 5000;
+      },
+      release: () => {
+        if (lease) {
+          lease.release();
+          lease = null;
+        }
+      },
+      acquire: async (_err, remainingMs) => {
+        const missingMs = Math.max(0, remainingMs);
+        lease = await acquireTab(
+          platform,
+          thread.mode === 'current'
+            ? { only: (t) => t === busyTab, label: 'busy-wait', missingMs }
+            : { label: 'busy-wait', missingMs }
+        );
+        return lease;
+      },
+      log: (info) => {
+        if (info.phase === 'waiting') {
+          console.log(
+            `\x1b[33m[Bridge] ${platform} tab busy; waiting for a free tab (up to ${Math.round(BUSY_WAIT_MS / 1000)}s)\x1b[0m`
+          );
+        } else if (info.phase === 'recovered') {
+          console.log(`\x1b[32m[Bridge] ${platform} tab free after ${Math.round(info.elapsedMs / 1000)}s\x1b[0m`);
+        }
+      }
+    });
     replies.push(result.text || '');
+    logPlatform = result.platform || platform;
+    logServedModel = result.model || null;
     throwIfPolicyRefusal(result.text, platform);
     let parsed = parseToolCalls(result.text, parseTools);
     let retries = 0;
@@ -1384,16 +1644,24 @@ async function completeChat(payload, options = {}) {
       logActivity('system', { message: `Asked the webchat to fix its tool call: ${parsed.problems.join(' ')}` });
       const fixPrompt = promptBuilder.buildCorrection(parsed.problems, parseTools, { platform, toolStyle, style: toolStyle });
       fixPrompts.push(fixPrompt);
-      result = await dispatchPrompt(fixPrompt, [], {
-        thread: { mode: 'current' },
-        tab: lease.tab,
-        strictTab: true,
-        platform,
-        toolStyle,
-        modelId,
-        desiredModel,
-        suppressModelLog: true
-      });
+      try {
+        result = await dispatchPrompt(fixPrompt, [], {
+          thread: { mode: 'current' },
+          tab: lease.tab,
+          strictTab: true,
+          platform,
+          toolStyle,
+          modelId,
+          desiredModel,
+          suppressModelLog: true
+        });
+        typedPrompts.push(fixPrompt);
+      } catch (err) {
+        if (!isTabBusyError(err)) typedPrompts.push(fixPrompt);
+        throw err;
+      }
+      logPlatform = result.platform || platform;
+      logServedModel = result.model || null;
       replies.push(result.text || '');
       throwIfPolicyRefusal(result.text, platform);
       parsed = parseToolCalls(result.text, parseTools);
@@ -1414,6 +1682,9 @@ async function completeChat(payload, options = {}) {
         desiredModel,
         reply: { ids: toolCalls.map((c) => c.id), text: parsed.content }
       });
+      // Keep the on-disk threads in step so a restart continues this
+      // conversation with a delta instead of a full-transcript resend.
+      persistThreadStores();
     }
 
     lease.tab.currentThreadId = recordedThread ? recordedThread.id : null;
@@ -1458,6 +1729,40 @@ async function completeChat(payload, options = {}) {
       tokenUsage,
       usage: usageLib.toOpenAIUsage(tokenUsage)
     };
+  } catch (err) {
+    // The request failed after a prompt was handed to the tab: log it as a
+    // failed usage line whose sent_tokens estimate every prompt actually
+    // typed for this request (main + sent fix prompts; tab_busy refusals
+    // typed nothing). Failures before typing (planning, leasing, quota
+    // cooldown refusals above) log nothing. The error propagates unchanged.
+    if (typedPrompts.length) {
+      const servedModel =
+        logServedModel || (lease && lease.tab && lease.tab.model) || (getTabForPlatform(logPlatform) || {}).model || null;
+      usageRecorder.record({
+        source: options.source || 'unknown',
+        platform: logPlatform,
+        model: (typeof modelId === 'string' && modelId) || servedModel || null,
+        served_model: servedModel,
+        thread: logPlanMode || 'current',
+        ok: false,
+        error: (err && (err.type || err.errorType)) || (err && err.status ? String(err.status) : 'error'),
+        fixes: Math.max(0, typedPrompts.length - 1),
+        usage: {
+          input_tokens: 0,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+          output_tokens: 0,
+          transcript_tokens: 0,
+          sent_tokens: typedPrompts.reduce((n, t) => n + usageLib.estimateTokens(t), 0),
+          fix_tokens: 0,
+          estimated: true
+        }
+      });
+    }
+    // A quota failure closes the platform's quota window in the usage log;
+    // flush after the failed line above so the window includes it.
+    if (isQuotaError(err)) flushPendingQuotaEvent(platform);
+    throw err;
   } finally {
     if (lease) lease.release();
     if (releaseThread) releaseThread();
@@ -1569,11 +1874,22 @@ function readRequestBody(req) {
   });
 }
 
-function sendJsonError(res, status, message, type) {
+function sendJsonError(res, status, message, type, opts = {}) {
   const errorType = type || (status === 503 ? 'bridge_unavailable' : 'bridge_error');
   const error = { message, type: errorType };
   if (type === 'content_policy') error.code = 'content_policy';
-  res.writeHead(status, { 'Content-Type': 'application/json' });
+  // Quota errors surface as OpenAI rate limits: HTTP 429 with
+  // type rate_limit_exceeded and code quota_exceeded.
+  if (status === 429 || type === 'quota_exceeded' || type === 'rate_limit_exceeded') {
+    error.type = 'rate_limit_exceeded';
+    error.code = 'quota_exceeded';
+  }
+  const headers = { 'Content-Type': 'application/json' };
+  const retryAfterSec = opts && opts.retryAfterSec;
+  if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    headers['Retry-After'] = String(Math.max(1, Math.ceil(retryAfterSec)));
+  }
+  res.writeHead(status, headers);
   res.end(JSON.stringify({ error }));
 }
 
@@ -1598,6 +1914,16 @@ async function handleChatCompletions(req, res) {
   const selection = await waitForResolvedTab({ modelId: payload.model }, TAB_WAIT_MS);
   if (!selection.tab) {
     sendJsonError(res, 503, selection.explicit ? routing.missingTabMessage(selection.platform) : notConnectedError().message);
+    return;
+  }
+  // Quota cooldown, checked before any streaming headers so even a
+  // streaming request gets a real HTTP 429 (like the 503 above) instead
+  // of a 200 SSE stream carrying the error.
+  try {
+    throwIfQuotaBlocked(selection.platform);
+  } catch (err) {
+    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+    sendJsonError(res, err.status || 429, err.message, err.type, err);
     return;
   }
 
@@ -1633,13 +1959,20 @@ async function handleChatCompletions(req, res) {
       if (keepAlive) clearInterval(keepAlive);
       logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
       if (stream) {
-        const errType = err.type || 'bridge_error';
-        const errCode = errType === 'content_policy' ? 'content_policy' : err.status || 502;
+        // Same mid-stream error envelope as every other BridgeError;
+        // quota errors just carry the rate-limit type/code like the
+        // non-streaming shape above.
+        let errType = err.type || 'bridge_error';
+        let errCode = errType === 'content_policy' ? 'content_policy' : err.status || 502;
+        if (errType === 'quota_exceeded' || err.status === 429) {
+          errType = 'rate_limit_exceeded';
+          errCode = 'quota_exceeded';
+        }
         res.write(`data: ${JSON.stringify({ error: { message: err.message, type: errType, code: errCode } })}\n\n`);
         res.write('data: [DONE]\n\n');
         res.end();
       } else {
-        sendJsonError(res, err.status || 500, err.message, err.type);
+        sendJsonError(res, err.status || 500, err.message, err.type, err);
       }
       return;
     }
@@ -1748,14 +2081,19 @@ function wantsAnthropicModels(req) {
   return !!(req.headers && 'anthropic-version' in req.headers);
 }
 
-function sendAnthropicError(res, status, type, message) {
-  res.writeHead(status, { 'Content-Type': 'application/json' });
+function sendAnthropicError(res, status, type, message, retryAfterSec) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    headers['Retry-After'] = String(Math.max(1, Math.ceil(retryAfterSec)));
+  }
+  res.writeHead(status, headers);
   res.end(JSON.stringify(anthropicApi.anthropicError(type, message)));
 }
 
-/** Anthropic error mapping: content_policy passes through; 400 invalid, 503 overloaded, everything else (incl. timeouts) api_error/500. */
+/** Anthropic error mapping: content_policy passes through; 400 invalid, 429 rate_limit_error, 503 overloaded, everything else (incl. timeouts) api_error/500. */
 function anthropicErrorFor(err) {
   if (err && err.type === 'content_policy') return { status: err.status || 400, type: 'content_policy' };
+  if (err && (err.type === 'quota_exceeded' || err.status === 429)) return { status: 429, type: 'rate_limit_error' };
   const status = err && err.status;
   if (status === 400) return { status: 400, type: 'invalid_request_error' };
   if (status === 503) return { status: 503, type: 'overloaded_error' };
@@ -1818,6 +2156,14 @@ async function handleAnthropicMessages(req, res) {
     );
     return;
   }
+  // Quota cooldown, before any streaming headers (see handleChatCompletions).
+  try {
+    throwIfQuotaBlocked(selection.platform);
+  } catch (err) {
+    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+    sendAnthropicError(res, err.status || 429, 'rate_limit_error', err.message, err.retryAfterSec);
+    return;
+  }
 
   console.log(
     `\n\x1b[36m[Anthropic Proxy] '${requestedModel}' -> ${selection.platform} tab (served by ${selection.platform} tab${
@@ -1874,7 +2220,7 @@ async function handleAnthropicMessages(req, res) {
         } catch {}
         res.end();
       } else {
-        sendAnthropicError(res, mapped.status, mapped.type, err.message);
+        sendAnthropicError(res, mapped.status, mapped.type, err.message, err.retryAfterSec);
       }
       return;
     }
@@ -1983,6 +2329,7 @@ function start() {
         focused: defaultTab ? defaultTab.focused : false,
         inFlight: defaultInFlight,
         extensionLog: extensionLog.slice(-12),
+        quota: quotaStatus(),
         queueDepth: totalQueueDepth(),
         stagedFiles: Array.from(stagedFiles.entries()).map(([id, f]) => ({ id, name: f.name, size: f.size })),
         port: WS_PORT,

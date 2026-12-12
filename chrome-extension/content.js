@@ -233,8 +233,29 @@
       answerSkippedReasons: Array.isArray(detail.answerSkippedReasons)
         ? detail.answerSkippedReasons.filter((v) => typeof v === 'string' && v).map((v) => String(v))
         : [],
-      banned: Boolean(detail.banned)
+      banned: Boolean(detail.banned),
+      // Enterprise daily quota: the usage-limit card's localized
+      // title/body, accepted only as an object with both string fields.
+      usageLimit:
+        detail.usageLimit &&
+        typeof detail.usageLimit === 'object' &&
+        typeof detail.usageLimit.title === 'string' &&
+        typeof detail.usageLimit.body === 'string'
+          ? { title: detail.usageLimit.title, body: detail.usageLimit.body }
+          : null
     };
+  }
+
+  // Enterprise daily-quota message from the usage-limit card's
+  // title/body; a default English message when the card carried no
+  // readable text, so the bridge still sees a quota-shaped error.
+  function enterpriseUsageLimitMessage(usageLimit) {
+    const title = usageLimit && typeof usageLimit.title === 'string' ? usageLimit.title.trim() : '';
+    const body = usageLimit && typeof usageLimit.body === 'string' ? usageLimit.body.trim() : '';
+    if (title && body) return `${title}: ${body}`;
+    if (body) return body;
+    if (title) return title;
+    return 'Gemini Enterprise daily quota reached: the daily usage limit has been reached.';
   }
 
   function enterprisePolicyBlockMessage(reasons) {
@@ -1498,6 +1519,54 @@
         } catch {}
         if (!banned) return null;
         return { banned: true, reasons, element };
+      },
+      // Enterprise daily quota on the latest summary: the main-world
+      // usageLimit payload, and (DOM path too) a ucs-usage-limit-card
+      // inside the latest summary, outside any question block. Like
+      // getBannedAnswer(), the caller gates this on the answer being
+      // NEW, so a card left over from an earlier turn is ignored.
+      getUsageLimit() {
+        const main = freshEnterpriseMainCache();
+        let usageLimit =
+          main &&
+          main.usageLimit &&
+          typeof main.usageLimit === 'object' &&
+          typeof main.usageLimit.title === 'string' &&
+          typeof main.usageLimit.body === 'string'
+            ? { title: main.usageLimit.title, body: main.usageLimit.body }
+            : null;
+        let element = null;
+        try {
+          const responses = this.getResponseNodes();
+          const last = responses.length ? responses[responses.length - 1] : null;
+          if (last) {
+            const scope = last.shadowRoot || last;
+            const cards = queryAllDeep('ucs-usage-limit-card', scope).filter((el) => !isInQuestionBlock(el));
+            if (cards.length) {
+              const card = cards[0];
+              element = card;
+              let title = '';
+              let body = '';
+              try {
+                const root = card.shadowRoot;
+                if (root && typeof root.querySelector === 'function') {
+                  const titleEl = root.querySelector('.title');
+                  const bodyEl = root.querySelector('.body');
+                  title = titleEl ? String(titleEl.textContent || '').trim() : '';
+                  body = bodyEl ? String(bodyEl.textContent || '').trim() : '';
+                }
+              } catch {}
+              if (!title && !body) {
+                try {
+                  body = String(card.textContent || '').trim();
+                } catch {}
+              }
+              usageLimit = { title, body };
+            }
+          }
+        } catch {}
+        if (!usageLimit) return null;
+        return { title: usageLimit.title, body: usageLimit.body, element };
       },
       getLatestResponseText() {
         const main = freshEnterpriseMainCache();
@@ -2896,6 +2965,50 @@
               code: 'content_policy',
               reasons: policyReasons,
               answerSkippedReasons: policyReasons,
+              source
+            });
+            return;
+          }
+        }
+
+        // Enterprise daily quota: a NEW summary carrying a
+        // ucs-usage-limit-card fails with state=FAILED, so this must
+        // finish before the generic mainFailed branch below turns it
+        // into a plain "reported an error" failure the harness then
+        // retries. Gated on isNew like the policy branch above: a card
+        // left on the page from an earlier turn is not this reply.
+        if (isNew && platform === 'Gemini Enterprise') {
+          let usageLimit = null;
+          if (
+            mainFresh &&
+            typeof mainFresh === 'object' &&
+            mainFresh.usageLimit &&
+            typeof mainFresh.usageLimit === 'object' &&
+            typeof mainFresh.usageLimit.title === 'string' &&
+            typeof mainFresh.usageLimit.body === 'string'
+          ) {
+            usageLimit = { title: mainFresh.usageLimit.title, body: mainFresh.usageLimit.body };
+          }
+          if (!usageLimit) {
+            try {
+              const info =
+                typeof currentAdapter.getUsageLimit === 'function' ? currentAdapter.getUsageLimit() : null;
+              if (
+                info &&
+                typeof info === 'object' &&
+                typeof info.title === 'string' &&
+                typeof info.body === 'string'
+              ) {
+                usageLimit = { title: info.title, body: info.body };
+              }
+            } catch {}
+          }
+          if (usageLimit) {
+            finish({
+              ok: false,
+              error: enterpriseUsageLimitMessage(usageLimit),
+              errorType: 'quota_exceeded',
+              code: 'quota_exceeded',
               source
             });
             return;

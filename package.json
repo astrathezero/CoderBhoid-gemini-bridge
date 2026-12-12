@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node cli.js",
     "test": "node cli.js --test && node --test test/",
+    "usage": "node scripts/usage-report.js",
     "icons": "node scripts/make-pwa-icons.js",
     "relay": "node scripts/relay.js",
     "headless": "./launch-headless.sh",

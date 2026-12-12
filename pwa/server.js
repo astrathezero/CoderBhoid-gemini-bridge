@@ -86,6 +86,7 @@ function snapshot() {
     threads: state.threads || [],
     inFlight: state.inFlight || null,
     extensionLog: state.extensionLog || [],
+    quota: state.quota || {},
     uptimeMs: Date.now() - STARTED_AT,
     activitySeq: state.activitySeq || 0,
     serverTime: Date.now()

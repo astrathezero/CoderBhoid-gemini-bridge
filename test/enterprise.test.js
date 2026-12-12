@@ -658,7 +658,8 @@ function createContentHarness({
     const summaryHost = new Element('ucs-summary');
     summaryHost.currentTurnId = 'turn-main-1';
     const isMulti = mainWorldScenario === 'multi-segment';
-    const isError = mainWorldScenario === 'error';
+    const isQuota = mainWorldScenario === 'quota';
+    const isError = mainWorldScenario === 'error' || isQuota;
     const isMarkdownFallback = mainWorldScenario === 'markdown-fallback';
     const isMarkers = mainWorldScenario === 'markers';
     const isBanned = mainWorldScenario === 'banned';
@@ -743,6 +744,18 @@ function createContentHarness({
       banned.textContent =
         'warning Violation Gemini Enterprise cannot reply as the input prompt is a security policy violation';
       sShadow.appendChild(banned);
+    }
+
+    if (isQuota) {
+      const card = new Element('ucs-usage-limit-card', { class: 'user-quota-card' });
+      const cardShadow = card.attachShadow();
+      const titleEl = new Element('div', { class: 'title' });
+      titleEl.textContent = 'ถึงขีดจำกัดโควต้าของผู้ใช้แล้ว';
+      cardShadow.appendChild(titleEl);
+      const bodyEl = new Element('div', { class: 'body' });
+      bodyEl.textContent = 'คุณใช้งานฟีเจอร์นี้ถึงขีดจำกัดการใช้งานต่อวันแล้ว';
+      cardShadow.appendChild(bodyEl);
+      sShadow.appendChild(card);
     }
 
     const streamer = buildResponsePart({ paragraph: domParagraph, codeText: domCode });
@@ -2188,6 +2201,162 @@ test('content.js (DOM fallback) finishes fast with content_policy when a ucs-ban
     assert.match(error.message, /credentials or personal data/);
     assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
     assert.ok(elapsed < 8000, `DOM policy block should finish promptly, took ${elapsed}ms`);
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=dom/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('enterprise-main.js reports usageLimit title/body for a quota-blocked summary', () => {
+  const { doc, body, Element } = createEnterpriseDomHarness();
+  const listeners = {};
+  const events = [];
+  function FakeCustomEvent(type, init = {}) {
+    this.type = type;
+    this.detail = init ? init.detail : undefined;
+  }
+  const locationObj = new URL('https://vertexaisearch.cloud.google/us/home/cid/enterprise-123');
+  const win = {
+    location: locationObj,
+    addEventListener: (type, fn) => {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      if (!listeners[type]) return;
+      listeners[type] = listeners[type].filter((f) => f !== fn);
+    },
+    dispatchEvent: (event) => {
+      events.push(event);
+      for (const fn of [...(listeners[event.type] || [])]) fn(event);
+      return true;
+    }
+  };
+  const ctx = {
+    window: win,
+    document: doc,
+    location: locationObj,
+    CustomEvent: FakeCustomEvent,
+    Event: FakeCustomEvent,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Date,
+    Math,
+    JSON,
+    URL,
+    Array,
+    Set,
+    Map,
+    Promise,
+    Object,
+    String,
+    Boolean,
+    Number,
+    Error
+  };
+  ctx.globalThis = ctx;
+
+  const app = new Element('ucs-app');
+  const appShadow = app.attachShadow();
+  body.appendChild(app);
+
+  const host = new Element('ucs-summary');
+  host.currentTurnId = 'turn-quota';
+  host.answer = { state: 'FAILED', isPartial: false, hasError: true, segments: [], requestId: 'turn-quota' };
+  const hostShadow = host.attachShadow();
+  const card = new Element('ucs-usage-limit-card', { class: 'user-quota-card' });
+  const cardShadow = card.attachShadow();
+  const titleEl = new Element('div', { class: 'title' });
+  titleEl.textContent = 'ถึงขีดจำกัดโควต้าของผู้ใช้แล้ว';
+  cardShadow.appendChild(titleEl);
+  const bodyEl = new Element('div', { class: 'body' });
+  bodyEl.textContent = 'คุณใช้งานฟีเจอร์นี้ถึงขีดจำกัดการใช้งานต่อวันแล้ว';
+  cardShadow.appendChild(bodyEl);
+  hostShadow.appendChild(card);
+  appShadow.appendChild(host);
+
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(EXT_DIR, 'enterprise-main.js'), 'utf8'), ctx);
+
+  const ready = events.find((e) => e.type === 'gemini-bridge:enterprise-main:ready');
+  assert.ok(ready, 'main script announces itself on load');
+  const channelId = ready.detail.channelId;
+
+  win.dispatchEvent(
+    new FakeCustomEvent('gemini-bridge:enterprise-main:getLatestAnswer', {
+      detail: { channelId, requestId: 'quota-1', action: 'getLatestAnswer' }
+    })
+  );
+  const responses = events.filter((e) => e.type === 'gemini-bridge:enterprise-main:latestAnswer');
+  assert.equal(responses.length, 1);
+  const detail = responses[0].detail;
+  assert.equal(detail.found, true);
+  assert.equal(detail.usageLimit.title, 'ถึงขีดจำกัดโควต้าของผู้ใช้แล้ว');
+  assert.equal(detail.usageLimit.body, 'คุณใช้งานฟีเจอร์นี้ถึงขีดจำกัดการใช้งานต่อวันแล้ว');
+  assert.equal(detail.state, 'FAILED');
+  assert.equal(detail.hasError, true);
+});
+
+test('content.js (main world) finishes fast with quota_exceeded when the new answer is quota-blocked', async () => {
+  const h = createContentHarness({
+    withMainWorld: true,
+    mainWorldScenario: 'quota',
+    withFooter: false,
+    mainWorldTransitionMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-quota', text: 'Say something', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawError = await waitFor(() => h.sentOverWs.some((m) => m.type === 'ERROR' && m.id === 'p-quota'), 10000);
+    assert.ok(sawError, 'ERROR frame should arrive instead of the generic FAILED error');
+    await promptPromise;
+    const elapsed = Date.now() - start;
+
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR' && m.id === 'p-quota');
+    assert.equal(error.errorType, 'quota_exceeded');
+    assert.equal(error.code, 'quota_exceeded');
+    assert.match(error.message, /ถึงขีดจำกัดโควต้าของผู้ใช้แล้ว: คุณใช้งานฟีเจอร์นี้ถึงขีดจำกัดการใช้งานต่อวันแล้ว/);
+    assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
+    assert.ok(elapsed < 8000, `quota block should finish promptly, took ${elapsed}ms`);
+    const logs = sourceLogs(h);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0].log, /reply source=answer-data/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js (DOM fallback) finishes fast with quota_exceeded when a ucs-usage-limit-card appears, no main world', async () => {
+  const h = createContentHarness({
+    withMainWorld: false,
+    mainWorldScenario: 'quota',
+    withFooter: false,
+    mainWorldTransitionMs: 1200
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    const promptPromise = h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-quota-dom', text: 'Say something', safeMode: false, thread: { mode: 'new' } })
+    });
+    const sawError = await waitFor(() => h.sentOverWs.some((m) => m.type === 'ERROR' && m.id === 'p-quota-dom'), 10000);
+    assert.ok(sawError, 'ERROR frame should arrive via the DOM usage-limit path');
+    await promptPromise;
+    const elapsed = Date.now() - start;
+
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR' && m.id === 'p-quota-dom');
+    assert.equal(error.errorType, 'quota_exceeded');
+    assert.equal(error.code, 'quota_exceeded');
+    assert.match(error.message, /ถึงขีดจำกัดโควต้าของผู้ใช้แล้ว: คุณใช้งานฟีเจอร์นี้ถึงขีดจำกัดการใช้งานต่อวันแล้ว/);
+    assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
+    assert.ok(elapsed < 8000, `DOM quota block should finish promptly, took ${elapsed}ms`);
     const logs = sourceLogs(h);
     assert.equal(logs.length, 1);
     assert.match(logs[0].log, /reply source=dom/);
