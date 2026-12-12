@@ -73,7 +73,7 @@ async function startBridge(extraEnv = {}) {
   const env = {
     ...process.env,
     BRIDGE_THREADS_FILE: 'off',
-    BRIDGE_USAGE_LOG: 'off',
+    BRIDGE_USAGE_LOG: 'off', BRIDGE_BLOCKED_DIR: 'off',
     BRIDGE_TAB_WAIT_MS: '800',
     ...extraEnv
   };

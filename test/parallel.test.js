@@ -156,7 +156,7 @@ async function withBridge(fn, env = {}) {
     const proc = spawn(process.execPath, [path.join(ROOT, 'cli.js'), '-p', String(port), '--fast'], {
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, BRIDGE_USAGE_LOG: 'off', BRIDGE_THREADS_FILE: 'off', BRIDGE_TOOL_STYLE: '', ...env }
+      env: { ...process.env, BRIDGE_USAGE_LOG: 'off', BRIDGE_BLOCKED_DIR: 'off', BRIDGE_THREADS_FILE: 'off', BRIDGE_TOOL_STYLE: '', ...env }
     });
     let log = '';
     proc.stdout.on('data', (d) => (log += d));

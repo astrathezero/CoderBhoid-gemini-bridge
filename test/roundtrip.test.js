@@ -108,7 +108,7 @@ async function withBridge(fn, options = {}) {
   // (EADDRINUSE): retry startup on a fresh port instead of sleeping.
   for (let attempt = 0; attempt < 5; attempt++) {
     const port = await freePort();
-    const bridgeEnv = { ...process.env, BRIDGE_THREADS_FILE: 'off', BRIDGE_USAGE_LOG: 'off', BRIDGE_TOOL_RETRIES: '1', ...(options.env || {}) };
+    const bridgeEnv = { ...process.env, BRIDGE_THREADS_FILE: 'off', BRIDGE_USAGE_LOG: 'off', BRIDGE_BLOCKED_DIR: 'off', BRIDGE_TOOL_RETRIES: '1', ...(options.env || {}) };
     if (!options.env || !('BRIDGE_TOOL_STYLE' in options.env)) delete bridgeEnv.BRIDGE_TOOL_STYLE;
     const proc = spawn(process.execPath, [path.join(ROOT, 'cli.js'), '-p', String(port), '--fast'], {
       cwd: ROOT,

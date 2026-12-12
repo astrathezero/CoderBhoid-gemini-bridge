@@ -596,6 +596,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_POLICY_BLOCK` | `reply` | Gemini Enterprise policy blocks: `reply` reports them to the agent as a normal `content_filter`/`refusal` reply, `error` fails with HTTP 400 `content_policy` |
 | `BRIDGE_MAX_PARALLEL` | `0` (one per tab) | Most prompts in flight per platform at once (`1` = one at a time) |
 | `BRIDGE_USAGE_LOG` | `.bridge/usage.jsonl` | Per-request token usage log, one JSON line each (`0` disables) |
+| `BRIDGE_BLOCKED_DIR` | `.bridge/blocked` | One text file per prompt a policy blocked, as sent (redacted and PII-masked), newest 200 kept (`0` disables) |
 | `BRIDGE_THREADS_FILE` | `.bridge/threads.json` | Saved conversation threads restored after a restart, so continuations send only the delta (`0` disables) |
 | `BRIDGE_BUSY_WAIT_MS` | `180000` | How long a request waits for a busy tab (`tab_busy`) to free up before failing (`0` fails fast) |
 | `BRIDGE_QUOTA_COOLDOWN_MS` | `1800000` | After a Gemini Enterprise daily-quota error (HTTP 429 `quota_exceeded`), refuse new requests for this many ms without typing into the page (`0` = off) |

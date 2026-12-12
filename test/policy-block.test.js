@@ -108,7 +108,7 @@ function freePort() {
 }
 
 async function startBridge(extraEnv = {}) {
-  const env = { ...process.env, BRIDGE_THREADS_FILE: 'off', BRIDGE_USAGE_LOG: 'off', BRIDGE_TAB_WAIT_MS: '800', ...extraEnv };
+  const env = { ...process.env, BRIDGE_THREADS_FILE: 'off', BRIDGE_USAGE_LOG: 'off', BRIDGE_BLOCKED_DIR: 'off', BRIDGE_TAB_WAIT_MS: '800', ...extraEnv };
   delete env.BRIDGE_DEFAULT_PLATFORM;
   delete env.BRIDGE_REDACT_SECRETS;
   delete env.BRIDGE_POLICY_BLOCK;
@@ -422,4 +422,51 @@ test('default reply mode: refusal text and extension ERROR become content_filter
   assertAnthropicNotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
 
   assertAnthropicStreamNotice(await anthropicStream(base), { reason: 'CUSTOMER_POLICY_VIOLATION' });
+});
+
+test('a policy block saves the prompt as sent (masked) to BRIDGE_BLOCKED_DIR', { timeout: 60000 }, async (t) => {
+  const fs = require('fs');
+  const os = require('os');
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-blocked-it-')), 'blocked');
+  const bridge = await startBridge({ BRIDGE_BLOCKED_DIR: dir });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectTab(port, {
+    platform: 'Gemini Enterprise',
+    model: 'Gemini Enterprise (Auto)',
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s10'
+  });
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'enterprise tab connected');
+
+  // A normal reply saves nothing.
+  let r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [{ role: 'user', content: 'hello' }]
+  });
+  assert.equal(r.status, 200);
+  assert.equal(fs.existsSync(dir), false);
+
+  tab.setErrorReply({
+    message: 'Gemini Enterprise blocked the prompt (CUSTOMER_POLICY_VIOLATION).',
+    errorType: 'content_policy',
+    code: 'content_policy',
+    answerSkippedReasons: ['CUSTOMER_POLICY_VIOLATION'],
+    reasons: ['CUSTOMER_POLICY_VIOLATION']
+  });
+  r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [{ role: 'user', content: 'customer tax id 1100500123456, card 4111111111111111' }]
+  });
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+
+  await waitFor(base, async () => fs.existsSync(dir) && fs.readdirSync(dir).length === 1, 'blocked prompt file');
+  const body = fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8');
+  assert.match(body, /^platform: Gemini Enterprise$/m);
+  assert.match(body, /^reasons: {2}CUSTOMER_POLICY_VIOLATION$/m);
+  assert.match(body, /customer tax id PII_ID_[0-9a-f]{8}, card PII_CARD_[0-9a-f]{8}/);
+  assert.ok(!body.includes('1100500123456') && !body.includes('4111111111111111'), 'the saved prompt is the masked one');
+  // The prompt the tab received is the one on disk.
+  assert.ok(body.includes(tab.prompts[tab.prompts.length - 1].text || tab.prompts[tab.prompts.length - 1].prompt));
+  await waitFor(base, async () => bridge.output().includes('[Bridge] blocked prompt saved:'), 'saved log line');
 });

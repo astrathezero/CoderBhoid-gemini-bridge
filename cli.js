@@ -23,6 +23,7 @@ const anthropicApi = require('./lib/anthropic');
 const redactModule = require('./lib/redact');
 const pii = require('./lib/pii');
 const usageLib = require('./lib/usage');
+const { BlockedPromptStore, resolveBlockedDir } = require('./lib/blocked');
 const { TabPool, ThreadLocks } = require('./lib/tabpool');
 const redactSecrets = redactModule.redactSecrets;
 const isRedactEnabled = redactModule.isRedactEnabled;
@@ -289,6 +290,9 @@ ENVIRONMENT:
                             reports the block to the agent as a normal
                             content_filter/refusal reply, error fails the
                             request with HTTP 400 content_policy
+  BRIDGE_BLOCKED_DIR        folder keeping each prompt a policy blocked, as
+                            sent (default: .bridge/blocked, newest 200,
+                            0 = off)
   BRIDGE_MAX_PARALLEL       most prompts in flight per platform (default: 0 =
                             one per open tab of that platform)
   BRIDGE_USAGE_LOG          JSONL file for estimated token usage per request
@@ -1033,6 +1037,13 @@ let activitySeq = 0;
 
 // Estimated token usage per request: running totals plus one JSON line per
 // request in BRIDGE_USAGE_LOG (default .bridge/usage.jsonl; 0/off disables).
+// Prompts a webchat refused on policy grounds, one file per block, as sent
+// (redacted and PII-masked), for diagnosing what tripped the filter.
+const blockedPrompts = new BlockedPromptStore({
+  dir: resolveBlockedDir(process.env.BRIDGE_BLOCKED_DIR, path.join(__dirname, '.bridge', 'blocked')),
+  onError: (err) => console.log(`\x1b[33m[Bridge] could not save the blocked prompt: ${err.message}\x1b[0m`)
+});
+
 const usageRecorder = new usageLib.UsageRecorder({
   filePath: usageLib.resolveLogPath(process.env.BRIDGE_USAGE_LOG, path.join(__dirname, '.bridge', 'usage.jsonl')),
   onError: (err) => console.log(`\x1b[33m[Usage] could not write the usage log, keeping totals in memory only: ${err.message}\x1b[0m`)
@@ -1575,6 +1586,7 @@ async function completeChat(payload, options = {}) {
   let logPlatform = platform;
   let logServedModel = null;
   let logBreakdownTokens = null;
+  let logThread = null;
   try {
     const messages = Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : [];
     const toolChoice = payload.tool_choice;
@@ -1720,6 +1732,11 @@ async function completeChat(payload, options = {}) {
     const fixPrompts = [];
     const replies = [];
     logPlanMode = plan.mode;
+    logThread = {
+      mode: plan.mode,
+      id: plan.mode === 'continue' && plan.thread ? plan.thread.id : null,
+      url: thread.url || null
+    };
     // A tab_busy refusal happens before anything is typed, so only an
     // attempt that succeeds or fails any other way counts as sent (for the
     // failed-request usage line in the catch below).
@@ -1913,6 +1930,18 @@ async function completeChat(payload, options = {}) {
           estimated: true
         }
       });
+    }
+    if (typedPrompts.length && err && (err.type === 'content_policy' || err.errorType === 'content_policy')) {
+      const file = blockedPrompts.save({
+        source: options.source || 'unknown',
+        platform: logPlatform,
+        model: (typeof modelId === 'string' && modelId) || null,
+        servedModel: logServedModel || (lease && lease.tab && lease.tab.model) || null,
+        thread: logThread || { mode: logPlanMode || 'current' },
+        reasons: Array.isArray(err.answerSkippedReasons) ? err.answerSkippedReasons : Array.isArray(err.reasons) ? err.reasons : [],
+        prompts: typedPrompts
+      });
+      if (file) console.log(`\x1b[33m[Bridge] blocked prompt saved: ${path.relative(__dirname, file)}\x1b[0m`);
     }
     // A quota failure closes the platform's quota window in the usage log;
     // flush after the failed line above so the window includes it.
