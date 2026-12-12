@@ -630,3 +630,99 @@ test('reply text seen before a block marks it a reply block (retried even when f
   assert.match(body, /===== blocked attempt 1\/2: reply seen before the block \(59 chars\) =====\nRunning the upload: lftp -u deploy,hunter2 ftp\.example\.test\n/);
   assert.match(body, /===== blocked attempt 2\/2: reply seen before the block: none \(blocked before any reply text appeared\) =====/);
 });
+
+/* ---------------- withheld retry: credential-handling lines ---------------- */
+
+const RISKY_MESSAGES = [
+  { role: 'user', content: 'summarize the file you read' },
+  { role: 'tool', tool_call_id: 'call_1', content: "$clientSecret = getenv('X');\n$other = 1;" }
+];
+
+test('an early block whose tool message handles credentials is retried once in a new thread with the lines withheld', { timeout: 60000 }, async (t) => {
+  const { WITHHELD_MARKER } = require('../lib/withhold');
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '10000', BRIDGE_POLICY_WITHHOLD: '1' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s14', [
+    { delayMs: 0, block: true },
+    { text: 'second try passed' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: RISKY_MESSAGES });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.choices[0].message.content, 'second try passed');
+  assert.equal(r.headers.get('x-bridge-policy-block'), null);
+  assert.equal(tab.prompts.length, 2, 'retried once despite the early block');
+  assert.ok(tab.prompts[0].text.includes('clientSecret'), 'first prompt carries the credential-handling line');
+  assert.ok(!tab.prompts[1].text.includes('clientSecret'), 'second prompt has the line withheld');
+  assert.ok(tab.prompts[1].text.includes(WITHHELD_MARKER), 'second prompt carries the withheld marker');
+  assert.equal(tab.prompts[1].thread.mode, 'new', 'retry is sent as a new thread');
+  await waitFor(
+    base,
+    async () => bridge.output().includes('blocked the prompt; retrying once in a new thread with 1 credential-related span(s) withheld'),
+    'withheld retry log line'
+  );
+});
+
+test('BRIDGE_POLICY_WITHHOLD=0 turns the withheld retry off (early block is not retried)', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '10000', BRIDGE_POLICY_WITHHOLD: '0' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s15', [
+    { delayMs: 0, block: true },
+    { text: 'should not be asked' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: RISKY_MESSAGES });
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+  assert.match(r.json.choices[0].message.content, /Do not repeat the same request/);
+  assert.equal(tab.prompts.length, 1);
+});
+
+test('a request with nothing risky behaves as before (late block retried into the same thread)', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '300', BRIDGE_POLICY_WITHHOLD: '1' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s16', [
+    { delayMs: 400, block: true },
+    { text: 'second try passed' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [{ role: 'user', content: 'first question' }]
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.choices[0].message.content, 'second try passed');
+  assert.equal(tab.prompts.length, 2);
+  assert.equal(tab.prompts[1].text, tab.prompts[0].text, 'the retry resends the same prompt');
+  assert.deepEqual(tab.prompts[1].thread, tab.prompts[0].thread, 'the retry stays in the same thread');
+});
+
+test('a withheld retry blocked again reports the withheld retry and happens only once', { timeout: 60000 }, async (t) => {
+  const { WITHHELD_MARKER } = require('../lib/withhold');
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '10000', BRIDGE_POLICY_WITHHOLD: '1' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s17', [
+    { delayMs: 0, block: true },
+    { delayMs: 0, block: true },
+    { text: 'should not be asked' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: RISKY_MESSAGES });
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+  const content = r.json.choices[0].message.content;
+  assert.match(content, /already retried once in a new thread with credential-handling code withheld/);
+  assert.match(content, /still blocked/);
+  assert.match(content, /without re-reading files that handle credentials/);
+  assert.ok(!content.includes('\n'), 'notice is one paragraph');
+  assert.equal(tab.prompts.length, 2, 'only one retry happened');
+  assert.ok(!tab.prompts[1].text.includes('clientSecret'));
+  assert.ok(tab.prompts[1].text.includes(WITHHELD_MARKER));
+  assert.equal(tab.prompts[1].thread.mode, 'new');
+});

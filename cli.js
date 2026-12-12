@@ -21,6 +21,7 @@ const { sendWithBusyWait } = require('./lib/busywait');
 const routing = require('./lib/routing');
 const anthropicApi = require('./lib/anthropic');
 const redactModule = require('./lib/redact');
+const withhold = require('./lib/withhold');
 const pii = require('./lib/pii');
 const usageLib = require('./lib/usage');
 const { BlockedPromptStore, resolveBlockedDir } = require('./lib/blocked');
@@ -1717,7 +1718,7 @@ async function completeChat(payload, options = {}) {
     // (delta when continuing, full otherwise) drives the log line below
     // and the usage-log breakdown field (success and failed lines).
     const sentBreakdown = plan.mode === 'continue' ? deltaBreakdown : fullBreakdown;
-    const fullChars = canSkipFull ? priorChars + promptText.length : fullText.length;
+    let fullChars = canSkipFull ? priorChars + promptText.length : fullText.length;
     logBreakdownTokens = usageLib.breakdownTokens(sentBreakdown);
 
     const redactedSecretsCount =
@@ -1792,6 +1793,51 @@ async function completeChat(payload, options = {}) {
         // started answering: the prompt itself passed.
         const sawReply = typeof err.partialReply === 'string' && err.partialReply.trim().length > 0;
         err.likelyReplyBlock = sawReply || redactModule.isLikelyReplyBlock(err.elapsedMs, policyRetry);
+        // Credential-handling code in the prompt (e.g. a pasted file header
+        // mentioning a client secret) blocks even though redaction leaves
+        // it alone: withhold those lines and resend once in a new thread.
+        if (!policyRetried && withhold.withholdEnabled()) {
+          const w = withhold.withholdMessages(messages);
+          if (w.count > 0) {
+            policyRetried = true;
+            const rebuilt = promptBuilder.buildFullPrompt(w.messages, {
+              tools: offeredTools,
+              toolChoice,
+              toolDoc: TOOL_DOC,
+              collectFile: null,
+              platform,
+              toolStyle,
+              style: toolStyle,
+              onBreakdown: () => {},
+              onRedact: () => {}
+            });
+            thread = { mode: 'new' };
+            plan = asNewThread(plan);
+            if (releaseThread) {
+              releaseThread();
+              releaseThread = null;
+            }
+            promptText = rebuilt;
+            fullChars = rebuilt.length;
+            logPlanMode = 'new';
+            logThread = { mode: 'new', id: null, url: null };
+            console.log(
+              `\x1b[33m[Bridge] ${platform} blocked the prompt; retrying once in a new thread with ${w.count} credential-related span(s) withheld\x1b[0m`
+            );
+            logActivity('system', {
+              message: `${platform} blocked the prompt; retrying once in a new thread with ${w.count} credential-related span(s) withheld`
+            });
+            try {
+              return await sendOnce();
+            } catch (again) {
+              if (again && again.type === 'content_policy') {
+                again.policyRetried = true;
+                again.withheldRetry = true;
+              }
+              throw again;
+            }
+          }
+        }
         if (policyRetried || !policyRetry.enabled || !err.likelyReplyBlock) throw err;
         policyRetried = true;
         console.log(
