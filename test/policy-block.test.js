@@ -803,3 +803,47 @@ test('a withheld retry blocked again reports the withheld retry and happens only
   assert.ok(tab.prompts[1].text.includes(WITHHELD_MARKER));
   assert.equal(tab.prompts[1].thread.mode, 'new');
 });
+
+/* ---------------- saved thread in an Enterprise app no tab can reach ---------------- */
+
+test('a saved thread in another Enterprise app (no tab on it) starts a new thread instead of opening a 403 page', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({});
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const oldApp = 'https://vertexaisearch.cloud.google/us/home/cid/old-app-1/r/session/s20';
+  const tab = await connectScriptedTab(port, oldApp, [{ text: 'first answer' }, { text: 'second answer' }]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const first = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: [{ role: 'user', content: 'first question' }] });
+  assert.equal(first.status, 200, first.text);
+
+  // The user signs in to another account: the tab now shows a different app.
+  tab.ws.send(
+    JSON.stringify({
+      type: 'HELLO',
+      platform: 'Gemini Enterprise',
+      model: 'Gemini Enterprise (Auto)',
+      url: 'https://vertexaisearch.cloud.google/us/home/cid/new-app-2',
+      ready: true,
+      focused: true,
+      capabilities: ['threads', 'prompt-ids'],
+      version: 'test',
+      signedIn: true
+    })
+  );
+  await waitFor(base, async () => (await getStatus(base)).tabs.some((x) => x.url.includes('new-app-2')), 'tab moved to the new app');
+
+  const r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [
+      { role: 'user', content: 'first question' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'user', content: 'second question' }
+    ]
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(tab.prompts.length, 2);
+  assert.equal(tab.prompts[1].thread.mode, 'new', 'does not continue the thread in the old app');
+  assert.ok(tab.prompts[1].text.includes('first question'), 'new thread carries the full transcript');
+  await waitFor(base, async () => bridge.output().includes('which no open tab can reach; starting a new thread'), 'log line');
+});

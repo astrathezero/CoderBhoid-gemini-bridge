@@ -887,6 +887,25 @@ function samePagePath(a, b) {
   return Boolean(a && b && stripUrlQuery(a) === stripUrlQuery(b));
 }
 
+/** The Gemini Enterprise app id (the `/cid/<id>` path segment) of a URL, or null. */
+function enterpriseAppId(url) {
+  const m = typeof url === 'string' ? url.match(/\/cid\/([0-9a-z-]+)/i) : null;
+  return m ? m[1].toLowerCase() : null;
+}
+
+/**
+ * True when a saved conversation lives in a Gemini Enterprise app that no
+ * ready tab is signed in to (another account or a revoked app): opening
+ * its URL only shows a 403 page. False when the URL has no app id or no
+ * ready tab shows one yet, so nothing is dropped on too little evidence.
+ */
+function isThreadInUnreachableApp(threadUrl, tabs) {
+  const appId = enterpriseAppId(threadUrl);
+  if (!appId) return false;
+  const reachable = (tabs || []).filter((t) => t && t.ready !== false).map((t) => enterpriseAppId(t.url)).filter(Boolean);
+  return reachable.length > 0 && !reachable.includes(appId);
+}
+
 const HIDDEN_TAB_WARNING = 'target tab is hidden; keep the Gemini Enterprise tab visible (own window) for full speed';
 
 function isHiddenTab(tab) {
@@ -1733,6 +1752,19 @@ async function completeChat(payload, options = {}) {
           releaseThread();
           releaseThread = null;
         }
+      }
+    }
+    // A conversation saved in an Enterprise app this account can no longer
+    // open (signed in to another app, or access revoked) would only land on
+    // a 403 page: start over in a new thread with the full transcript.
+    if (!lease && plan.mode === 'continue' && plan.thread.url && isThreadInUnreachableApp(plan.thread.url, liveTabsFor(platform))) {
+      console.log(
+        `\x1b[33m[Bridge] ${plan.thread.id} is in Gemini Enterprise app ${enterpriseAppId(plan.thread.url)}, which no open tab can reach; starting a new thread\x1b[0m`
+      );
+      plan = asNewThread(plan);
+      if (releaseThread) {
+        releaseThread();
+        releaseThread = null;
       }
     }
     if (!lease) {
