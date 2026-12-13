@@ -6,10 +6,10 @@
     Extended by <strong>AstraTheZero</strong> (<a href="https://github.com/astrathezero">@astrathezero</a>)
   </p>
   <p>
-    <a href="https://github.com/astrathezero/CoderBhoid-gemini-bridge"><img src="https://img.shields.io/badge/extension-v1.2.0-EC5E27?style=for-the-badge" alt="Extension Version" /></a>
+    <a href="https://github.com/astrathezero/CoderBhoid-gemini-bridge"><img src="https://img.shields.io/badge/extension-v1.2.3-EC5E27?style=for-the-badge" alt="Extension Version" /></a>
     <a href="https://github.com/CoderBhoid/gemini-bridge"><img src="https://img.shields.io/badge/upstream-CoderBhoid%2Fgemini--bridge-7C3AED?style=for-the-badge&logo=github" alt="Upstream" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License" /></a>
-    <img src="https://img.shields.io/badge/tests-324%20passing-brightgreen?style=for-the-badge" alt="Tests" />
+    <img src="https://img.shields.io/badge/tests-329%20passing-brightgreen?style=for-the-badge" alt="Tests" />
   </p>
 </div>
 
@@ -30,13 +30,17 @@ This repository builds on [Bhoid's original Gemini Bridge](https://github.com/Co
 | **Google Gemini Enterprise** | Full support for `vertexaisearch.cloud.google` — Shadow DOM adapter, MAIN-world answer-data reader (`enterprise-main.js` reading `ucs-summary.answer`), per-request model switching (`gemini-enterprise-neon`, `carbon`, `hydrogen`, `argon`, `flash`, `3.1-pro`, `auto`), stale-answer protection, background-tab `BRIDGE_TICK` keep-alive, and fast-fail policy-block detection (`ucs-banned-answer` + Thai/English refusals). |
 | **Anthropic Messages API** | Native `POST /v1/messages`, `POST /v1/messages/count_tokens`, and Anthropic-shaped `GET /v1/models` — works out of the box with Claude Code, Anthropic SDKs, and Anthropic-style providers (streaming SSE, `tool_use`/`tool_result`, `tool_choice`, `stop_sequences`). |
 | **Multi-Tab Routing & Queues** | Keep Gemini Enterprise, Gemini, ChatGPT, and Claude tabs connected simultaneously (`lib/routing.js`). Requests route strictly by model ID with per-platform queues and visible-idle tab preference — tabs never fight over a single slot. |
-| **Agent Harness Tool Loops** | Full tool-call round trip (`lib/prompt.js`, `lib/toolcalls.js`, `lib/threads.js`, `chrome-extension/markdown.js`): DOM-to-Markdown extraction preserving code fences & backslashes, multi-call parsing, schema validation with automatic self-repair retries, per-conversation thread tracking (`--thread-mode auto`), `script` vs `protocol` prompt framing, and fast single-DOM-update injection for large MCP tool lists. |
+| **Agent Harness Tool Loops** | Full tool-call round trip (`lib/prompt.js`, `lib/toolcalls.js`, `lib/threads.js`, `chrome-extension/markdown.js`): DOM-to-Markdown extraction preserving code fences & backslashes, multi-call parsing, schema validation with **partial self-repair** — already-valid calls (`validCalls`) are preserved and deduplicated while only the broken blocks are sent back for fixing (`BRIDGE_TOOL_RETRIES`, default `2`) — per-conversation thread tracking (`--thread-mode auto`), `script` vs `protocol` prompt framing (script mode also carries placeholder-data rules: obvious placeholder names and zero-filled numbers in code, tests, commands and sample data, never realistic personal data), and fast single-DOM-update injection for large MCP tool lists. |
 | **Secret Redaction** | Automatic redaction (`lib/redact.js`) of passwords, API keys, Bearer tokens, JWTs, PEM private keys, cloud/GitHub/Slack/Telegram tokens, and URL credentials in tool results and text attachments before reaching webchat, while leaving code identifiers and placeholders intact. |
+| **Reversible PII Vault (`lib/pii.js`)** | Complete vault masking before prompts reach the webchat: Thai 13-digit national/tax IDs (plain `XXXXXXXXXXXXX` or dashed `X-XXXX-XXXXX-XX-X`), dashed Thai bank accounts (`XXX-X-XXXXX-X`) and keyed undashed account numbers, Luhn-valid 14–19 digit payment cards, e-mail addresses (excluding `git@` and `noreply@` prefixes), Thai phone numbers (dashed, spaced, international, or plain mobile), and issuable US SSNs (`XXX-XX-XXXX` — never-issued area/group/serial ranges are skipped). Values become deterministic `PII_ID_` / `PII_ACCT_` / `PII_CARD_` / `PII_EMAIL_` / `PII_PHONE_` / `PII_SSN_` tokens and are restored exactly in the reply. On for Gemini Enterprise by default; `BRIDGE_MASK_PII=1` forces it everywhere, `=0` turns it off. |
+| **Two-Stage Enterprise Policy-Block Recovery** | Detects likely reply blocks from the captured partial reply text or from `BRIDGE_POLICY_RETRY_MIN_MS` timing, retries once in the **same thread** with a placeholder-values hint, and — if a continued thread stays blocked — falls back once to a **fresh thread** with risky credential lines withheld. Every blocked request is saved locally as a mode-`0600` audit file in `.bridge/blocked/` (newest 200 kept). |
+| **Thread, Tab & Upload Resilience** | Automatic fresh-thread fallback when a saved thread points to an unreachable Enterprise `/cid/` app; fast HTTP 503 recovery for prompts orphaned by a tab reload/close via `BRIDGE_ORPHAN_GRACE_MS` (default `20000` ms, `90000` ms while navigating); waiting on busy tabs via `BRIDGE_BUSY_WAIT_MS` instead of failing; persistent `.bridge/threads.json` across restarts; and staged-upload caps of 1 hour / 50 files / 200 MB. |
+| **Prompt Composition Breakdown** | Per-request token breakdown by section — `system`, `tools`, `tool_results`, `conversation`, `framing` — exposed in `GET /v1/usage` totals and reported by `npm run usage` (`--days`, `--platform`, `--by-source`, `--file`, `--json`), split into full vs delta turns. |
 | **Installable PWA Control Panel** | Live dashboard served at `http://localhost:8765/` (`pwa/`) with SSE status feed, prompt console, file attachment staging, activity feed, masked session indicator, and an MV3 background worker (`background.js`) with `ON`/`IDLE`/`OFF` toolbar badge and one-click tab focus/open. |
 | **Paseo Planner–Coder Relay** | `npm run relay` (`scripts/relay.js`, `lib/relay.js`) automates a two-agent workflow: Gemini Enterprise plans in read-only mode (saved to `.bridge/plans/`), a fast coder agent implements in build mode, and an optional `--review` loop checks the diff and `--test` results. |
 | **Docker + noVNC Headless Mode** | Always-on containerized Chromium + Xvfb + noVNC + supervisord (`deploy/`) with persistent profile (`deploy/chrome-data/`), multi-tab `BRIDGE_URLS`, optional `noVNC_PASSWORD`, and `npm run docker:reset` / `docker:test`. |
 | **Background Service (macOS / Windows 11)** | `npm run service:install` runs the bridge in the background next to your own Chrome: a launchd LaunchAgent on macOS, a per-user Scheduled Task on Windows 11 (no admin, no NSSM). It starts at login, restarts after a crash, writes log files, and reads settings from an optional env file (`scripts/service/`). |
-| **Automated Test Suite** | 324 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
+| **Automated Test Suite** | 329 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
 
 ---
 
@@ -228,7 +232,7 @@ Requesting a `gemini-enterprise-<variant>` ID automatically clicks the matching 
 Works with Cursor, OpenCode, OpenBot, Continue.dev, Google Antigravity, and the OpenAI SDK.
 
 - **Base URL**: `http://localhost:8765/v1`
-- **API Key**: any non-empty string (e.g. `gemini-bridge`)
+- **API Key**: any non-empty string (e.g. `not-needed` — the local bridge does not verify it)
 - **Models**: check `GET http://localhost:8765/v1/models`
 
 ```bash
@@ -245,7 +249,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="http://localhost:8765/v1",
-    api_key="gemini-bridge",
+    api_key="not-needed",
 )
 
 response = client.chat.completions.create(
@@ -267,12 +271,12 @@ Clients that speak the Anthropic API go through the exact same pipeline (multi-t
 **Claude Code / Anthropic SDK:**
 ```bash
 export ANTHROPIC_BASE_URL=http://localhost:8765
-export ANTHROPIC_API_KEY=gemini-bridge
+export ANTHROPIC_API_KEY=not-needed
 ```
 
 ```bash
 curl http://localhost:8765/v1/messages \
-  -H "x-api-key: gemini-bridge" \
+  -H "x-api-key: not-needed" \
   -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
   -d '{
@@ -289,27 +293,44 @@ curl http://localhost:8765/v1/messages \
 ### Tool-Call Round Trips
 Webchats have no native function-calling API, so Gemini Bridge translates tool loops cleanly in text:
 
-1. **Prompt serialization (`lib/prompt.js`):** Formats the offered `tools` schema and conversation history (including prior assistant tool calls and tool outputs). `BRIDGE_TOOL_STYLE=auto` uses plain "local script" wording for Gemini Enterprise tabs (which avoids agent-harness refusals) and protocol wording for other platforms.
+1. **Prompt serialization (`lib/prompt.js`):** Formats the offered `tools` schema and conversation history (including prior assistant tool calls and tool outputs). `BRIDGE_TOOL_STYLE=auto` uses plain "local script" wording for Gemini Enterprise tabs (which avoids agent-harness refusals) and protocol wording for other platforms. Script-mode prompts also carry placeholder-data rules — in code, tests, commands and sample data use obvious placeholders (a generic placeholder name, numbers written with zeros only, reserved example domains) and never realistic national/tax IDs, bank account, card or phone numbers — so the model's own reply does not trip Enterprise's data policy.
 2. **Markdown extraction (`chrome-extension/markdown.js` & `enterprise-main.js`):** Reads replies directly from Gemini Enterprise's `ucs-summary.answer` data in the MAIN world (with DOM-to-Markdown fallback), keeping code fences and backslashes byte-exact and stripping internal `[[section:...]]` markers outside fences.
-3. **Parsing & Self-Repair (`lib/toolcalls.js`):** Converts `` ```tool_call `` blocks into OpenAI `tool_calls` or Anthropic `tool_use` blocks. If a block has invalid JSON, an unknown tool name, or missing required arguments, the bridge asks the webchat to fix it (up to `BRIDGE_TOOL_RETRIES`, default `2`) before returning anything to the harness.
+3. **Parsing & Partial Self-Repair (`lib/toolcalls.js`):** Converts `` ```tool_call `` blocks into OpenAI `tool_calls` or Anthropic `tool_use` blocks. Repair is partial: calls that already validate are collected as `validCalls`, preserved and deduplicated, and only the broken blocks (invalid JSON, unknown tool name, missing required arguments, non-object arguments) are sent back to the webchat to fix (up to `BRIDGE_TOOL_RETRIES`, default `2`) — a single malformed call no longer discards the valid ones in the same reply.
 4. **Large MCP prompts:** Prompts over 40 lines / 4,000 chars are injected in a single DOM update instead of `execCommand('insertText')`, preventing tab freezes even with 90+ MCP tools. Tool and parameter descriptions are capped via `BRIDGE_TOOL_DESC_CHARS` (default `500`) and `BRIDGE_PARAM_DESC_CHARS` (default `120`).
 
 ### Conversation Threads (`--thread-mode`)
 - **`auto` (default):** Maps each harness conversation to its own webchat thread (`lib/threads.js`). The first turn (or an edited/side request) opens a new chat with the full transcript; subsequent turns switch back to that chat and send **only the new messages (delta)**.
 - **`new`:** Opens a fresh webchat conversation for every request.
 - **`current`:** Sends everything into whichever chat is currently open.
+- **Persistent thread store:** Thread mappings are saved to `.bridge/threads.json` (`BRIDGE_THREADS_FILE`, `0`/empty disables) and restored after a bridge restart or service relaunch, so continuations still send only the delta instead of resending the full transcript.
+- **Unreachable Enterprise app fallback:** If a saved thread's URL points to a Gemini Enterprise `/cid/` app that no ready tab is signed in to (another account, or a revoked app — opening it would only show a 403 page), the bridge drops the continuation automatically and starts a fresh thread with the full transcript.
+- **Orphaned-prompt recovery:** If the tab answering a prompt is closed or its page reloads (extension reload, navigation), the prompt fails fast with a retryable HTTP 503 instead of holding its tab and thread lock until the full timeout. The grace period is `BRIDGE_ORPHAN_GRACE_MS` (default `20000` ms), extended to `90000` ms while the tab is navigating for a thread switch, after which a reattached page resumes the same prompt.
+- **Busy-tab waiting (`lib/busywait.js`):** A `tab_busy` refusal happens before anything is typed, so the request waits for a tab to free up — the same tab only in `current` mode, any tab otherwise — for up to `BRIDGE_BUSY_WAIT_MS` (default `180000` ms; `0` fails fast as before) instead of erroring immediately.
 
 ### Secret Redaction & Policy Blocks (`lib/redact.js`)
 Before any prompt reaches a webchat, the bridge redacts secrets inside tool results and attached text files, replacing values with `[REDACTED]` while preserving keys and structure:
 - Sensitive keys (`password`, `secret`, `token`, `api_key`, `authorization`, `cookie`, `session`, etc.) in JSON, `.env`, YAML, and nested string literals — whole-key matched, never mangling source-code identifiers, `process.env.*`, booleans, or `<placeholder>` / `${VAR}` templates.
 - `Bearer` tokens, JWTs, PEM private key blocks, AWS/Google/GitHub/OpenAI/Slack/Telegram token patterns, and passwords in `scheme://user:pass@host` URLs.
-- For Gemini Enterprise only, redaction is stricter, because its DLP policy blocks the whole prompt over test fixtures: string literals compared against a sensitive name (`password === "hunter2-secret"`) and every quoted username/password value (`username: 'e2eadmin'`, `"password" => "x"`) are redacted too. `BRIDGE_REDACT_STRICT=0` turns this off, `1` applies it to every platform.
+- For Gemini Enterprise only, redaction is stricter, because its DLP policy blocks the whole prompt over test fixtures: string literals compared against a sensitive name and every quoted username/password value are redacted too (replaced with `[REDACTED]`; no real sample values are needed to describe the rule). `BRIDGE_REDACT_STRICT=0` turns this off, `1` applies it to every platform.
 - Disable with `BRIDGE_REDACT_SECRETS=0`.
-- If Gemini Enterprise still blocks a prompt (`ucs-banned-answer` / `CUSTOMER_POLICY_VIOLATION` / security-policy refusal in English or Thai), the bridge fails fast instead of waiting for a timeout. By default (`BRIDGE_POLICY_BLOCK=reply`) it reports the block to the calling agent as a normal, successful reply — OpenAI `finish_reason: "content_filter"` / Anthropic `stop_reason: "refusal"`, with an `X-Bridge-Policy-Block: content_policy` header on non-streaming responses — carrying a notice that the organization's security policy rejected the prompt (likely personal data or credentials in a tool result) and advising narrower reads or asking the user, so the agent's model can change approach instead of surfacing an opaque API failure. Set `BRIDGE_POLICY_BLOCK=error` to restore the original behaviour: the request fails with **HTTP 400** (`content_policy`). On a policy block, if non-system messages contain credential-handling lines, the bridge also resends once in a new thread with those lines withheld (`BRIDGE_POLICY_WITHHOLD=0` disables this).
+- If Gemini Enterprise still blocks a prompt (`ucs-banned-answer` / `CUSTOMER_POLICY_VIOLATION` / security-policy refusal in English or Thai), the bridge fails fast instead of waiting for a timeout. By default (`BRIDGE_POLICY_BLOCK=reply`) it reports the block to the calling agent as a normal, successful reply — OpenAI `finish_reason: "content_filter"` / Anthropic `stop_reason: "refusal"`, with an `X-Bridge-Policy-Block: content_policy` header on non-streaming responses — carrying a notice that the organization's security policy rejected the prompt (likely personal data or credentials in a tool result) and advising narrower reads or asking the user, so the agent's model can change approach instead of surfacing an opaque API failure. Set `BRIDGE_POLICY_BLOCK=error` to restore the original behaviour: the request fails with **HTTP 400** (`content_policy`).
+- **Two-stage Enterprise policy-block recovery (`lib/redact.js`, `lib/withhold.js`, `lib/blocked.js`):**
+  1. **Prompt block (early):** if the block arrives quickly and there is no captured reply text, the prompt itself tripped the policy. When non-system messages contain credential-handling lines, the bridge resends **once in a new thread** with those risky lines withheld and replaced by a marker (`BRIDGE_POLICY_WITHHOLD=0` disables this).
+  2. **Reply block (late):** a block is treated as likely thrown by the model's own reply when the extension captured partial reply text before Enterprise swapped in the banned card, **or** when the block arrives at least `BRIDGE_POLICY_RETRY_MIN_MS` (default `10000` ms) after sending. The bridge then retries **once in the same thread**, appending a placeholder-values hint (rewrite using only placeholder values — generic placeholder names, zero-filled numbers, reserved example domains — never realistic personal data). If a continued thread stays blocked after that retry, it falls back **once to a fresh thread** carrying the full transcript with risky credential lines withheld, plus the same hint. (`BRIDGE_POLICY_RETRY=0` disables the reply-block retry.)
+  3. **Audit trail:** whatever the outcome, each blocked request is saved locally as one text file in `.bridge/blocked/` (`BRIDGE_BLOCKED_DIR`, `0` disables; newest 200 kept) with mode `0600` — header (time, platform, model, thread, reasons), every prompt exactly as sent (already redacted and PII-masked), and each blocked attempt with the reply text seen before the block, if any.
 
 **Oversized conversations (`PROMPT_TOO_LARGE`, `lib/compact.js`).** Gemini Enterprise rejects a turn when the webchat conversation grows past its maximum context size (`400 FAILED_PRECONDITION (PROMPT_TOO_LARGE)`). Instead of failing as a generic 502 the harness would retry verbatim forever, the bridge caps the conversation proactively (`BRIDGE_MAX_CONTEXT_CHARS`, default 480000 chars; `0` disables): over the limit it starts a new thread with a compacted transcript — old tool results trimmed (`BRIDGE_COMPACT_TOOL_RESULT_CHARS`, default 20000), oldest middle messages dropped with a `[gemini-bridge: N earlier messages were left out…]` note, down to `BRIDGE_COMPACT_CHARS` (default 240000). If Enterprise still rejects a prompt as too large, the bridge retries once automatically in a new thread with a compacted transcript (shrinking a failed new-thread attempt further); a second rejection fails with HTTP 400 `invalid_request_error` / `context_length_exceeded` and a "Prompt is too long…" message so harnesses stop instead of resending the same oversized request.
 
-Thai ID and bank numbers are masked reversibly (`lib/pii.js`): standalone 13-digit Thai national/tax IDs (plain or dashed `1-1005-00123-45-6`) and Thai bank accounts (`123-4-56789-0`) are replaced with deterministic `PII_ID_…` / `PII_ACCT_…` tokens before the prompt reaches Gemini Enterprise, and restored in the model's reply so tool calls still work. This is on by default only for Gemini Enterprise; set `BRIDGE_MASK_PII=1` to force it everywhere or `BRIDGE_MASK_PII=0` to turn it off. Note that any standalone 13-digit run matches — including millisecond timestamps — which round-trip harmlessly through the same vault.
+**Reversible PII vault masking (`lib/pii.js`, `BRIDGE_MASK_PII`).** Complete, reversible masking replaces personal data with deterministic vault tokens (`PII_ID_` / `PII_ACCT_` / `PII_CARD_` / `PII_EMAIL_` / `PII_PHONE_` / `PII_SSN_` plus 8 hex chars) before the prompt reaches the webchat, and restores the exact originals in the model's reply so tool calls (e.g. an edit whose old text contains an ID) still work. Covered forms — illustrated with X-pattern masks only, no concrete digit examples:
+
+- **Thai national/tax IDs:** plain 13-digit runs (`XXXXXXXXXXXXX`) and dashed form (`X-XXXX-XXXXX-XX-X`).
+- **Thai bank accounts:** dashed form (`XXX-X-XXXXX-X`) and undashed 10–12 digit numbers when they appear under an account-like key (an `account`/`acct` key with a quoted value).
+- **Payment cards:** plain or grouped (spaces/dashes) 14–19 digit numbers, masked **only when Luhn-valid** — most other long digit runs (order numbers, timestamps) pass through untouched.
+- **E-mail addresses:** dotted-domain addresses, except the `git@` SSH-remote prefix and `noreply@` / `no-reply@` system-sender prefixes, which are left alone.
+- **Thai phone numbers:** dashed/spaced landline and mobile forms, the international country-code form, and plain mobile runs.
+- **US SSNs:** dashed `XXX-XX-XXXX`, skipping ranges the SSA never issues (reserved/never-issued area, group, or serial ranges).
+
+Masking is on by default only for Gemini Enterprise; set `BRIDGE_MASK_PII=1` to force it everywhere or `BRIDGE_MASK_PII=0` to turn it off. Note that any standalone 13-digit run matches — including millisecond timestamps — which round-trip harmlessly through the same vault; the vault is capped (oldest entries evicted first) so a long-running bridge stays bounded.
 
 ---
 
@@ -323,7 +344,7 @@ Served on the same port as the API at **`http://localhost:8765/`** (installable 
 | `cli.js` | HTTP/WS server, routing, queues, OpenAI & Anthropic proxies, file staging |
 | `chrome-extension/` | Content scripts, MAIN-world Enterprise reader, and MV3 background worker |
 
-- **Real Chrome session, zero cookie copying:** `content.js` runs inside your signed-in Chrome profile and reports only `signedIn` plus a masked label (e.g. `al***@example.com`). Cookies and tokens are never read or stored by the server.
+- **Real Chrome session, zero cookie copying:** `content.js` runs inside your signed-in Chrome profile and reports only `signedIn` plus a masked account label. Cookies and tokens are never read or stored by the server.
 - **Toolbar badge (`background.js`):** Polls `/api/status` every 60 s via `chrome.alarms` and displays **`ON`** (bridge live), **`IDLE`** (server up, no tab), or **`OFF`** (server down). Clicking the icon opens the Control Panel.
 - **Optional auto-reopen:** In `chrome://extensions` → **service worker** console, run `chrome.storage.local.set({ autoReopen: true, platform: 'Gemini' })`.
 - **Regenerate icons:** `npm run icons`
@@ -336,6 +357,125 @@ Served on the same port as the API at **`http://localhost:8765/`** (installable 
 ## Setting Up with Paseo (via OpenCode)
 
 [Paseo](https://paseo.dev) discovers models through its built-in **`opencode`** provider. Once you register `gemini-bridge` in OpenCode's config (`~/.config/opencode/opencode.json`), every Gemini Bridge model becomes available in Paseo as `opencode/gemini-bridge/<model-id>` (for example `opencode/gemini-bridge/gemini-enterprise-neon`) — both for direct `paseo run` agents and for `npm run relay`.
+
+### ⭐ Recommended primary workflow: Paseo Lead Mode
+
+> **Use Lead Mode first.** Gemini Enterprise through the bridge in Lead mode rarely hits webchat issues, because the Enterprise model never writes patches itself: it inspects read-only, plans in short plain prose, delegates every edit to a fast coding model, and only verifies the result. Keep the whole task to **3–5 webchat turns**.
+
+**The Lead Engineer contract** — Gemini Enterprise acts strictly as the Lead Engineer:
+
+1. **Inspect read-only.** Use only read-only inspection tools/commands (`git status`, `git diff`, `git log`, `ls`, `cat`/`head`/`tail`, `grep`/`rg`, `find`, file reads). No edits, no writes, no servers.
+2. **Plan in short plain prose.** Write a brief plan — goal, files to touch, ordered steps, the exact test command — as plain text inside the delegated command. **No code patches, no diffs, no fenced mega-edits, and no realistic sample data** (placeholder names and zero-filled numbers only, per the script-mode placeholder-data rules). Short prose is what keeps Enterprise DLP happy and the prompts small.
+3. **Delegate everything** — all file edits **and** all server/deploy commands — to a fast coding model with a **single blocking** build run, passing the plan as a **direct quoted argument** (not a heredoc, not a `$(...)` subshell, no shell redirection):
+
+   ```bash
+   paseo run --wait-timeout 14m --mode build --provider opencode/opencode-go/muse-ember-1.1-free "Implement exactly this plan: 1) <step>; 2) <step>; 3) run <test command> and report the modified files."
+   ```
+
+   Replace the provider/model with your fast coder if you use a different one (see `agent.build` below).
+4. **Verify itself.** After the coder returns, the Lead checks `git status`, reads `git diff` and the modified-files list, and checks the test command result it delegated — then either approves or sends **one** corrective `paseo run --mode build` round. It never fixes code itself.
+
+**Why this avoids the classic webchat failures:**
+
+- **`PROMPT_TOO_LARGE`:** no giant patches, diffs, or file dumps round-trip through the webchat — only short inspections and a short plan, so turns stay far below the context cap (and the bridge's own compaction in `lib/compact.js` is only a safety net).
+- **Malformed tool-call JSON on big edits:** a one-line `paseo run` bash call is trivial to serialize correctly, unlike a multi-hundred-line edit tool call in a `` ```tool_call `` block.
+- **Enterprise DLP reply blocks:** the reply contains no credentials, no personal data, and no realistic sample values — just a placeholder-only plan — so the two-stage policy-block recovery in `lib/redact.js` rarely has anything to recover from.
+- **Daily quota:** 3–5 small turns per task instead of dozens of edit/fix turns saves Gemini Enterprise daily quota for real planning work.
+
+**Start Lead Mode (pick any one):**
+
+```bash
+# Paseo CLI — Lead mode
+paseo run --mode lead --provider opencode/gemini-bridge/gemini-enterprise-neon --wait-timeout 14m "Inspect this repo read-only, then write a short plain-prose plan to <goal>. Do not edit files."
+
+# OpenCode CLI — the same lead agent (--agent lead)
+opencode --agent lead -m gemini-bridge/gemini-enterprise-neon "Inspect this repo read-only, then write a short plain-prose plan to <goal>. Do not edit files."
+```
+
+**Paseo UI:** New agent → provider/model `opencode/gemini-bridge/gemini-enterprise-neon` → mode **Lead** → prompt it with the task (read-only inspection, short prose plan, one delegated build run). The Lead agent defined below appears as the `lead` mode/agent in both the Paseo UI and OpenCode.
+
+**Direct plan/build modes (when you are driving, not the Lead):**
+
+```bash
+# Read-only planning through the bridge
+paseo run --mode plan --provider opencode/gemini-bridge/gemini-enterprise-carbon "Summarize the architecture of this repo"
+
+# Build mode with a fast coding model (direct quoted argument — no heredoc subshell)
+paseo run --wait-timeout 14m --mode build --provider opencode/opencode-go/muse-ember-1.1-free "Implement exactly: <short plan>. Run the tests and report the modified files."
+```
+
+**Automated equivalent:** `npm run relay` (see [Relay](#relay-plannercoder-workflow-with-paseo) below) runs the same planner → coder → review loop unattended, with a `--test` command and review rounds.
+
+**Copy-pasteable `~/.config/opencode/opencode.json`** — registers the `gemini-bridge` provider **and** the read-only `lead` agent (write/edit/patch/task/subagent tools disabled; shell is an allowlist of inspection commands plus `npm test*` and the single delegated `paseo run *` wildcard (flags in any order), with file-writing redirections and inline interpreter eval flags denied), paired with a fast `build` coder model. Merge the `provider`/`agent` keys into your existing file instead of overwriting your other providers:
+
+```json
+{
+  "provider": {
+    "gemini-bridge": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Gemini Web Bridge",
+      "options": { "baseURL": "http://localhost:8765/v1", "apiKey": "not-needed" },
+      "models": {
+        "gemini-enterprise": { "name": "Gemini Enterprise (tab's current model)", "tool_call": true, "limit": { "context": 200000, "output": 32000 } },
+        "gemini-enterprise-neon": { "name": "Gemini Enterprise · Gemini 4 Neon", "tool_call": true, "limit": { "context": 200000, "output": 32000 } },
+        "gemini-enterprise-carbon": { "name": "Gemini Enterprise · Gemini 4 Carbon", "tool_call": true, "limit": { "context": 200000, "output": 32000 } },
+        "gemini-enterprise-hydrogen": { "name": "Gemini Enterprise · Gemini 4 Hydrogen", "tool_call": true, "limit": { "context": 200000, "output": 32000 } },
+        "gemini-enterprise-argon": { "name": "Gemini Enterprise · Gemini 4 Argon", "tool_call": true, "limit": { "context": 200000, "output": 32000 } },
+        "gemini-enterprise-auto": { "name": "Gemini Enterprise · Auto", "tool_call": true, "limit": { "context": 200000, "output": 32000 } },
+        "gemini-web": { "name": "Google Gemini Web", "tool_call": true, "limit": { "context": 200000, "output": 32000 } },
+        "chatgpt-web": { "name": "ChatGPT Web", "tool_call": true, "limit": { "context": 200000, "output": 32000 } },
+        "claude-web": { "name": "Claude Web", "tool_call": true, "limit": { "context": 200000, "output": 32000 } }
+      }
+    }
+  },
+  "agent": {
+    "lead": {
+      "description": "Gemini Enterprise Lead Engineer via gemini-bridge: read-only inspection, short plain-prose plans, delegates all edits to a fast build coder.",
+      "mode": "primary",
+      "model": "gemini-bridge/gemini-enterprise-neon",
+      "prompt": "You are the Lead Engineer. Inspect the repo read-only (git status, git diff, git log, ls, cat/head/tail, grep/rg, find, file reads). Never edit files yourself and never run servers or deploys. Write a short plain-prose plan (goal, files, steps, test command) with no code patches, no diffs, and no realistic sample data (placeholder names and zero-filled numbers only). Delegate every file edit and every server/deploy command to the fast build coder with one blocking command: paseo run --wait-timeout 14m --mode build --provider <fast-coder> \"<plan as one direct quoted argument>\" — never a heredoc or subshell. Then verify git status, git diff, the modified files, and the test result yourself. Keep the whole task to 3-5 turns.",
+      "tools": { "write": false, "edit": false, "patch": false, "task": false, "subagent": false, "read": true, "grep": true, "glob": true, "list": true, "bash": true },
+      "permission": {
+        "edit": "deny",
+        "bash": {
+          "*": "deny",
+          "git status*": "allow",
+          "git diff*": "allow",
+          "git log*": "allow",
+          "ls *": "allow",
+          "cat *": "allow",
+          "head *": "allow",
+          "tail *": "allow",
+          "grep *": "allow",
+          "rg *": "allow",
+          "find *": "allow",
+          "wc *": "allow",
+          "node -e *": "deny",
+          "python3 -c *": "deny",
+          "python -c *": "deny",
+          "perl -e *": "deny",
+          "ruby -e *": "deny",
+          "bash -c *": "deny",
+          "sh -c *": "deny",
+          "tee *": "deny",
+          "*>*": "deny",
+          "*>>*": "deny",
+          "npm test*": "allow",
+          "paseo run *": "allow"
+        }
+      }
+    },
+    "build": {
+      "description": "Fast coding model that implements the Lead plan exactly (used by Lead-mode delegation and npm run relay).",
+      "mode": "primary",
+      "model": "opencode-go/muse-ember-1.1-free",
+      "prompt": "You are the fast build coder. Implement the approved Lead plan exactly as written, make no unrequested changes, run the stated test command, and report the modified files and test result. Replace this model with your own fast coder if you prefer a different one."
+    }
+  }
+}
+```
+
+> Rule order in `permission.bash` matters (last matching rule wins): broad `deny` first, inspection allows next, redirection (`>`, `>>`) and inline-eval denies (`node -e`, `python3 -c`, `bash -c`, …) after them, then `npm test*` (so the Lead can run project tests itself during verification), and the single `paseo run *` allow last — one wildcard rule instead of flag-order-specific lines, so `--provider`, `--mode build`, `--wait-timeout 14m`, `--title`, and `--cwd` work in any order without hitting deny (`paseo run` waits by default — `--wait-timeout` sets the timeout and `--no-wait` opts out; waiting is the default, so short smoke tests need no wait flag at all). The Lead prompt forbids `>`/heredoc in the delegated plan, so the plan text itself (one direct quoted argument) never needs a redirection.
 
 ### One-Shot Setup Prompt for AI Agents
 
@@ -358,7 +498,7 @@ Copy and paste this prompt into any coding agent (OpenCode, Claude Code, Cursor,
 >    - Merge a `provider["gemini-bridge"]` entry (preserving all other keys and providers) with:
 >      - `npm`: `"@ai-sdk/openai-compatible"`
 >      - `name`: `"Gemini Web Bridge"`
->      - `options`: `{ "baseURL": "http://localhost:8765/v1", "apiKey": "gemini-bridge" }`
+>      - `options`: `{ "baseURL": "http://localhost:8765/v1", "apiKey": "not-needed" }`
 >      - `models` (each with `"tool_call": true` and `"limit": { "context": 200000, "output": 32000 }`):
 >        - `gemini-enterprise` ("Gemini Enterprise (tab's current model)")
 >        - `gemini-enterprise-neon` ("Gemini Enterprise · Gemini 4 Neon")
@@ -369,6 +509,7 @@ Copy and paste this prompt into any coding agent (OpenCode, Claude Code, Cursor,
 >        - `gemini-web` ("Google Gemini Web")
 >        - `chatgpt-web` ("ChatGPT Web")
 >        - `claude-web` ("Claude Web")
+>    - Also merge the `agent.lead` entry from the Lead Mode example above (Gemini Enterprise Lead Engineer: write/edit/patch/task/subagent tools disabled; bash allowlist = read-only inspection commands plus `npm test*` and the delegated `paseo run *` wildcard, with `>`/`>>` redirections and inline eval flags (`node -e`, `python3 -c`, `bash -c`) denied), paired with a fast `agent.build` coder model.
 >    - Validate that `~/.config/opencode/opencode.json` is valid JSON.
 >
 > 4. Start Gemini Bridge:
@@ -386,8 +527,9 @@ Copy and paste this prompt into any coding agent (OpenCode, Claude Code, Cursor,
 >    - Call `curl -s http://localhost:8765/api/status` and confirm `tabs` contains at least one connected tab with `ready: true`.
 >    - Call `curl -s http://localhost:8765/v1/models` and confirm the expected model IDs are listed.
 >    - Verify Paseo sees OpenCode and the new provider by running:
->      `paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise "Reply with exactly: BRIDGE_OK"`
+>      `paseo run --provider opencode/gemini-bridge/gemini-enterprise "Reply with exactly: BRIDGE_OK"`
 >      (or replace `gemini-enterprise` with the connected platform's model ID such as `gemini-web` / `chatgpt-web` / `claude-web`).
+>    - Verify Lead mode resolves too: `paseo run --mode lead --provider opencode/gemini-bridge/gemini-enterprise "Reply with exactly: BRIDGE_OK"` (OpenCode equivalent: `opencode --agent lead`).
 >    - Report the connected tab(s), available Paseo provider/model IDs, and the test result.
 > ```
 
@@ -432,7 +574,7 @@ Add (merge) the `gemini-bridge` entry under `"provider"` in **`~/.config/opencod
       "name": "Gemini Web Bridge",
       "options": {
         "baseURL": "http://localhost:8765/v1",
-        "apiKey": "gemini-bridge"
+        "apiKey": "not-needed"
       },
       "models": {
         "gemini-enterprise": {
@@ -486,17 +628,23 @@ Add (merge) the `gemini-bridge` entry under `"provider"` in **`~/.config/opencod
 }
 ```
 
-> **Note:** Keep your existing `"provider"` entries in `opencode.json` — only add/update the `"gemini-bridge"` block. Setting `"tool_call": true` is required so OpenCode/Paseo sends tool schemas through the bridge.
+> **Note:** Keep your existing `"provider"` entries in `opencode.json` — only add/update the `"gemini-bridge"` block. Setting `"tool_call": true` is required so OpenCode/Paseo sends tool schemas through the bridge. For the recommended Lead workflow, also add the `agent.lead` entry from the [Lead Mode](#-recommended-primary-workflow-paseo-lead-mode) example above.
 
 #### Step 4: Verify Through Paseo
 Run a quick smoke test via Paseo (replace the model ID if you are using a different tab/variant):
 
 ```bash
 # Using Gemini Enterprise (auto-selects Gemini 4 Neon in the tab)
-paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise-neon "Reply with exactly: BRIDGE_OK"
+paseo run --provider opencode/gemini-bridge/gemini-enterprise-neon "Reply with exactly: BRIDGE_OK"
 
 # Using read-only plan mode
-paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise-carbon --mode plan "Summarize the architecture of this repo"
+paseo run --provider opencode/gemini-bridge/gemini-enterprise-carbon --mode plan "Summarize the architecture of this repo"
+
+# Recommended: Lead mode (Paseo CLI / UI mode "Lead"; OpenCode: opencode --agent lead)
+paseo run --mode lead --provider opencode/gemini-bridge/gemini-enterprise-neon --wait-timeout 14m "Inspect read-only and plan <goal> in short plain prose; delegate edits with one paseo run --mode build"
+
+# Direct build mode with a fast coder (plan as one direct quoted argument)
+paseo run --wait-timeout 14m --mode build --provider opencode/opencode-go/muse-ember-1.1-free "Implement exactly: <short plan>. Run the tests and report the modified files."
 ```
 
 #### Troubleshooting Paseo Integration
@@ -511,7 +659,7 @@ paseo run --wait --provider opencode/gemini-bridge/gemini-enterprise-carbon --mo
 
 ## Relay: Planner–Coder Workflow with Paseo
 
-`npm run relay` automates the hand-off between two [Paseo](https://paseo.dev) agents:
+`npm run relay` automates the hand-off between two [Paseo](https://paseo.dev) agents — the same inspect → short-prose plan → delegated build → verify loop as [Paseo Lead Mode](#-recommended-primary-workflow-paseo-lead-mode), but unattended:
 1. **Planner** (default: Gemini Enterprise through this bridge, in read-only `plan` mode) inspects the repo and writes a plan, saved to `.bridge/plans/<timestamp>.md`.
 2. **Coder** (default: a fast coding model in `build` mode) implements the approved plan.
 3. **Review loop (optional `--review`):** The planner reviews the `git diff` (and `--test` output) and sends fixes back to the coder until `APPROVED` or `--rounds` is reached.
@@ -551,6 +699,7 @@ Attach local PDFs, images, spreadsheets, archives, or code files directly to act
 - **OpenAI API:** Pass `extra_body={"files": ["/path/to/data.csv"]}` or standard multimodal `image_url` data URLs
 - **Anthropic API:** Pass base64 `image` content blocks in `messages`
 - **Control Panel PWA:** Attach files directly in the web console
+- **Staged-upload caps:** Files staged in memory (`POST /v1/files` / `POST /upload`) expire after **1 hour**, with at most **50 files** and **200 MB** total retained — the oldest staged files are evicted first, so a long-running bridge cannot grow without bound.
 
 ---
 
@@ -572,7 +721,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | --- | --- | --- |
 | `-p, --port <number>` | `8765` | HTTP proxy, PWA, and WebSocket server port |
 | `--safe` | enabled | Enable humanized pacing and jitter delays |
-| `--fast` | off | Disable safety pacing delays |
+| `--fast` | off | Disable safety pacing delays (same as `BRIDGE_FAST=1`) |
 | `--thread-mode <mode>` | `auto` | Conversation mapping: `auto`, `new`, or `current` |
 | `--no-repl` | off | Disable the interactive CLI prompt (for Docker / daemons) |
 | `-t, --test` | — | Verify syntax/config and exit |
@@ -583,6 +732,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | --- | --- | --- |
 | `PORT` / `WS_PORT` | `8765` | Server port (overridden by `--port`) |
 | `BRIDGE_HOST` / `HOST` | _(all)_ | Bind interface (e.g. `0.0.0.0` in Docker) |
+| `BRIDGE_FAST` | `0` (safe pacing on) | Set `1` to disable humanized pacing/jitter delays (same as `--fast`) |
 | `BRIDGE_NO_REPL` | `0` | Set `1` to disable interactive CLI prompt (same as `--no-repl`) |
 | `BRIDGE_DEFAULT_PLATFORM` | _(unset)_ | Default tab for unqualified model IDs (`Gemini`, `Gemini Enterprise`, `ChatGPT`, `Claude`) |
 | `BRIDGE_THREAD_MODE` | `auto` | Same as `--thread-mode` (`auto`, `new`, `current`) |
@@ -592,12 +742,14 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_TOOL_STYLE` | `auto` | Tool-call prompt wording: `auto` (`script` for Enterprise, `protocol` for others), `script`, or `protocol` |
 | `BRIDGE_TOOL_RETRIES` | `2` | Self-repair attempts for malformed tool calls |
 | `BRIDGE_TAB_WAIT_MS` | `10000` | Wait time for target tab to (re)connect before HTTP 503 |
+| `BRIDGE_ORPHAN_GRACE_MS` | `20000` | Grace period before a prompt whose tab was closed/reloaded fails fast with HTTP 503 (`90000` ms while the tab is navigating for a thread switch) |
 | `BRIDGE_START_TIMEOUT_MS` | `60000` | Timeout waiting for webchat to start answering |
 | `BRIDGE_MAX_GENERATION_MS` | `600000` | Max wait for one complete answer (10 min for thinking models) |
 | `BRIDGE_TOOL_DESC_CHARS` | `500` | Max chars per tool description in prompt (`0` = full) |
 | `BRIDGE_PARAM_DESC_CHARS` | `120` | Max chars per parameter description in prompt (`0` = full) |
 | `BRIDGE_REDACT_SECRETS` | `1` (on) | Redact secrets in tool results/attachments (`0` disables) |
 | `BRIDGE_REDACT_STRICT` | on for Enterprise | Also redact literals compared to sensitive names and all username/password values in tool results (`0` off, `1` all platforms; old name `BRIDGE_REDACT_COMPARISONS`) |
+| `BRIDGE_MASK_PII` | on for Enterprise only | Reversible PII vault masking (`lib/pii.js`): Thai IDs/bank accounts, Luhn-valid payment cards, e-mails (except `git@`/`noreply@` prefixes), Thai phones, issuable US SSNs (`1` = on everywhere, `0` = off) |
 | `BRIDGE_POLICY_BLOCK` | `reply` | Gemini Enterprise policy blocks: `reply` reports them to the agent as a normal `content_filter`/`refusal` reply, `error` fails with HTTP 400 `content_policy` |
 | `BRIDGE_MAX_PARALLEL` | `0` (one per tab) | Most prompts in flight per platform at once (`1` = one at a time) |
 | `BRIDGE_USAGE_LOG` | `.bridge/usage.jsonl` | Per-request token usage log, one JSON line each (`0` disables) |
@@ -613,6 +765,8 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
 | `PASEO_BIN` | `paseo` | Paseo executable path used by `npm run relay` |
 | `GEMINI_BRIDGE_ENV_FILE` | `~/.config/gemini-bridge/service.env` (macOS), `%APPDATA%\gemini-bridge\service.env` (Windows) | Env file the background service loads at each start |
+| `GEMINI_BRIDGE_PROFILE` | `~/.config/gemini-bridge-profile` | Chrome user-data profile directory used by `launch-headless.sh` (`npm run headless` / `headless:login`) |
+| `GEMINI_BRIDGE_DIR` | _(unset)_ | Bridge repo directory for `skills/hydrogen/scripts/query_hydrogen.py` (a candidate directory containing `cli.js` when auto-launching the bridge) |
 | `NODE_BIN` | `command -v node` | macOS `service:install` only: the node binary the LaunchAgent runs |
 
 ### Follow-up suggestions
@@ -629,7 +783,9 @@ After an answer, Gemini Enterprise shows clickable follow-up chips (“คำแ
 - `POST /v1/chat/completions` — OpenAI Chat Completions (tools, streaming SSE, `usage`, `X-Bridge-Thread` header)
 - `POST /v1/messages` — Anthropic Messages API (tools, streaming SSE, Anthropic error shapes)
 - `POST /v1/messages/count_tokens` — Token-count estimate (`chars / 4`)
-- `GET /v1/usage` — Token totals since start, overall and per platform/model
+- `GET /v1/usage` — Token totals since start, overall and per platform/model, including the prompt-composition breakdown (`system` / `tools` / `tool_results` / `conversation` / `framing` token totals)
+- `POST /upload`, `POST /v1/files` — Stage or immediately send file attachments (staged files expire after 1 hour; caps of 50 files / 200 MB)
+- `GET /api/status`, `GET /api/events`, `POST /api/prompt`, `POST /api/open-tab`, `GET /api/activity`, `POST /api/activity/clear` — Control Panel API
 
 ### Parallel requests
 
@@ -654,8 +810,16 @@ Webchats report no token counts, so every number is an estimate (`chars / 4`). E
 | `sent_tokens` | What actually went to the webchat, fix prompts included |
 
 The three input fields add up to the full transcript. Responses carry them in the API's own shape: Anthropic `usage` (also in the streaming `message_delta`), and OpenAI `usage.prompt_tokens_details.cached_tokens`. Every request is appended to `BRIDGE_USAGE_LOG`; in Docker it lands in `deploy/bridge-data/usage.jsonl`. Failed requests and quota events are logged too, and `npm run usage` summarises them by day and by quota window.
-- `POST /upload`, `POST /v1/files` — Stage or immediately send file attachments
-- `GET /api/status`, `GET /api/events`, `POST /api/prompt`, `POST /api/open-tab`, `GET /api/activity`, `POST /api/activity/clear` — Control Panel API
+
+**Prompt composition breakdown.** Each logged request also records where its prompt characters went, converted to token estimates (`system_tokens`, `tools_tokens`, `tool_results_tokens`, `conversation_tokens`, `framing_tokens` — framing absorbs headers/separators and masking length changes). `GET /v1/usage` exposes the running totals as a `breakdown` object per total/platform/model, and `npm run usage` (from `scripts/usage-report.js`) reports average composition split into full vs delta turns per platform/model:
+
+```bash
+npm run usage                                            # all days, by day + quota window + composition
+npm run usage -- --days 7                                # last 7 local days, today included
+npm run usage -- --days 7 --platform "Gemini Enterprise" # case-insensitive platform substring
+npm run usage -- --by-source                             # also group composition by source (openai/anthropic)
+npm run usage -- --file /path/to/usage.jsonl --json      # explicit log file, machine-readable output
+```
 
 ### WebSocket (`ws://localhost:8765`)
 | Message | Direction | Purpose |
@@ -673,20 +837,29 @@ The three input fields add up to the full transcript. Responses carry them in th
 ```text
 ├── cli.js                    # HTTP/WebSocket server, OpenAI & Anthropic proxy, interactive CLI
 ├── tools.js                  # Local CLI tool runner (run_command, read_file, write_file)
-├── lib/
+├── lib/                      # 15 modules:
 │   ├── anthropic.js          # Anthropic Messages API translator & SSE serializer
-│   ├── prompt.js             # Prompt builder (script & protocol styles, delta prompts)
-│   ├── redact.js             # Secret redaction engine
-│   ├── relay.js              # Paseo planner–coder relay logic
+│   ├── blocked.js            # Blocked-prompt audit store (.bridge/blocked/, mode 0600, newest 200)
+│   ├── busywait.js           # Busy-tab waiting policy (BRIDGE_BUSY_WAIT_MS)
+│   ├── compact.js            # Oversized-transcript compaction (PROMPT_TOO_LARGE recovery)
+│   ├── pii.js                # Reversible PII vault masking (Thai IDs/accounts, Luhn cards, e-mails, phones, US SSNs)
+│   ├── prompt.js             # Prompt builder (script & protocol styles, delta prompts, composition breakdown)
+│   ├── redact.js             # Secret redaction engine & Enterprise policy-block detection/recovery
+│   ├── relay.js              # Paseo planner–coder relay logic (npm run relay)
 │   ├── routing.js            # Multi-tab router & Gemini Enterprise variant parser
-│   ├── threads.js            # Conversation-to-webchat thread store
-│   └── toolcalls.js          # Tool-call parser, validator & self-repair
+│   ├── suggestions.js        # Enterprise follow-up chips & quota-cooldown question tool calls
+│   ├── tabpool.js            # Per-tab leases & per-conversation locks for parallel requests
+│   ├── threads.js            # Conversation-to-webchat thread store (persisted to .bridge/threads.json)
+│   ├── toolcalls.js          # Tool-call parser, validator & partial self-repair (validCalls preserved)
+│   ├── usage.js              # Token accounting, prompt-composition breakdown, quota windows, BRIDGE_USAGE_LOG
+│   └── withhold.js           # Withholds risky credential lines on policy-block retry (fresh-thread fallback)
 ├── chrome-extension/         # MV3 extension (manifest.json, background.js, content.js, markdown.js, enterprise-main.js)
 ├── deploy/                   # Always-on Docker + noVNC headless container (Dockerfile, compose, scripts)
 ├── pwa/                      # Installable Control Panel server & static assets
-├── scripts/                  # relay.js, make-pwa-icons.js, ask_hydrogen.py
+├── scripts/                  # relay.js, usage-report.js (npm run usage), make-pwa-icons.js, ask_hydrogen.py
+│   ├── usage-report.js       # Usage report by day/quota window/composition (--days, --platform, --by-source, --file, --json)
 │   └── service/              # Background service: launch.js, macos/ (launchd), windows/ (Scheduled Task)
-├── test/                     # 324 unit & integration tests (node:test)
+├── test/                     # 329 unit & integration tests (node:test)
 ├── phone-bridge/             # Optional Android Termux / ADB offload scripts
 ├── skills/hydrogen/          # Google Antigravity /hydrogen skill
 └── examples/                 # Antigravity SDK integration example
@@ -701,7 +874,7 @@ npm test
 
 ## Credits & Attribution
 
-- **Original Project & Creator:** **Bhoid** ([@CoderBhoid](https://github.com/CoderBhoid) · [bhoid.sednium.com](https://bhoid.sednium.com) · `bhoid@sednium.com`) — creator of the original [**CoderBhoid/gemini-bridge**](https://github.com/CoderBhoid/gemini-bridge), which established the WebSocket webchat bridge, Chrome extension architecture, Human Safety Mode, file attachment simulation, Antigravity integration, and Android Oorty/Laya offload.
+- **Original Project & Creator:** **Bhoid** ([@CoderBhoid](https://github.com/CoderBhoid) · [bhoid.sednium.com](https://bhoid.sednium.com)) — creator of the original [**CoderBhoid/gemini-bridge**](https://github.com/CoderBhoid/gemini-bridge), which established the WebSocket webchat bridge, Chrome extension architecture, Human Safety Mode, file attachment simulation, Antigravity integration, and Android Oorty/Laya offload.
 - **Fork Maintainer & Extensions:** **AstraTheZero** ([@astrathezero](https://github.com/astrathezero)) — [astrathezero/CoderBhoid-gemini-bridge](https://github.com/astrathezero/CoderBhoid-gemini-bridge) (Gemini Enterprise support, Anthropic Messages API, multi-tab routing, agent tool-call round trips, secret redaction, PWA Control Panel, Paseo relay, and test suite).
 
 ---
