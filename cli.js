@@ -1932,9 +1932,10 @@ async function completeChat(payload, options = {}) {
         // Credential-handling code in the prompt (e.g. a pasted file header
         // mentioning a client secret) blocks even though redaction leaves
         // it alone: withhold those lines and resend once in a new thread.
-        // Skipped when the model had already started replying: the prompt
-        // passed, so withholding from it cannot help.
-        if (!policyRetried && !sawReply && withhold.withholdEnabled()) {
+        // Skipped for a likely reply block (reply text seen, or a block
+        // after the reply-block delay): the prompt passed, so withholding
+        // from it cannot help.
+        if (!policyRetried && !err.likelyReplyBlock && withhold.withholdEnabled()) {
           const w = withhold.withholdMessages(messages);
           if (w.count > 0) {
             policyRetried = true;
