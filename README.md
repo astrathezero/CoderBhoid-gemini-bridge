@@ -9,7 +9,7 @@
     <a href="https://github.com/astrathezero/CoderBhoid-gemini-bridge"><img src="https://img.shields.io/badge/extension-v1.2.0-EC5E27?style=for-the-badge" alt="Extension Version" /></a>
     <a href="https://github.com/CoderBhoid/gemini-bridge"><img src="https://img.shields.io/badge/upstream-CoderBhoid%2Fgemini--bridge-7C3AED?style=for-the-badge&logo=github" alt="Upstream" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License" /></a>
-    <img src="https://img.shields.io/badge/tests-298%20passing-brightgreen?style=for-the-badge" alt="Tests" />
+    <img src="https://img.shields.io/badge/tests-324%20passing-brightgreen?style=for-the-badge" alt="Tests" />
   </p>
 </div>
 
@@ -36,7 +36,7 @@ This repository builds on [Bhoid's original Gemini Bridge](https://github.com/Co
 | **Paseo Planner–Coder Relay** | `npm run relay` (`scripts/relay.js`, `lib/relay.js`) automates a two-agent workflow: Gemini Enterprise plans in read-only mode (saved to `.bridge/plans/`), a fast coder agent implements in build mode, and an optional `--review` loop checks the diff and `--test` results. |
 | **Docker + noVNC Headless Mode** | Always-on containerized Chromium + Xvfb + noVNC + supervisord (`deploy/`) with persistent profile (`deploy/chrome-data/`), multi-tab `BRIDGE_URLS`, optional `noVNC_PASSWORD`, and `npm run docker:reset` / `docker:test`. |
 | **Background Service (macOS / Windows 11)** | `npm run service:install` runs the bridge in the background next to your own Chrome: a launchd LaunchAgent on macOS, a per-user Scheduled Task on Windows 11 (no admin, no NSSM). It starts at login, restarts after a crash, writes log files, and reads settings from an optional env file (`scripts/service/`). |
-| **Automated Test Suite** | 298 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
+| **Automated Test Suite** | 324 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
 
 ---
 
@@ -608,10 +608,16 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_THREADS_FILE` | `.bridge/threads.json` | Saved conversation threads restored after a restart, so continuations send only the delta (`0` disables) |
 | `BRIDGE_BUSY_WAIT_MS` | `180000` | How long a request waits for a busy tab (`tab_busy`) to free up before failing (`0` fails fast) |
 | `BRIDGE_QUOTA_COOLDOWN_MS` | `1800000` | After a Gemini Enterprise daily-quota error (HTTP 429 `quota_exceeded`), refuse new requests for this many ms without typing into the page (`0` = off) |
+| `BRIDGE_SUGGESTIONS` | `question` | Gemini Enterprise follow-up chips after an answer: `question` (default, a `question` tool call when the harness offers one), `text` (plain list appended to the reply), or `off` |
+| `BRIDGE_SUGGESTIONS_WAIT_MS` | `2500` | How long to wait for the follow-up chips to render after an answer (clamped to `0`–`10000` ms) |
 | `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
 | `PASEO_BIN` | `paseo` | Paseo executable path used by `npm run relay` |
 | `GEMINI_BRIDGE_ENV_FILE` | `~/.config/gemini-bridge/service.env` (macOS), `%APPDATA%\gemini-bridge\service.env` (Windows) | Env file the background service loads at each start |
 | `NODE_BIN` | `command -v node` | macOS `service:install` only: the node binary the LaunchAgent runs |
+
+### Follow-up suggestions
+
+After an answer, Gemini Enterprise shows clickable follow-up chips (“คำแนะนำ”). The extension reads them from the latest answer's shadow DOM, and the bridge carries them to the harness: when the request offers a `question` tool (with a `questions` parameter, as in opencode/Paseo), the reply ends with a synthesized `question` tool call so the harness shows buttons; otherwise the chips are appended to the reply as a plain-text list. Set `BRIDGE_SUGGESTIONS=text` to always use the text list, or `off` to ignore the chips. The same machinery answers a quota cooldown: while blocked, a `question` tool gets a “Reset & retry now / Keep waiting” button instead of a 429, and picking reset clears the cooldown and resends the original request.
 
 ---
 
@@ -680,7 +686,7 @@ The three input fields add up to the full transcript. Responses carry them in th
 ├── pwa/                      # Installable Control Panel server & static assets
 ├── scripts/                  # relay.js, make-pwa-icons.js, ask_hydrogen.py
 │   └── service/              # Background service: launch.js, macos/ (launchd), windows/ (Scheduled Task)
-├── test/                     # 298 unit & integration tests (node:test)
+├── test/                     # 324 unit & integration tests (node:test)
 ├── phone-bridge/             # Optional Android Termux / ADB offload scripts
 ├── skills/hydrogen/          # Google Antigravity /hydrogen skill
 └── examples/                 # Antigravity SDK integration example

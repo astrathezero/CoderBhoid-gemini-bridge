@@ -23,6 +23,7 @@ const anthropicApi = require('./lib/anthropic');
 const redactModule = require('./lib/redact');
 const withhold = require('./lib/withhold');
 const compact = require('./lib/compact');
+const suggestionsLib = require('./lib/suggestions');
 const pii = require('./lib/pii');
 const usageLib = require('./lib/usage');
 const { BlockedPromptStore, resolveBlockedDir } = require('./lib/blocked');
@@ -316,6 +317,10 @@ ENVIRONMENT:
                             typing anything) after Gemini Enterprise
                             reports the daily quota is used up
                             (default: 1800000, 0 = off)
+  BRIDGE_SUGGESTIONS        Gemini Enterprise follow-up chips: question
+                            (default) | text | off
+  BRIDGE_SUGGESTIONS_WAIT_MS how long to wait for the suggestion chips
+                            after an answer (default: 2500)
 
 ENDPOINTS:
   GET  /v1/models             OpenAI-compatible models list (Anthropic shape when an anthropic-version header is sent)
@@ -549,20 +554,89 @@ function noteQuotaExceeded(platform, err) {
   return err;
 }
 
+function quotaTimeLabel(until) {
+  const when = new Date(until);
+  const hh = String(when.getHours()).padStart(2, '0');
+  const mm = String(when.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function quotaBlockedMessage(platform, until) {
+  return `${quotaPlatformKey(platform)} daily quota reached; not sending until ${quotaTimeLabel(until)} (local) — set BRIDGE_QUOTA_COOLDOWN_MS=0 or restart the bridge to retry sooner`;
+}
+
 /** Throws the 429 the caller gets while the platform's quota cooldown runs. */
 function throwIfQuotaBlocked(platform) {
   const until = activeQuotaBlockedUntil(platform);
   if (!until) return;
-  const when = new Date(until);
-  const hh = String(when.getHours()).padStart(2, '0');
-  const mm = String(when.getMinutes()).padStart(2, '0');
-  const err = new BridgeError(
-    `${quotaPlatformKey(platform)} daily quota reached; not sending until ${hh}:${mm} (local) — set BRIDGE_QUOTA_COOLDOWN_MS=0 or restart the bridge to retry sooner`,
-    429,
-    'quota_exceeded'
-  );
+  const err = new BridgeError(quotaBlockedMessage(platform, until), 429, 'quota_exceeded');
   err.retryAfterSec = Math.max(1, Math.ceil((until - Date.now()) / 1000));
   throw err;
+}
+
+/** Synthetic completeChat()-shaped result answered locally, without typing into the webchat. */
+function localOut({ platform, content, toolCalls = [], finishReason = 'stop' }) {
+  const tokenUsage = {
+    input_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    output_tokens: 0,
+    transcript_tokens: 0,
+    sent_tokens: 0,
+    fix_tokens: 0,
+    estimated: true
+  };
+  return {
+    platform,
+    content,
+    toolCalls,
+    finishReason,
+    problems: [],
+    retries: 0,
+    threadMode: 'none',
+    sentText: '',
+    rawText: content,
+    tokenUsage,
+    usage: usageLib.toOpenAIUsage(tokenUsage),
+    model: null
+  };
+}
+
+/**
+ * Quota-cooldown gate for the HTTP handlers: a harness answer to the quota
+ * question clears the cooldown (reset) or waits (wait); while still blocked,
+ * a question tool turns the refusal into a button. Returns null to continue
+ * normally, { out } to reply locally, or { error } for the plain 429.
+ */
+function quotaGate({ platform, messages, tools, toolCallIdPrefix = 'call_' }) {
+  const ans = suggestionsLib.quotaAnswer(messages);
+  if (ans === 'reset') {
+    quotaBlockedUntil.delete(quotaPlatformKey(platform));
+    console.log('\x1b[33m[Bridge] quota cooldown cleared from the harness\x1b[0m');
+    return null;
+  }
+  if (ans === 'wait') {
+    const until = activeQuotaBlockedUntil(platform);
+    const content = until ? `โอเค รอจนถึง ${quotaTimeLabel(until)}` : 'cooldown หมดแล้ว ส่งข้อความใหม่ได้เลย';
+    return { out: localOut({ platform, content, toolCalls: [], finishReason: 'stop' }) };
+  }
+  const until = activeQuotaBlockedUntil(platform);
+  if (!until) return null;
+  const message = quotaBlockedMessage(platform, until);
+  if (suggestionsLib.suggestionsMode() !== 'off' && suggestionsLib.findQuestionTool(tools)) {
+    const call = {
+      id: newCallId(`${toolCallIdPrefix}${suggestionsLib.QUOTA_ID_TAG}`),
+      type: 'function',
+      function: { name: 'question', arguments: JSON.stringify(suggestionsLib.buildQuotaQuestionArgs(message)) }
+    };
+    return { out: localOut({ platform, content: message, toolCalls: [call], finishReason: 'tool_calls' }) };
+  }
+  try {
+    throwIfQuotaBlocked(platform);
+  } catch (err) {
+    return { error: err };
+  }
+  return null;
 }
 
 /** Blocked platforms for /api/status: { [platform]: { blockedUntil: ISO } }. */
@@ -1422,7 +1496,8 @@ async function dispatchPrompt(
     toolStyle = undefined,
     style = undefined,
     suppressModelLog = false,
-    strictTab = false
+    strictTab = false,
+    wantSuggestions = undefined
   } = {}
 ) {
   const resolvedDesired = resolveDesiredModel({ modelId, desiredModel }, modelId);
@@ -1501,6 +1576,9 @@ async function dispatchPrompt(
           safeMode: isSafeMode,
           thread,
           ...(effectiveDesired ? { desiredModel: effectiveDesired.variant } : {}),
+          ...(wantSuggestions && suggestionsLib.suggestionsMode() !== 'off'
+            ? { wantSuggestions: true, suggestionsWaitMs: suggestionsLib.suggestionsWaitMs() }
+            : {}),
           startTimeoutMs: START_TIMEOUT_MS,
           maxWaitMs: MAX_GENERATION_MS
         })
@@ -1609,7 +1687,7 @@ async function completeChat(payload, options = {}) {
   let logBreakdownTokens = null;
   let logThread = null;
   try {
-    const messages = Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : [];
+    const messages = suggestionsLib.stripQuotaMessages(Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : []);
     const toolChoice = payload.tool_choice;
     const offeredTools = Array.isArray(payload.tools) ? payload.tools : [];
     const parseTools = toolChoice === 'none' ? [] : offeredTools;
@@ -1802,6 +1880,10 @@ async function completeChat(payload, options = {}) {
     // A tab_busy refusal happens before anything is typed, so only an
     // attempt that succeeds or fails any other way counts as sent (for the
     // failed-request usage line in the catch below).
+    // Suggestion chips are only requested for the main send: once a prompt
+    // has actually been typed (success, or any non-busy failure), policy /
+    // compact retries and tool-call fix prompts get no chips.
+    let mainSuggestions = true;
     const sendOnce = async () => {
       const startedAt = Date.now();
       try {
@@ -1813,14 +1895,17 @@ async function completeChat(payload, options = {}) {
           toolStyle,
           modelId,
           desiredModel,
-          suppressModelLog: true
+          suppressModelLog: true,
+          wantSuggestions: mainSuggestions
         });
+        mainSuggestions = false;
         typedPrompts.push(promptText);
         // A refusal sentence in place of an answer is the same block as an
         // ERROR frame: raise it here so the retry below sees both.
         throwIfPolicyRefusal(r.text, r.platform || platform);
         return r;
       } catch (err) {
+        if (!isTabBusyError(err)) mainSuggestions = false;
         if (!isTabBusyError(err) && !typedPrompts.includes(promptText)) typedPrompts.push(promptText);
         if (err && err.type === 'content_policy') {
           err.elapsedMs = Date.now() - startedAt;
@@ -2035,6 +2120,28 @@ async function completeChat(payload, options = {}) {
       function: { name: c.name, arguments: JSON.stringify(c.arguments) }
     }));
 
+    // Gemini Enterprise follow-up chips from the main send: a question tool
+    // call when the harness offers one, otherwise a plain text list. Never
+    // on top of a reply that already carries real tool calls.
+    let content = parsed.content;
+    const suggestionChips = Array.isArray(result.suggestions)
+      ? result.suggestions.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim())
+      : [];
+    if (suggestionChips.length && toolCalls.length === 0 && promptBuilder.isGeminiEnterprisePlatform(platform)) {
+      const mode2 = suggestionsLib.suggestionsMode();
+      if (mode2 === 'question' && suggestionsLib.findQuestionTool(offeredTools)) {
+        toolCalls.push({
+          id: newCallId(`${options.toolCallIdPrefix || 'call_'}${suggestionsLib.SUGGESTION_ID_TAG}`),
+          type: 'function',
+          function: { name: 'question', arguments: JSON.stringify(suggestionsLib.buildQuestionArgs(suggestionChips)) }
+        });
+        console.log(`\x1b[90m[Suggestions] ${suggestionChips.length} chips -> question\x1b[0m`);
+      } else if (mode2 !== 'off') {
+        content = suggestionsLib.appendSuggestionsText(content, suggestionChips);
+        console.log(`\x1b[90m[Suggestions] ${suggestionChips.length} chips -> text\x1b[0m`);
+      }
+    }
+
     const threadRecorded = plan.mode !== 'current' && mode === 'auto';
     let recordedThread = null;
     if (threadRecorded) {
@@ -2043,7 +2150,7 @@ async function completeChat(payload, options = {}) {
         platform,
         desiredModel,
         transcriptChars: fullChars,
-        reply: { ids: toolCalls.map((c) => c.id), text: parsed.content }
+        reply: { ids: toolCalls.map((c) => c.id), text: content }
       });
       // Keep the on-disk threads in step so a restart continues this
       // conversation with a delta instead of a full-transcript resend.
@@ -2082,7 +2189,7 @@ async function completeChat(payload, options = {}) {
       desiredModel,
       desiredModelLabel: resolvedDesired ? resolvedDesired.label : null,
       model: result.model || (getTabForPlatform(platform) || {}).model || null,
-      content: parsed.content,
+      content,
       toolCalls,
       finishReason: toolCalls.length ? 'tool_calls' : 'stop',
       problems: parsed.problems,
@@ -2301,13 +2408,24 @@ async function handleChatCompletions(req, res) {
   }
   // Quota cooldown, checked before any streaming headers so even a
   // streaming request gets a real HTTP 429 (like the 503 above) instead
-  // of a 200 SSE stream carrying the error.
-  try {
-    throwIfQuotaBlocked(selection.platform);
-  } catch (err) {
-    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
-    sendJsonError(res, err.status || 429, err.message, err.type, err);
-    return;
+  // of a 200 SSE stream carrying the error. A harness answer to the quota
+  // question (reset/wait) is handled locally; while blocked, a question
+  // tool turns the refusal into a button instead of a 429.
+  let quotaOut = null;
+  {
+    const gate = quotaGate({
+      platform: selection.platform,
+      messages: Array.isArray(payload.messages) ? payload.messages : [],
+      tools: payload.tools,
+      toolCallIdPrefix: 'call_'
+    });
+    if (gate && gate.error) {
+      const err = gate.error;
+      logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+      sendJsonError(res, err.status || 429, err.message, err.type, err);
+      return;
+    }
+    if (gate && gate.out) quotaOut = gate.out;
   }
 
   console.log(
@@ -2331,7 +2449,7 @@ async function handleChatCompletions(req, res) {
   let out;
   let policyBlocked = false;
   try {
-    out = await completeChat(payload, { platform: selection.platform, toolStyle: toolStyleForPlatform(selection.platform), source: 'openai' });
+    out = quotaOut || (await completeChat(payload, { platform: selection.platform, toolStyle: toolStyleForPlatform(selection.platform), source: 'openai' }));
   } catch (err) {
     if (err.type === 'content_policy' && redactModule.policyBlockMode() === 'reply') {
       logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
@@ -2545,12 +2663,21 @@ async function handleAnthropicMessages(req, res) {
     return;
   }
   // Quota cooldown, before any streaming headers (see handleChatCompletions).
-  try {
-    throwIfQuotaBlocked(selection.platform);
-  } catch (err) {
-    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
-    sendAnthropicError(res, err.status || 429, 'rate_limit_error', err.message, err.retryAfterSec);
-    return;
+  let quotaOut = null;
+  {
+    const gate = quotaGate({
+      platform: selection.platform,
+      messages: Array.isArray(openAI.messages) ? openAI.messages : [],
+      tools: openAI.tools,
+      toolCallIdPrefix: 'toolu_'
+    });
+    if (gate && gate.error) {
+      const err = gate.error;
+      logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+      sendAnthropicError(res, err.status || 429, 'rate_limit_error', err.message, err.retryAfterSec);
+      return;
+    }
+    if (gate && gate.out) quotaOut = gate.out;
   }
 
   console.log(
@@ -2585,13 +2712,15 @@ async function handleAnthropicMessages(req, res) {
   let out;
   let policyBlocked = false;
   try {
-    out = await completeChat(openAI, {
-      platform: selection.platform,
-      modelId: requestedModel,
-      toolStyle: toolStyleForPlatform(selection.platform),
-      toolCallIdPrefix: 'toolu_',
-      source: 'anthropic'
-    });
+    out =
+      quotaOut ||
+      (await completeChat(openAI, {
+        platform: selection.platform,
+        modelId: requestedModel,
+        toolStyle: toolStyleForPlatform(selection.platform),
+        toolCallIdPrefix: 'toolu_',
+        source: 'anthropic'
+      }));
   } catch (err) {
     if (err.type === 'content_policy' && redactModule.policyBlockMode() === 'reply') {
       logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
@@ -2963,7 +3092,8 @@ function start() {
               p.resolve({
                 text: data.text || '',
                 url: data.url || null,
-                ...(typeof data.model === 'string' && data.model ? { model: data.model } : {})
+                ...(typeof data.model === 'string' && data.model ? { model: data.model } : {}),
+                ...(Array.isArray(data.suggestions) && data.suggestions.length ? { suggestions: data.suggestions } : {})
               }),
             ws
           );

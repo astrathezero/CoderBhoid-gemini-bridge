@@ -2841,6 +2841,66 @@
     return false;
   }
 
+  // Gemini Enterprise follow-up chips after an answer: real DOM inside the
+  // latest ucs-summary shadow root. The chip text is the button's own text
+  // nodes; element children such as md-icon ("prompt_suggestion") are skipped.
+  function latestSuggestionsWrapper() {
+    try {
+      const summaries = queryAllDeep('ucs-summary').filter((el) => !isInQuestionBlock(el));
+      if (!summaries.length) return null;
+      const el = summaries[summaries.length - 1];
+      const root = el.shadowRoot || el;
+      if (!root || typeof root.querySelector !== 'function') return null;
+      return root.querySelector('.suggestions-wrapper');
+    } catch {
+      return null;
+    }
+  }
+
+  function directTextOf(el) {
+    let text = '';
+    try {
+      const nodes = el && el.childNodes ? Array.from(el.childNodes) : [];
+      for (const node of nodes) {
+        if (node && node.nodeType === 3) text += node.nodeValue || node.textContent || '';
+      }
+    } catch {}
+    return text.replace(/\s+/g, ' ').trim();
+  }
+
+  function extractSuggestions() {
+    try {
+      const summaries = queryAllDeep('ucs-summary').filter((el) => !isInQuestionBlock(el));
+      if (!summaries.length) return [];
+      const el = summaries[summaries.length - 1];
+      const root = el.shadowRoot || el;
+      if (!root || typeof root.querySelectorAll !== 'function') return [];
+      let buttons = Array.from(root.querySelectorAll('.suggestions-wrapper .suggestion-button'));
+      const fromItems = !buttons.length;
+      if (fromItems) buttons = Array.from(root.querySelectorAll('.suggestion-item'));
+      const out = [];
+      const seen = new Set();
+      for (const btn of buttons) {
+        if (!btn) continue;
+        let text = directTextOf(btn);
+        if (!text && fromItems && typeof btn.querySelector === 'function') {
+          try {
+            const nested = btn.querySelector('.suggestion-button');
+            if (nested) text = directTextOf(nested);
+          } catch {}
+        }
+        text = text.slice(0, 300).trim();
+        if (!text || seen.has(text)) continue;
+        seen.add(text);
+        out.push(text);
+        if (out.length >= 6) break;
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
   // 6. Response Monitor
   // Resolves { ok: true, text } once a new reply has stopped changing, or
   // { ok: false, error } — never the previous reply, never a half-written one.
@@ -3580,7 +3640,44 @@
         if (Number.isFinite(result.elapsedMs)) monitorError.elapsedMs = result.elapsedMs;
         throw monitorError;
       }
-      sendToServer({ type: 'RESPONSE', id, text: result.text, url: location.href, model: currentAdapter.getModelName() });
+      let suggestions = [];
+      if (platform === 'Gemini Enterprise' && msg.wantSuggestions === true) {
+        try {
+          const requestedWait = Number(msg.suggestionsWaitMs);
+          const waitMs = Number.isFinite(requestedWait) ? Math.min(10000, Math.max(0, requestedWait)) : 2500;
+          const deadline = Date.now() + waitMs;
+          let lastKey = null;
+          for (;;) {
+            suggestions = extractSuggestions();
+            let loaded = false;
+            try {
+              const wrapper = latestSuggestionsWrapper();
+              if (wrapper) {
+                const cls = typeof wrapper.className === 'string' ? wrapper.className : '';
+                loaded =
+                  (wrapper.classList && typeof wrapper.classList.contains === 'function' && wrapper.classList.contains('suggestions-loaded')) ||
+                  (' ' + cls + ' ').includes(' suggestions-loaded ');
+              }
+            } catch {}
+            if (loaded && suggestions.length) break;
+            const key = JSON.stringify(suggestions);
+            if (suggestions.length && key === lastKey) break;
+            lastKey = key;
+            if (Date.now() >= deadline) break;
+            await sleep(Math.min(200, Math.max(0, deadline - Date.now())));
+          }
+        } catch {
+          suggestions = [];
+        }
+      }
+      sendToServer({
+        type: 'RESPONSE',
+        id,
+        text: result.text,
+        url: location.href,
+        model: currentAdapter.getModelName(),
+        ...(Array.isArray(suggestions) && suggestions.length ? { suggestions } : {})
+      });
     } catch (err) {
       const errReasons =
         err && Array.isArray(err.answerSkippedReasons)
