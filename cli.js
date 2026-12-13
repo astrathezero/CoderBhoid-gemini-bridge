@@ -1920,6 +1920,31 @@ async function completeChat(payload, options = {}) {
     // thread; an early block (the prompt itself) would only repeat.
     const policyRetry = redactModule.policyRetrySettings();
     let policyRetried = false;
+    // Switch this request to a new thread carrying the full transcript
+    // built from `msgs` (plus `extra` text at the end).
+    const switchToNewThread = (msgs, extra = '') => {
+      const rebuilt = promptBuilder.buildFullPrompt(msgs, {
+        tools: offeredTools,
+        toolChoice,
+        toolDoc: TOOL_DOC,
+        collectFile: null,
+        platform,
+        toolStyle,
+        style: toolStyle,
+        onBreakdown: () => {},
+        onRedact: () => {}
+      });
+      thread = { mode: 'new' };
+      plan = asNewThread(plan);
+      if (releaseThread) {
+        releaseThread();
+        releaseThread = null;
+      }
+      promptText = rebuilt + extra;
+      fullChars = promptText.length;
+      logPlanMode = 'new';
+      logThread = { mode: 'new', id: null, url: null };
+    };
     const sendPolicyAware = async () => {
       try {
         return await sendOnce();
@@ -1939,27 +1964,7 @@ async function completeChat(payload, options = {}) {
           const w = withhold.withholdMessages(messages);
           if (w.count > 0) {
             policyRetried = true;
-            const rebuilt = promptBuilder.buildFullPrompt(w.messages, {
-              tools: offeredTools,
-              toolChoice,
-              toolDoc: TOOL_DOC,
-              collectFile: null,
-              platform,
-              toolStyle,
-              style: toolStyle,
-              onBreakdown: () => {},
-              onRedact: () => {}
-            });
-            thread = { mode: 'new' };
-            plan = asNewThread(plan);
-            if (releaseThread) {
-              releaseThread();
-              releaseThread = null;
-            }
-            promptText = rebuilt;
-            fullChars = rebuilt.length;
-            logPlanMode = 'new';
-            logThread = { mode: 'new', id: null, url: null };
+            switchToNewThread(w.messages);
             console.log(
               `\x1b[33m[Bridge] ${platform} blocked the prompt; retrying once in a new thread with ${w.count} credential-related span(s) withheld\x1b[0m`
             );
@@ -1988,14 +1993,30 @@ async function completeChat(payload, options = {}) {
         const hint = `\n\n${promptBuilder.REPLY_BLOCKED_HINT}`;
         promptText += hint;
         fullChars += hint.length;
+        const wasNewThread = thread.mode === 'new';
         try {
           return await sendOnce();
         } catch (again) {
-          if (again && again.type === 'content_policy') {
-            again.policyRetried = true;
-            again.likelyReplyBlock = true;
+          if (!again || again.type !== 'content_policy') throw again;
+          again.policyRetried = true;
+          again.likelyReplyBlock = true;
+          // Blocked again in the same thread: the thread's own history can
+          // keep tripping the policy while a fresh thread with the same
+          // transcript passes. Try that once, credential lines withheld.
+          if (wasNewThread) throw again;
+          const msgs = withhold.withholdEnabled() ? withhold.withholdMessages(messages).messages : messages;
+          switchToNewThread(msgs, hint);
+          console.log(`\x1b[33m[Bridge] ${platform} blocked the reply again in the same thread; retrying once in a new thread\x1b[0m`);
+          logActivity('system', { message: `${platform} blocked the reply again; retrying once in a new thread.` });
+          try {
+            return await sendOnce();
+          } catch (third) {
+            if (third && third.type === 'content_policy') {
+              third.policyRetried = true;
+              third.likelyReplyBlock = true;
+            }
+            throw third;
           }
-          throw again;
         }
       }
     };

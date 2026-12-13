@@ -634,6 +634,38 @@ test('reply text seen before a block marks it a reply block (retried even when f
 
 /* ---------------- withheld retry: credential-handling lines ---------------- */
 
+test('a reply retry blocked again in a continued thread falls back once to a new thread with the hint', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '300', BRIDGE_POLICY_WITHHOLD: '1' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s19', [
+    { text: 'first answer' },
+    { delayMs: 400, block: true },
+    { delayMs: 400, block: true },
+    { text: 'third try passed' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const first = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: [{ role: 'user', content: 'first question' }] });
+  assert.equal(first.status, 200, first.text);
+  const r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [
+      { role: 'user', content: 'first question' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'user', content: 'second question' }
+    ]
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.choices[0].message.content, 'third try passed');
+  assert.equal(tab.prompts.length, 4);
+  assert.notEqual(tab.prompts[1].thread.mode, 'new', 'second request continues the thread');
+  assert.deepEqual(tab.prompts[2].thread, tab.prompts[1].thread, 'first retry stays in the thread');
+  assert.equal(tab.prompts[3].thread.mode, 'new', 'second retry moves to a new thread');
+  assert.ok(tab.prompts[3].text.includes('first question'), 'new thread carries the full transcript');
+  assert.ok(tab.prompts[3].text.endsWith(REPLY_BLOCKED_HINT), 'new thread carries the hint');
+});
+
 test('a late block with no reply text also skips the withheld retry and resends with the hint', { timeout: 60000 }, async (t) => {
   const { WITHHELD_MARKER } = require('../lib/withhold');
   const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '300', BRIDGE_POLICY_WITHHOLD: '1' });
