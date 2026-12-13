@@ -214,6 +214,33 @@ test('an unusable tool call is sent back to the webchat to fix before the harnes
   });
 });
 
+test('valid tool calls in a partially broken reply are kept while only the broken one is retried', async () => {
+  await withBridge(async ({ port, tab }) => {
+    tab.replies.push([
+      'Checking first.',
+      '```tool_call',
+      '{"name":"read_file","arguments":{"path":"a.txt"}}',
+      '```',
+      '```tool_call',
+      '{"name":"read_file","arguments":{"path": }',
+      '```'
+    ].join('\n'));
+    tab.replies.push([
+      '```tool_call',
+      '{"name":"read_file","arguments":{"path":"b.txt"}}',
+      '```'
+    ].join('\n'));
+    const j = JSON.parse((await post(port, { messages: [sys, user], tools: TOOLS })).body);
+    const m = j.choices[0].message;
+    assert.equal(j.choices[0].finish_reason, 'tool_calls');
+    assert.equal(m.content, 'Checking first.');
+    assert.equal(m.tool_calls.length, 2);
+    assert.deepEqual(JSON.parse(m.tool_calls[0].function.arguments), { path: 'a.txt' });
+    assert.deepEqual(JSON.parse(m.tool_calls[1].function.arguments), { path: 'b.txt' });
+    assert.match(tab.prompts[1].text, /Already accepted \(do not repeat\): read_file/);
+  });
+});
+
 test('streaming: role, content and tool_calls chunks, then finish_reason, usage and [DONE]', async () => {
   await withBridge(async ({ port, tab }) => {
     tab.replies.push('Let me check.\n\n```tool_call\n{"name":"read_file","arguments":{"path":"a.txt"}}\n```');

@@ -2084,12 +2084,30 @@ async function completeChat(payload, options = {}) {
     logServedModel = result.model || null;
     throwIfPolicyRefusal(result.text, platform);
     let parsed = parseToolCalls(result.text, parseTools);
+    const keptCalls = [];
+    const keptKeys = new Set();
+    const contentParts = [];
+    if (parsed.content) contentParts.push(parsed.content);
+    const addCalls = (list) => {
+      for (const c of list || []) {
+        const key = `${c.name}\0${JSON.stringify(c.arguments)}`;
+        if (keptKeys.has(key)) continue;
+        keptKeys.add(key);
+        keptCalls.push(c);
+      }
+    };
     let retries = 0;
     while (parsed.problems.length && retries < TOOL_RETRIES) {
+      addCalls(parsed.validCalls);
       retries++;
       console.log(`\x1b[33m[Tool Call Fix ${retries}/${TOOL_RETRIES}]\x1b[0m ${parsed.problems.join(' | ')}`);
       logActivity('system', { message: `Asked the webchat to fix its tool call: ${parsed.problems.join(' ')}` });
-      const fixPrompt = promptBuilder.buildCorrection(parsed.problems, parseTools, { platform, toolStyle, style: toolStyle });
+      const fixPrompt = promptBuilder.buildCorrection(parsed.problems, parseTools, {
+        platform,
+        toolStyle,
+        style: toolStyle,
+        keptCalls
+      });
       fixPrompts.push(fixPrompt);
       try {
         result = await dispatchPrompt(fixPrompt, [], {
@@ -2112,9 +2130,16 @@ async function completeChat(payload, options = {}) {
       replies.push(result.text || '');
       throwIfPolicyRefusal(result.text, platform);
       parsed = parseToolCalls(result.text, parseTools);
+      if (parsed.content) contentParts.push(parsed.content);
     }
+    const finalCalls = retries > 0
+      ? (() => {
+          addCalls(parsed.problems.length && keptCalls.length ? parsed.validCalls : parsed.calls);
+          return keptCalls;
+        })()
+      : parsed.calls;
 
-    const toolCalls = parsed.calls.map((c) => ({
+    const toolCalls = finalCalls.map((c) => ({
       id: newCallId(options.toolCallIdPrefix || 'call_'),
       type: 'function',
       function: { name: c.name, arguments: JSON.stringify(c.arguments) }
@@ -2123,7 +2148,7 @@ async function completeChat(payload, options = {}) {
     // Gemini Enterprise follow-up chips from the main send: a question tool
     // call when the harness offers one, otherwise a plain text list. Never
     // on top of a reply that already carries real tool calls.
-    let content = parsed.content;
+    let content = retries > 0 ? contentParts.join('\n\n').trim() : parsed.content;
     const suggestionChips = Array.isArray(result.suggestions)
       ? result.suggestions.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim())
       : [];

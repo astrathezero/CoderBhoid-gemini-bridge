@@ -118,6 +118,10 @@ test('script style correction: my script could not use your last command', () =>
   // Same wording via an options object and via the Enterprise platform (auto).
   assert.equal(buildCorrection(['bad'], TOOLS, { style: 'script' }), text.replace('the JSON was not valid', 'bad'));
   assert.match(buildCorrection(['bad'], TOOLS, { platform: 'Gemini Enterprise' }), /My script could not use/);
+
+  const withKept = buildCorrection(['bad'], TOOLS, { style: 'script', keptCalls: [{ name: 'read_file' }] });
+  assert.match(withKept, /Already accepted \(do not repeat\): read_file\. Fix only the failed command\(s\) above\./);
+  assertClean(withKept);
 });
 
 test('script style tool-choice lines use command wording', () => {
