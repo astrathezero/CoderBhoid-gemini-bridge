@@ -9,7 +9,7 @@
     <a href="https://github.com/astrathezero/CoderBhoid-gemini-bridge"><img src="https://img.shields.io/badge/extension-v1.2.0-EC5E27?style=for-the-badge" alt="Extension Version" /></a>
     <a href="https://github.com/CoderBhoid/gemini-bridge"><img src="https://img.shields.io/badge/upstream-CoderBhoid%2Fgemini--bridge-7C3AED?style=for-the-badge&logo=github" alt="Upstream" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License" /></a>
-    <img src="https://img.shields.io/badge/tests-196%20passing-brightgreen?style=for-the-badge" alt="Tests" />
+    <img src="https://img.shields.io/badge/tests-298%20passing-brightgreen?style=for-the-badge" alt="Tests" />
   </p>
 </div>
 
@@ -36,7 +36,7 @@ This repository builds on [Bhoid's original Gemini Bridge](https://github.com/Co
 | **Paseo Planner–Coder Relay** | `npm run relay` (`scripts/relay.js`, `lib/relay.js`) automates a two-agent workflow: Gemini Enterprise plans in read-only mode (saved to `.bridge/plans/`), a fast coder agent implements in build mode, and an optional `--review` loop checks the diff and `--test` results. |
 | **Docker + noVNC Headless Mode** | Always-on containerized Chromium + Xvfb + noVNC + supervisord (`deploy/`) with persistent profile (`deploy/chrome-data/`), multi-tab `BRIDGE_URLS`, optional `noVNC_PASSWORD`, and `npm run docker:reset` / `docker:test`. |
 | **Background Service (macOS / Windows 11)** | `npm run service:install` runs the bridge in the background next to your own Chrome: a launchd LaunchAgent on macOS, a per-user Scheduled Task on Windows 11 (no admin, no NSSM). It starts at login, restarts after a crash, writes log files, and reads settings from an optional env file (`scripts/service/`). |
-| **Automated Test Suite** | 196 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
+| **Automated Test Suite** | 298 unit and integration tests under `test/` (`npm test`) covering routing, Anthropic API, Enterprise adapter, markdown extraction, secret redaction, thread management, tool-call parsing/repair, and relay workflows. |
 
 ---
 
@@ -306,6 +306,8 @@ Before any prompt reaches a webchat, the bridge redacts secrets inside tool resu
 - For Gemini Enterprise only, redaction is stricter, because its DLP policy blocks the whole prompt over test fixtures: string literals compared against a sensitive name (`password === "hunter2-secret"`) and every quoted username/password value (`username: 'e2eadmin'`, `"password" => "x"`) are redacted too. `BRIDGE_REDACT_STRICT=0` turns this off, `1` applies it to every platform.
 - Disable with `BRIDGE_REDACT_SECRETS=0`.
 - If Gemini Enterprise still blocks a prompt (`ucs-banned-answer` / `CUSTOMER_POLICY_VIOLATION` / security-policy refusal in English or Thai), the bridge fails fast instead of waiting for a timeout. By default (`BRIDGE_POLICY_BLOCK=reply`) it reports the block to the calling agent as a normal, successful reply — OpenAI `finish_reason: "content_filter"` / Anthropic `stop_reason: "refusal"`, with an `X-Bridge-Policy-Block: content_policy` header on non-streaming responses — carrying a notice that the organization's security policy rejected the prompt (likely personal data or credentials in a tool result) and advising narrower reads or asking the user, so the agent's model can change approach instead of surfacing an opaque API failure. Set `BRIDGE_POLICY_BLOCK=error` to restore the original behaviour: the request fails with **HTTP 400** (`content_policy`). On a policy block, if non-system messages contain credential-handling lines, the bridge also resends once in a new thread with those lines withheld (`BRIDGE_POLICY_WITHHOLD=0` disables this).
+
+**Oversized conversations (`PROMPT_TOO_LARGE`, `lib/compact.js`).** Gemini Enterprise rejects a turn when the webchat conversation grows past its maximum context size (`400 FAILED_PRECONDITION (PROMPT_TOO_LARGE)`). Instead of failing as a generic 502 the harness would retry verbatim forever, the bridge caps the conversation proactively (`BRIDGE_MAX_CONTEXT_CHARS`, default 480000 chars; `0` disables): over the limit it starts a new thread with a compacted transcript — old tool results trimmed (`BRIDGE_COMPACT_TOOL_RESULT_CHARS`, default 20000), oldest middle messages dropped with a `[gemini-bridge: N earlier messages were left out…]` note, down to `BRIDGE_COMPACT_CHARS` (default 240000). If Enterprise still rejects a prompt as too large, the bridge retries once automatically in a new thread with a compacted transcript (shrinking a failed new-thread attempt further); a second rejection fails with HTTP 400 `invalid_request_error` / `context_length_exceeded` and a "Prompt is too long…" message so harnesses stop instead of resending the same oversized request.
 
 Thai ID and bank numbers are masked reversibly (`lib/pii.js`): standalone 13-digit Thai national/tax IDs (plain or dashed `1-1005-00123-45-6`) and Thai bank accounts (`123-4-56789-0`) are replaced with deterministic `PII_ID_…` / `PII_ACCT_…` tokens before the prompt reaches Gemini Enterprise, and restored in the model's reply so tool calls still work. This is on by default only for Gemini Enterprise; set `BRIDGE_MASK_PII=1` to force it everywhere or `BRIDGE_MASK_PII=0` to turn it off. Note that any standalone 13-digit run matches — including millisecond timestamps — which round-trip harmlessly through the same vault.
 
@@ -584,6 +586,9 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_NO_REPL` | `0` | Set `1` to disable interactive CLI prompt (same as `--no-repl`) |
 | `BRIDGE_DEFAULT_PLATFORM` | _(unset)_ | Default tab for unqualified model IDs (`Gemini`, `Gemini Enterprise`, `ChatGPT`, `Claude`) |
 | `BRIDGE_THREAD_MODE` | `auto` | Same as `--thread-mode` (`auto`, `new`, `current`) |
+| `BRIDGE_MAX_CONTEXT_CHARS` | `480000` | Conversation chars over which the bridge proactively starts a new thread with a compacted transcript instead of continuing the oversized webchat conversation (`0` disables the proactive cap) |
+| `BRIDGE_COMPACT_CHARS` | `240000` | Target size of a compacted transcript after exceeding the context limit or a `PROMPT_TOO_LARGE` rejection |
+| `BRIDGE_COMPACT_TOOL_RESULT_CHARS` | `20000` | Max chars kept from older tool results when compacting a transcript |
 | `BRIDGE_TOOL_STYLE` | `auto` | Tool-call prompt wording: `auto` (`script` for Enterprise, `protocol` for others), `script`, or `protocol` |
 | `BRIDGE_TOOL_RETRIES` | `2` | Self-repair attempts for malformed tool calls |
 | `BRIDGE_TAB_WAIT_MS` | `10000` | Wait time for target tab to (re)connect before HTTP 503 |
@@ -675,7 +680,7 @@ The three input fields add up to the full transcript. Responses carry them in th
 ├── pwa/                      # Installable Control Panel server & static assets
 ├── scripts/                  # relay.js, make-pwa-icons.js, ask_hydrogen.py
 │   └── service/              # Background service: launch.js, macos/ (launchd), windows/ (Scheduled Task)
-├── test/                     # 196 unit & integration tests (node:test)
+├── test/                     # 298 unit & integration tests (node:test)
 ├── phone-bridge/             # Optional Android Termux / ADB offload scripts
 ├── skills/hydrogen/          # Google Antigravity /hydrogen skill
 └── examples/                 # Antigravity SDK integration example

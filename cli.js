@@ -22,6 +22,7 @@ const routing = require('./lib/routing');
 const anthropicApi = require('./lib/anthropic');
 const redactModule = require('./lib/redact');
 const withhold = require('./lib/withhold');
+const compact = require('./lib/compact');
 const pii = require('./lib/pii');
 const usageLib = require('./lib/usage');
 const { BlockedPromptStore, resolveBlockedDir } = require('./lib/blocked');
@@ -270,6 +271,9 @@ ENVIRONMENT:
   BRIDGE_TAB_WAIT_MS        how long a request waits for the target webchat
                             tab to (re)connect before failing 503 (default: 10000)
   BRIDGE_THREAD_MODE        same as --thread-mode
+  BRIDGE_MAX_CONTEXT_CHARS  conversation chars over which the bridge starts a new thread with a compacted transcript (default: 480000, 0 = off)
+  BRIDGE_COMPACT_CHARS      target size of a compacted transcript after exceeding the context limit or PROMPT_TOO_LARGE (default: 240000)
+  BRIDGE_COMPACT_TOOL_RESULT_CHARS max chars kept from older tool results when compacting (default: 20000)
   BRIDGE_TOOL_RETRIES       times to ask the webchat to fix an unusable tool call (default: 2)
   BRIDGE_TOOL_STYLE         prompt wording for tool calls: auto (default; script
                             for Gemini Enterprise, protocol for the others),
@@ -611,6 +615,12 @@ function bridgeErrorForExtensionError(data, platform) {
     ...(data && Array.isArray(data.reasons) ? data.reasons : [])
   ]);
   const taggedType = data && typeof data.errorType === 'string' ? data.errorType : data && typeof data.code === 'string' ? data.code : null;
+  if (
+    taggedType === 'prompt_too_large' ||
+    ((!platform || promptBuilder.isGeminiEnterprisePlatform(platform)) && compact.isPromptTooLargeMessage(message))
+  ) {
+    return new BridgeError(message, 400, 'prompt_too_large');
+  }
   const taggedQuota = Boolean(data && (data.errorType === 'quota_exceeded' || data.code === 'quota_exceeded'));
   const textIsQuota =
     Boolean(platform) &&
@@ -1674,7 +1684,7 @@ async function completeChat(payload, options = {}) {
     const priorChars = canSkipFull
       ? priorThread.transcriptChars + ((priorThread.reply && priorThread.reply.text) || '').length
       : 0;
-    const fullText = canSkipFull ? '' : promptBuilder.buildFullPrompt(messages, {
+    let fullText = canSkipFull ? '' : promptBuilder.buildFullPrompt(messages, {
       tools: offeredTools,
       toolChoice,
       toolDoc: TOOL_DOC,
@@ -1723,6 +1733,47 @@ async function completeChat(payload, options = {}) {
 
     const redactedSecretsCount =
       (plan.mode === 'continue' ? deltaRedacted : fullRedacted) + redactResolvedTextFiles(files);
+
+    // Proactive cap: a webchat conversation holding more than the limit
+    // would be rejected (PROMPT_TOO_LARGE), so start a new thread with a
+    // compacted transcript instead of typing the delta into it.
+    const limits = compact.contextLimits();
+    const buildCompacted = (budget) => {
+      const c = compact.compactMessages(messages, { budgetChars: budget, toolResultChars: limits.toolResultChars });
+      const text = promptBuilder.buildFullPrompt(c.messages, {
+        tools: offeredTools,
+        toolChoice,
+        toolDoc: TOOL_DOC,
+        collectFile: null,
+        platform,
+        toolStyle,
+        style: toolStyle,
+        onBreakdown: () => {},
+        onRedact: () => {}
+      });
+      return { text, ...c };
+    };
+    if (
+      limits.maxChars > 0 &&
+      ((plan.mode === 'continue' && fullChars > limits.maxChars) ||
+        (plan.mode !== 'continue' && promptText.length > limits.maxChars))
+    ) {
+      const rebuilt = buildCompacted(limits.compactChars);
+      const wouldReach = fullChars;
+      thread = { mode: 'new' };
+      plan = asNewThread(plan);
+      if (releaseThread) {
+        releaseThread();
+        releaseThread = null;
+      }
+      promptText = rebuilt.text;
+      fullChars = rebuilt.text.length;
+      fullText = rebuilt.text;
+      const msg = `${platform}: conversation would reach ${wouldReach} chars (limit ${limits.maxChars}); starting a new thread with a compacted transcript (${rebuilt.dropped} messages left out, ${rebuilt.trimmed} tool results trimmed, ${rebuilt.text.length} chars)`;
+      console.log(`\x1b[33m[Bridge] ${msg}\x1b[0m`);
+      logActivity('system', { message: msg });
+    }
+
     if (redactedSecretsCount) {
       console.log(`\x1b[36m[Bridge] redacted ${redactedSecretsCount} secret(s)\x1b[0m`);
     }
@@ -1784,7 +1835,7 @@ async function completeChat(payload, options = {}) {
     // thread; an early block (the prompt itself) would only repeat.
     const policyRetry = redactModule.policyRetrySettings();
     let policyRetried = false;
-    const sendMain = async () => {
+    const sendPolicyAware = async () => {
       try {
         return await sendOnce();
       } catch (err) {
@@ -1850,6 +1901,53 @@ async function completeChat(payload, options = {}) {
           if (again && again.type === 'content_policy') {
             again.policyRetried = true;
             again.likelyReplyBlock = true;
+          }
+          throw again;
+        }
+      }
+    };
+    // Prompt-too-large retry: the webchat rejected the prompt outright
+    // because the conversation exceeds its size limit. Resend once in a
+    // new thread with a compacted transcript; a second rejection becomes
+    // a 400 prompt_too_large error instead of an endless retry by the
+    // harness.
+    let compactRetried = false;
+    const sendMain = async () => {
+      try {
+        return await sendPolicyAware();
+      } catch (err) {
+        if (!err || err.type !== 'prompt_too_large') throw err;
+        if (compactRetried) {
+          err.detail = err.message;
+          err.message = compact.PROMPT_TOO_LARGE_MESSAGE;
+          throw err;
+        }
+        compactRetried = true;
+        const budget =
+          thread.mode === 'new'
+            ? Math.min(limits.compactChars, Math.floor(promptText.length * 0.6))
+            : limits.compactChars;
+        const rebuilt = buildCompacted(budget);
+        const msg = `${platform} said the prompt is too large; retrying once in a new thread with a compacted transcript (${rebuilt.dropped} messages left out, ${rebuilt.trimmed} tool results trimmed, ${rebuilt.text.length} chars)`;
+        thread = { mode: 'new' };
+        plan = asNewThread(plan);
+        if (releaseThread) {
+          releaseThread();
+          releaseThread = null;
+        }
+        promptText = rebuilt.text;
+        fullChars = rebuilt.text.length;
+        fullText = rebuilt.text;
+        logPlanMode = 'new';
+        logThread = { mode: 'new', id: null, url: null };
+        console.log(`\x1b[33m[Bridge] ${msg}\x1b[0m`);
+        logActivity('system', { message: msg });
+        try {
+          return await sendPolicyAware();
+        } catch (again) {
+          if (again && again.type === 'prompt_too_large') {
+            again.detail = again.message;
+            again.message = compact.PROMPT_TOO_LARGE_MESSAGE;
           }
           throw again;
         }
@@ -2165,6 +2263,10 @@ function sendJsonError(res, status, message, type, opts = {}) {
     error.type = 'rate_limit_exceeded';
     error.code = 'quota_exceeded';
   }
+  if (type === 'prompt_too_large') {
+    error.type = 'invalid_request_error';
+    error.code = 'context_length_exceeded';
+  }
   const headers = { 'Content-Type': 'application/json' };
   const retryAfterSec = opts && opts.retryAfterSec;
   if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
@@ -2248,6 +2350,10 @@ async function handleChatCompletions(req, res) {
         if (errType === 'quota_exceeded' || err.status === 429) {
           errType = 'rate_limit_exceeded';
           errCode = 'quota_exceeded';
+        }
+        if (errType === 'prompt_too_large') {
+          errType = 'invalid_request_error';
+          errCode = 'context_length_exceeded';
         }
         res.write(`data: ${JSON.stringify({ error: { message: err.message, type: errType, code: errCode } })}\n\n`);
         res.write('data: [DONE]\n\n');
@@ -2373,6 +2479,7 @@ function sendAnthropicError(res, status, type, message, retryAfterSec) {
 
 /** Anthropic error mapping: content_policy passes through; 400 invalid, 429 rate_limit_error, 503 overloaded, everything else (incl. timeouts) api_error/500. */
 function anthropicErrorFor(err) {
+  if (err && err.type === 'prompt_too_large') return { status: 400, type: 'invalid_request_error' };
   if (err && err.type === 'content_policy') return { status: err.status || 400, type: 'content_policy' };
   if (err && (err.type === 'quota_exceeded' || err.status === 429)) return { status: 429, type: 'rate_limit_error' };
   const status = err && err.status;

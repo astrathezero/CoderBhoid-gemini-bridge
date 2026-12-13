@@ -470,6 +470,55 @@
     return results;
   }
 
+  // Gemini Enterprise shows a "prompt too large" error instead of an
+  // answer when the conversation exceeds its size limit. The text is a
+  // short heading/detail node, never the user's own typed prompt.
+  function findPromptTooLargeText() {
+    try {
+      for (const root of getSearchRoots(document)) {
+        if (!root) continue;
+        let walker = null;
+        try {
+          walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        } catch {
+          continue;
+        }
+        if (!walker) continue;
+        let node = walker.nextNode();
+        while (node) {
+          const text = String(node.nodeValue || node.textContent || '').trim();
+          if (text && text.length <= 400 && /PROMPT_TOO_LARGE|ขนาดเกินขีดจำกัด/.test(text)) {
+            const parent =
+              node.parentElement || (node.parentNode && node.parentNode.nodeType === 1 ? node.parentNode : null);
+            let skip = false;
+            if (parent) {
+              try {
+                if (isInQuestionBlock(parent)) skip = true;
+              } catch {}
+              let cur = parent;
+              for (let depth = 0; cur && !skip && depth < 20; depth++) {
+                const tag = typeof cur.tagName === 'string' ? cur.tagName.toUpperCase() : '';
+                if (tag === 'TEXTAREA' || tag === 'INPUT') skip = true;
+                else if (cur.isContentEditable === true) skip = true;
+                else if (
+                  typeof cur.getAttribute === 'function' &&
+                  cur.getAttribute('contenteditable') !== null &&
+                  cur.getAttribute('contenteditable') !== 'false'
+                ) {
+                  skip = true;
+                }
+                cur = deepParent(cur);
+              }
+            }
+            if (!skip) return text;
+          }
+          node = walker.nextNode();
+        }
+      }
+    } catch {}
+    return null;
+  }
+
   function queryDeep(selector, root = document) {
     if (root && typeof root.querySelector === 'function') {
       try {
@@ -2856,6 +2905,20 @@
         if (mutationObserver) {
           try {
             mutationObserver.disconnect();
+          } catch {}
+        }
+        if (platform === 'Gemini Enterprise' && result && result.ok === false && !result.errorType) {
+          try {
+            const hit = findPromptTooLargeText();
+            if (hit) {
+              result = {
+                ...result,
+                ok: false,
+                error: 'Gemini Enterprise rejected the prompt as too large (PROMPT_TOO_LARGE): ' + hit,
+                errorType: 'prompt_too_large',
+                code: 'prompt_too_large'
+              };
+            }
           } catch {}
         }
         resolve(result);
