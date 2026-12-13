@@ -1932,7 +1932,9 @@ async function completeChat(payload, options = {}) {
         // Credential-handling code in the prompt (e.g. a pasted file header
         // mentioning a client secret) blocks even though redaction leaves
         // it alone: withhold those lines and resend once in a new thread.
-        if (!policyRetried && withhold.withholdEnabled()) {
+        // Skipped when the model had already started replying: the prompt
+        // passed, so withholding from it cannot help.
+        if (!policyRetried && !sawReply && withhold.withholdEnabled()) {
           const w = withhold.withholdMessages(messages);
           if (w.count > 0) {
             policyRetried = true;
@@ -1980,6 +1982,11 @@ async function completeChat(payload, options = {}) {
           `\x1b[33m[Bridge] ${platform} blocked the reply after ${Math.round(err.elapsedMs / 1000)}s (likely the model's own reply); retrying once\x1b[0m`
         );
         logActivity('system', { message: `${platform} blocked the model's reply; retrying once.` });
+        // Tell the model why: the usual cause is personal data it wrote
+        // itself (test IDs, names with pay), which a bare resend repeats.
+        const hint = `\n\n${promptBuilder.REPLY_BLOCKED_HINT}`;
+        promptText += hint;
+        fullChars += hint.length;
         try {
           return await sendOnce();
         } catch (again) {

@@ -8,6 +8,7 @@ const { spawn } = require('child_process');
 const WebSocket = require('ws');
 const anthropic = require('../lib/anthropic');
 const { policyBlockMode, policyBlockNotice } = require('../lib/redact');
+const { REPLY_BLOCKED_HINT } = require('../lib/prompt');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -564,7 +565,7 @@ test('a late block (likely the reply) is retried once; an early block (the promp
   assert.equal(r.json.choices[0].message.content, 'second try passed');
   assert.equal(r.headers.get('x-bridge-policy-block'), null);
   assert.equal(tab.prompts.length, 2);
-  assert.equal(tab.prompts[1].text, tab.prompts[0].text, 'the retry resends the same prompt');
+  assert.equal(tab.prompts[1].text, `${tab.prompts[0].text}\n\n${REPLY_BLOCKED_HINT}`, 'the retry resends the prompt with the placeholder-data hint');
   await waitFor(base, async () => bridge.output().includes('blocked the reply after 0s'), 'retry log line');
   tab.ws.close();
   await waitFor(base, async () => (await getStatus(base)).tabs.length === 0, 'tab gone');
@@ -633,6 +634,32 @@ test('reply text seen before a block marks it a reply block (retried even when f
 
 /* ---------------- withheld retry: credential-handling lines ---------------- */
 
+test('a block after reply text skips the withheld retry and resends into the same thread with the hint', { timeout: 60000 }, async (t) => {
+  const { WITHHELD_MARKER } = require('../lib/withhold');
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '60000', BRIDGE_POLICY_WITHHOLD: '1' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s17', [
+    { block: true, partialReply: 'national_id => 1101700203451' },
+    { text: 'second try passed' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [
+      { role: 'user', content: 'summarize the file you read' },
+      { role: 'tool', tool_call_id: 'call_1', content: "$clientSecret = getenv('X');\n$other = 1;" }
+    ]
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.choices[0].message.content, 'second try passed');
+  assert.equal(tab.prompts.length, 2);
+  assert.ok(!tab.prompts[1].text.includes(WITHHELD_MARKER), 'nothing withheld: the prompt itself passed');
+  assert.ok(tab.prompts[1].text.endsWith(REPLY_BLOCKED_HINT), 'retry carries the placeholder-data hint');
+  assert.deepEqual(tab.prompts[1].thread, tab.prompts[0].thread, 'the retry stays in the same thread');
+});
+
 const RISKY_MESSAGES = [
   { role: 'user', content: 'summarize the file you read' },
   { role: 'tool', tool_call_id: 'call_1', content: "$clientSecret = getenv('X');\n$other = 1;" }
@@ -698,7 +725,7 @@ test('a request with nothing risky behaves as before (late block retried into th
   assert.equal(r.status, 200, r.text);
   assert.equal(r.json.choices[0].message.content, 'second try passed');
   assert.equal(tab.prompts.length, 2);
-  assert.equal(tab.prompts[1].text, tab.prompts[0].text, 'the retry resends the same prompt');
+  assert.equal(tab.prompts[1].text, `${tab.prompts[0].text}\n\n${REPLY_BLOCKED_HINT}`, 'the retry resends the prompt with the placeholder-data hint');
   assert.deepEqual(tab.prompts[1].thread, tab.prompts[0].thread, 'the retry stays in the same thread');
 });
 

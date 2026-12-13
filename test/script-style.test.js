@@ -70,6 +70,7 @@ test('script style full prompt: format, command list, script vocabulary only', (
   assert.match(text, /stop and wait for the output/);
   assert.match(text, /Write only the commands listed below/);
   assert.match(text, /answer normally without a tool_call block/);
+  assert.match(text, /use obvious placeholders for personal data/);
   assert.match(text, /### read_file\nRead a file\nParameters \(JSON Schema\):/);
   assert.match(text, /### write_file\nWrite a file\nParameters \(JSON Schema\):/);
   assert.match(text, /\[Notes from my app\]:\nYou help with my notes\./);
