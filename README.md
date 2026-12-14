@@ -6,7 +6,7 @@
     Extended by <strong>AstraTheZero</strong> (<a href="https://github.com/astrathezero">@astrathezero</a>)
   </p>
   <p>
-    <a href="https://github.com/astrathezero/CoderBhoid-gemini-bridge"><img src="https://img.shields.io/badge/extension-v1.2.3-EC5E27?style=for-the-badge" alt="Extension Version" /></a>
+    <a href="https://github.com/astrathezero/gemini-enterprise-bridge"><img src="https://img.shields.io/badge/extension-v1.2.3-EC5E27?style=for-the-badge" alt="Extension Version" /></a>
     <a href="https://github.com/CoderBhoid/gemini-bridge"><img src="https://img.shields.io/badge/upstream-CoderBhoid%2Fgemini--bridge-7C3AED?style=for-the-badge&logo=github" alt="Upstream" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License" /></a>
     <img src="https://img.shields.io/badge/tests-329%20passing-brightgreen?style=for-the-badge" alt="Tests" />
@@ -97,8 +97,8 @@ flowchart TD
 
 ### 1. Clone and Install
 ```bash
-git clone https://github.com/astrathezero/CoderBhoid-gemini-bridge.git
-cd CoderBhoid-gemini-bridge
+git clone https://github.com/astrathezero/gemini-enterprise-bridge.git
+cd gemini-enterprise-bridge
 npm install
 ```
 
@@ -490,7 +490,7 @@ Copy and paste this prompt into any coding agent (OpenCode, Claude Code, Cursor,
 >    - If `opencode` or `paseo` is missing, stop and tell me how to install the missing binary before continuing.
 >
 > 2. Install Gemini Bridge:
->    - Clone https://github.com/astrathezero/CoderBhoid-gemini-bridge.git (if not already present in the workspace) and run `npm install`.
+>    - Clone https://github.com/astrathezero/gemini-enterprise-bridge.git (if not already present in the workspace) and run `npm install`.
 >    - Run `node cli.js --test` to verify syntax and configuration.
 >
 > 3. Configure OpenCode (`~/.config/opencode/opencode.json`):
@@ -543,8 +543,8 @@ Copy and paste this prompt into any coding agent (OpenCode, Claude Code, Cursor,
 
 #### Step 1: Clone, Install, and Start Gemini Bridge
 ```bash
-git clone https://github.com/astrathezero/CoderBhoid-gemini-bridge.git
-cd CoderBhoid-gemini-bridge
+git clone https://github.com/astrathezero/gemini-enterprise-bridge.git
+cd gemini-enterprise-bridge
 npm install
 node cli.js --test
 npm start
@@ -556,7 +556,7 @@ curl -s http://localhost:8765/api/status
 
 #### Step 2: Load the Chrome Extension & Connect a Webchat Tab
 1. Open `chrome://extensions/` in Google Chrome and turn on **Developer mode**.
-2. Click **Load unpacked** and select `CoderBhoid-gemini-bridge/chrome-extension/`.
+2. Click **Load unpacked** and select `gemini-enterprise-bridge/chrome-extension/`.
 3. Open your signed-in webchat tab (for example Gemini Enterprise at `https://vertexaisearch.cloud.google/<…>/home/cid/<cid>`) and keep it visible in its own window for full speed.
 4. Confirm the tab is attached:
    ```bash
@@ -875,7 +875,7 @@ npm test
 ## Credits & Attribution
 
 - **Original Project & Creator:** **Bhoid** ([@CoderBhoid](https://github.com/CoderBhoid) · [bhoid.sednium.com](https://bhoid.sednium.com)) — creator of the original [**CoderBhoid/gemini-bridge**](https://github.com/CoderBhoid/gemini-bridge), which established the WebSocket webchat bridge, Chrome extension architecture, Human Safety Mode, file attachment simulation, Antigravity integration, and Android Oorty/Laya offload.
-- **Fork Maintainer & Extensions:** **AstraTheZero** ([@astrathezero](https://github.com/astrathezero)) — [astrathezero/CoderBhoid-gemini-bridge](https://github.com/astrathezero/CoderBhoid-gemini-bridge) (Gemini Enterprise support, Anthropic Messages API, multi-tab routing, agent tool-call round trips, secret redaction, PWA Control Panel, Paseo relay, and test suite).
+- **Fork Maintainer & Extensions:** **AstraTheZero** ([@astrathezero](https://github.com/astrathezero)) — [astrathezero/gemini-enterprise-bridge](https://github.com/astrathezero/gemini-enterprise-bridge) (Gemini Enterprise support, Anthropic Messages API, multi-tab routing, agent tool-call round trips, secret redaction, PWA Control Panel, Paseo relay, and test suite).
 
 ---
 

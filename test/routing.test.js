@@ -8,11 +8,16 @@ const path = require('path');
 const WebSocket = require('ws');
 const {
   platformForModelId,
+  normalizePlatformName,
   selectPlatform,
   missingTabMessage,
   parseEnterpriseVariant,
   enterpriseDesiredModel,
-  ENTERPRISE_MODEL_VARIANTS
+  ENTERPRISE_MODEL_VARIANTS,
+  parseAiPassVariant,
+  resolveAiPassVariant,
+  aiPassDesiredModel,
+  AIPASS_MODEL_VARIANTS
 } = require('../lib/routing');
 const { ThreadStore } = require('../lib/threads');
 
@@ -29,6 +34,56 @@ test('model ids route to the platform they name', () => {
   assert.deepEqual(platformForModelId('some-sonnet-build'), { platform: 'Claude', explicit: true });
   assert.deepEqual(platformForModelId('gpt-6.1-sol'), { platform: 'ChatGPT', explicit: true });
   assert.deepEqual(platformForModelId('chatgpt-web'), { platform: 'ChatGPT', explicit: true });
+});
+
+test('AI Pass model ids, platform names, and missing-tab hint route to AI Pass', () => {
+  assert.deepEqual(platformForModelId('aipass-web'), { platform: 'AI Pass', explicit: true });
+  assert.deepEqual(platformForModelId('ai-pass'), { platform: 'AI Pass', explicit: true });
+  assert.equal(normalizePlatformName('aipass'), 'AI Pass');
+  assert.match(missingTabMessage('AI Pass'), /no AI Pass tab connected; open https:\/\/de\.aipass\.net\/chat/);
+});
+
+test('AI Pass variant ids parse to a desired model with its menu label and route to AI Pass', () => {
+  const cases = [
+    ['aipass-gemini-3.5-flash-lite', 'gemini-3.5-flash-lite', 'Gemini 3.5 Flash Lite'],
+    ['aipass-deepseek-v4-flash', 'deepseek-v4-flash', 'DeepSeek V4 Flash'],
+    ['aipass-auto', 'auto', 'Auto'],
+    ['aipass-claude-opus-5.5', 'claude-opus-5.5', 'Claude Opus 5.5'],
+    ['aipass-gpt-6-luna', 'gpt-6-luna', 'GPT-6 Luna']
+  ];
+  for (const [id, variant, label] of cases) {
+    const parsed = parseAiPassVariant(id);
+    assert.equal(parsed.variant, variant, id);
+    assert.equal(parsed.label, label, id);
+    assert.equal(parsed.known, true, id);
+    assert.equal(aiPassDesiredModel(id), variant, id);
+    assert.equal(resolveAiPassVariant({ modelId: id }).variant, variant, id);
+    // aipass ids win over the claude/gpt substrings they contain.
+    assert.deepEqual(platformForModelId(id), { platform: 'AI Pass', explicit: true }, id);
+  }
+  assert.equal(AIPASS_MODEL_VARIANTS.length, 26);
+  for (const [id] of cases) assert.ok(AIPASS_MODEL_VARIANTS.some((v) => v.id === id), `published variants include ${id}`);
+});
+
+test('plain AI Pass ids and non-AI-Pass ids name no variant', () => {
+  for (const id of ['aipass-web', 'aipass', 'ai-pass', 'claude-web', 'gpt-6.1-sol', 'gemini-web', undefined, '']) {
+    assert.equal(parseAiPassVariant(id), null, `model ${id}`);
+    assert.equal(aiPassDesiredModel(id), null, `model ${id}`);
+    assert.equal(resolveAiPassVariant({ modelId: id }), null, `model ${id}`);
+  }
+});
+
+test('resolveAiPassVariant accepts desiredModel labels, routing ids, and objects', () => {
+  assert.equal(resolveAiPassVariant({ desiredModel: 'DeepSeek V4 Flash' }).variant, 'deepseek-v4-flash');
+  assert.equal(resolveAiPassVariant({ desiredModel: 'DeepSeek V4 Flash' }).label, 'DeepSeek V4 Flash');
+  assert.equal(resolveAiPassVariant({ desiredModel: 'aipass-gemini-3.5-flash-lite' }).variant, 'gemini-3.5-flash-lite');
+  assert.equal(resolveAiPassVariant({ desiredModel: { variant: 'auto' } }).variant, 'auto');
+  assert.equal(resolveAiPassVariant({ desiredModel: 'aipass-web' }), null);
+  // An explicit desiredModel wins over the variant named by the model id.
+  assert.equal(
+    resolveAiPassVariant({ modelId: 'aipass-auto', desiredModel: 'gemini-3.8-flash' }).variant,
+    'gemini-3.8-flash'
+  );
 });
 
 test('model ids that name no platform go to the default', () => {

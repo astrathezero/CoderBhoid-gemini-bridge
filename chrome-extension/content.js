@@ -64,8 +64,17 @@
       chrome.runtime.onMessage &&
       typeof chrome.runtime.onMessage.addListener === 'function'
     ) {
-      chrome.runtime.onMessage.addListener((message) => {
-        if (message && message.type === 'BRIDGE_TICK') notifyBridgeTick();
+      chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+        if (!message) return false;
+        if (message.type === 'BRIDGE_TICK') {
+          notifyBridgeTick();
+          return false;
+        }
+        if (message.type === 'BRIDGE_PING') {
+          sendResponse({ ok: true, pong: true });
+          return false;
+        }
+        return false;
       });
     }
   } catch {}
@@ -87,6 +96,7 @@
     if (isGeminiEnterpriseHost(host)) return 'Gemini Enterprise';
     if (host.includes('chatgpt.com') || host.includes('chat.openai.com')) return 'ChatGPT';
     if (host.includes('claude.ai')) return 'Claude';
+    if (host === 'de.aipass.net' || host.endsWith('.de.aipass.net')) return 'AI Pass';
     return 'WebChat';
   }
 
@@ -1843,6 +1853,215 @@
       isConversationPath(path) {
         return /^\/chat\/[\w-]+/.test(path);
       }
+    },
+
+    'AI Pass': {
+      getModelName() {
+        const el = document.querySelector('button[data-testid="model-selector-trigger"]');
+        if (el) {
+          const text = (el.innerText || el.textContent || '').trim();
+          const firstLine = text.split('\n').map((l) => l.trim()).filter(Boolean)[0];
+          if (firstLine) return firstLine;
+        }
+        return 'AI Pass';
+      },
+      // Switches the tab to the requested AI Pass model before a prompt is
+      // injected. No variant (plain aipass-web) is a no-op; an
+      // already-selected model is a no-op; a missing selector/modal/card
+      // fails the prompt (modal closed with Escape) — never a silent send
+      // under a different model.
+      async selectModel(desiredRaw) {
+        const TITLES = {
+          auto: 'Auto',
+          'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
+          'gemini-3.8-flash': 'Gemini 3.8 Flash',
+          'gemini-4-argon': 'Gemini 4 Argon',
+          'deepseek-v4-flash': 'DeepSeek V4 Flash',
+          'claude-opus-5.5': 'Claude Opus 5.5',
+          'claude-sonnet-5.5': 'Claude Sonnet 5.5',
+          'gpt-6-luna': 'GPT-6 Luna',
+          'gpt-6.1-sol': 'GPT-6.1 Sol',
+          'gpt-6-astra': 'GPT-6 Astra',
+          'gpt-5.6-terra': 'GPT-5.6 Terra',
+          'glm-5.3': 'GLM 5.3',
+          'kimi-k2.7-code': 'Kimi K2.7 Code',
+          'qwen-3.8': 'Qwen 3.8',
+          'minimax-m2': 'MiniMax M2',
+          'grok-4.7': 'Grok 4.7',
+          'llama-4-scout': 'Llama 4 Scout',
+          'llama-4-maverick': 'Llama 4 Maverick',
+          'mistral-large-3': 'Mistral Large 3',
+          'mistral-medium-3': 'Mistral Medium 3',
+          'open-thai-2.0-legal': 'OpenThai 2.0 Legal',
+          'openthai-2.0-legal': 'OpenThai 2.0 Legal',
+          'pathumma-thaillm-8b': 'Pathumma ThaiLLM 8B',
+          sonar: 'Sonar',
+          'sonar-reasoning-pro': 'Sonar Reasoning Pro',
+          'sonar-deep-research': 'Sonar Deep Research',
+          'o3-deep-research': 'o3 Deep Research'
+        };
+        let rawValue = desiredRaw;
+        if (rawValue && typeof rawValue === 'object') {
+          rawValue = rawValue.variant || rawValue.id || rawValue.label || rawValue.name || rawValue.model || '';
+        }
+        const requestedDisplay = String(rawValue === null || rawValue === undefined ? '' : rawValue).trim();
+        if (!requestedDisplay) return { changed: false, model: this.getModelName(), label: null };
+        let tokenText = requestedDisplay;
+        if (tokenText.includes('·')) tokenText = tokenText.split('·').pop().trim();
+        let token = tokenText.toLowerCase().replace(/_/g, '-').replace(/\s+/g, '-');
+        if (token === 'aipass' || token === 'ai-pass' || token === 'aipass-web' || token === 'ai-pass-web') {
+          return { changed: false, model: this.getModelName(), label: null };
+        }
+        token = token.replace(/^(?:aipass|ai-pass)-+/, '').replace(/^-+|-+$/g, '');
+        if (!token || token === 'web') return { changed: false, model: this.getModelName(), label: null };
+        const targetTitle =
+          TITLES[token] ||
+          token
+            .split('-')
+            .map((part) => (part ? part.charAt(0).toUpperCase() + part.slice(1) : part))
+            .join(' ');
+        const normalizeForMatch = (s) =>
+          String(s || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim()
+            .replace(/\s+/g, ' ');
+        if (normalizeForMatch(this.getModelName()) === normalizeForMatch(targetTitle)) {
+          return { changed: false, model: this.getModelName(), label: targetTitle };
+        }
+        const cardTitle = (card) => {
+          const text = (card.innerText || card.textContent || '').trim();
+          return text.split('\n').map((l) => l.trim()).filter(Boolean)[0] || '';
+        };
+        const closeModalWithEscape = (modalEl) => {
+          const targets = [document];
+          if (modalEl) targets.push(modalEl);
+          for (const t of targets) {
+            try {
+              t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            } catch {
+              try {
+                t.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
+              } catch {}
+            }
+          }
+        };
+        const trigger = document.querySelector('button[data-testid="model-selector-trigger"]');
+        if (!trigger) {
+          throw new Error(
+            `AI Pass model selector not found; cannot select requested model "${requestedDisplay}". Available models: (none found)`
+          );
+        }
+        try {
+          trigger.click();
+        } catch {}
+        let modal = null;
+        for (let waited = 0; waited < 3000 && !modal; waited += 100) {
+          modal = document.querySelector('[data-testid="model-selector-modal"]');
+          if (!modal) await bridgeSleep(100);
+        }
+        let cards = [];
+        for (let waited = 0; waited < 2000; waited += 100) {
+          cards = modal ? Array.from(modal.querySelectorAll('[data-testid="model-card"]')) : [];
+          if (!cards.length) cards = Array.from(document.querySelectorAll('[data-testid="model-card"]'));
+          if (cards.length || !modal) break;
+          await bridgeSleep(100);
+        }
+        const targetNorm = normalizeForMatch(targetTitle);
+        let card = null;
+        for (const c of cards) {
+          if (normalizeForMatch(cardTitle(c)) === targetNorm) {
+            card = c;
+            break;
+          }
+        }
+        if (!card) {
+          for (const c of cards) {
+            const text = c.innerText || c.textContent || '';
+            if (normalizeForMatch(text).includes(targetNorm)) {
+              card = c;
+              break;
+            }
+          }
+        }
+        if (!card) {
+          closeModalWithEscape(modal);
+          const available = cards.map(cardTitle).filter(Boolean).join(', ') || '(none found)';
+          throw new Error(
+            `Unknown AI Pass model "${requestedDisplay}": no matching model in the model selector. Available models: ${available}`
+          );
+        }
+        let clickTarget = card;
+        try {
+          for (const btn of card.querySelectorAll('button')) {
+            const label = `${ariaLabelText(btn)} ${btn.innerText || btn.textContent || ''}`;
+            if (/เลือก|ยืนยัน/.test(label)) {
+              clickTarget = btn;
+              break;
+            }
+          }
+        } catch {}
+        try {
+          clickTarget.click();
+        } catch {}
+        await bridgeSleep(250);
+        const model = this.getModelName();
+        lastReportedModel = model;
+        try {
+          sendToServer({
+            type: 'STATUS',
+            platform,
+            model,
+            log: `model: ${model} (requested ${requestedDisplay})`
+          });
+        } catch {}
+        return { changed: true, model, label: targetTitle };
+      },
+      findInputBox() {
+        return (
+          document.querySelector('textarea[placeholder="ถามได้เลย"]') ||
+          document.querySelector('main textarea') ||
+          document.querySelector('textarea')
+        );
+      },
+      findSendButton() {
+        return document.querySelector('button[data-testid="send-button"]');
+      },
+      findStopButton() {
+        const byTestId = firstVisible(['button[data-testid="stop-button"]']);
+        if (byTestId) return byTestId;
+        for (const el of document.querySelectorAll('button')) {
+          if (!isVisible(el)) continue;
+          const label = `${ariaLabelText(el)} ${el.innerText || el.textContent || ''}`;
+          if (/stop generating|หยุดสร้าง/i.test(label)) return el;
+        }
+        return null;
+      },
+      findAttachmentInput() {
+        return document.querySelector('input[data-testid="file-input"]');
+      },
+      getResponseNodes() {
+        return document.querySelectorAll('[data-role="assistant"]');
+      },
+      getLatestResponseText() {
+        const nodes = this.getResponseNodes();
+        if (!nodes || nodes.length === 0) return '';
+        const last = nodes[nodes.length - 1];
+        const text = readReply(last.querySelector('.markdown-content') || last);
+        return text.replace(/^เลือกอัตโนมัติ:\s*[^\n]+\n+/, '');
+      },
+      getResponseCount() {
+        return this.getResponseNodes().length;
+      },
+      findNewChatButton() {
+        return firstVisible(['a[href="/chat"]', 'a[href="/chat/"]', 'button[aria-label="New chat"]', 'button[aria-label="แชทใหม่"]']);
+      },
+      newChatUrl() {
+        return `${location.origin}/chat`;
+      },
+      isConversationPath(path) {
+        return /^\/chat\/[\w-]+/.test(path);
+      }
     }
   };
 
@@ -2342,7 +2561,9 @@
         }
 
         // Method 1: Find or open native File Input
-        let fileInputs = domQueryAll('input[type="file"]');
+        const preferredFileInput =
+          typeof currentAdapter.findAttachmentInput === 'function' ? currentAdapter.findAttachmentInput() : null;
+        let fileInputs = preferredFileInput ? [preferredFileInput] : domQueryAll('input[type="file"]');
 
         if (fileInputs.length === 0) {
           const menuOpen = domQuery('.mat-mdc-menu-panel, [role="menu"], md-menu[open]');
@@ -3553,13 +3774,17 @@
         throw busyError(`${platform} is still answering another turn in this tab.`);
       }
 
-      // Select the requested Enterprise model before injecting anything.
-      // Runs after conversation selection (which may navigate — the resumed
-      // prompt re-enters here on the new page, desiredModel included) and
-      // on existing conversations alike. A failure here throws into the
-      // ERROR path below: the prompt is never sent under a different model.
-      // Plain gemini-enterprise carries no desiredModel and changes nothing.
-      if (platform === 'Gemini Enterprise' && typeof currentAdapter.selectModel === 'function') {
+      // Select the requested Enterprise/AI Pass model before injecting
+      // anything. Runs after conversation selection (which may navigate —
+      // the resumed prompt re-enters here on the new page, desiredModel
+      // included) and on existing conversations alike. A failure here
+      // throws into the ERROR path below: the prompt is never sent under a
+      // different model. Plain gemini-enterprise/aipass-web carries no
+      // desiredModel and changes nothing.
+      if (
+        (platform === 'Gemini Enterprise' || platform === 'AI Pass') &&
+        typeof currentAdapter.selectModel === 'function'
+      ) {
         const desiredRaw =
           msg.desiredModel !== undefined && msg.desiredModel !== null && msg.desiredModel !== ''
             ? msg.desiredModel

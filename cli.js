@@ -1470,21 +1470,49 @@ function claimPending(ws, data) {
 }
 
 /**
- * The Gemini Enterprise variant a request asked for, if any: an explicit
- * desiredModel option wins, else the variant named by the model id
- * (`gemini-enterprise-carbon`, `vertex-neon`, …). Plain
- * `gemini-enterprise` and non-Enterprise ids resolve to null (no change).
+ * The model variant a request asked for, if any: an explicit desiredModel
+ * option wins, else the variant named by the model id
+ * (`gemini-enterprise-carbon`, `vertex-neon`, `aipass-deepseek-v4-flash`, …).
+ * Plain `gemini-enterprise` / `aipass-web` and ids naming no variant resolve
+ * to null (no change). The resolved object is tagged with its platform
+ * (`Gemini Enterprise` | `AI Pass`); when targetPlatform is given only that
+ * platform's variants are resolved.
  */
-function resolveDesiredModel(options = {}, modelId = undefined) {
-  const resolved = routing.resolveEnterpriseVariant({
-    modelId: modelId !== undefined ? modelId : options.modelId,
-    desiredModel: options.desiredModel
-  });
-  // Only Enterprise targets carry a variant; a variant parsed from a
-  // non-Enterprise id cannot occur (the parser requires enterprise/vertex),
-  // but an explicit desiredModel aimed at another platform is dropped here
-  // only when routing already resolved somewhere else (see callers).
-  return resolved;
+function resolveDesiredModel(options = {}, modelId = undefined, targetPlatform = undefined) {
+  const effectiveModelId = modelId !== undefined ? modelId : options.modelId;
+  const args = { modelId: effectiveModelId, desiredModel: options.desiredModel };
+  const wanted =
+    targetPlatform !== undefined && targetPlatform !== null && String(targetPlatform).trim()
+      ? routing.normalizePlatformName(targetPlatform)
+      : null;
+  if (wanted === 'AI Pass') {
+    const resolved = routing.resolveAiPassVariant(args);
+    return resolved ? { ...resolved, platform: 'AI Pass' } : null;
+  }
+  if (wanted === 'Gemini Enterprise') {
+    const resolved = routing.resolveEnterpriseVariant(args);
+    return resolved ? { ...resolved, platform: 'Gemini Enterprise' } : null;
+  }
+  if (wanted) return null;
+  // No target known yet: route by the model id (aipass/ai-pass is checked
+  // before enterprise/claude/gpt in platformForModelId, so
+  // `aipass-claude-opus-5.5` resolves as an AI Pass variant).
+  const named = routing.platformForModelId(effectiveModelId);
+  if (named.explicit && named.platform === 'AI Pass') {
+    const resolved = routing.resolveAiPassVariant(args);
+    return resolved ? { ...resolved, platform: 'AI Pass' } : null;
+  }
+  if (named.explicit && named.platform === 'Gemini Enterprise') {
+    const resolved = routing.resolveEnterpriseVariant(args);
+    return resolved ? { ...resolved, platform: 'Gemini Enterprise' } : null;
+  }
+  // Legacy fallback for an explicit desiredModel with no platform named by
+  // the model id: Enterprise first (the historical behaviour); callers that
+  // know the target platform re-resolve with targetPlatform.
+  const enterprise = routing.resolveEnterpriseVariant(args);
+  if (enterprise) return { ...enterprise, platform: 'Gemini Enterprise' };
+  const aiPass = routing.resolveAiPassVariant(args);
+  return aiPass ? { ...aiPass, platform: 'AI Pass' } : null;
 }
 
 function logDesiredModel(resolved) {
@@ -1500,8 +1528,8 @@ function logDesiredModel(resolved) {
  * thread: { mode: 'current' } | { mode: 'new' } | { mode: 'continue', url }
  * Routing is by platform hint / model id (see lib/routing.js); a missing
  * explicitly named platform is a 503, never another platform's tab.
- * A desiredModel (Enterprise variant key) rides along in the PROMPT frame
- * so the extension can select that model before injecting the prompt.
+ * A desiredModel (Enterprise/AI Pass variant key) rides along in the PROMPT
+ * frame so the extension can select that model before injecting the prompt.
  */
 async function dispatchPrompt(
   promptText,
@@ -1539,8 +1567,11 @@ async function dispatchPrompt(
     target = selection.tab;
   }
   target.lastUsedAt = Date.now();
+  const targetPlatformName = routing.normalizePlatformName(target.platform);
   const effectiveDesired =
-    desired && routing.normalizePlatformName(target.platform) === 'Gemini Enterprise' ? resolvedDesired : null;
+    desired && (targetPlatformName === 'Gemini Enterprise' || targetPlatformName === 'AI Pass')
+      ? resolveDesiredModel({ modelId, desiredModel }, modelId, target.platform)
+      : null;
   if (effectiveDesired && !suppressModelLog) logDesiredModel(effectiveDesired);
   const targetHidden = isHiddenTab(target);
   if (targetHidden) {
@@ -1678,13 +1709,18 @@ async function completeChat(payload, options = {}) {
   throwIfQuotaBlocked(platform);
   const toolStyle = toolStyleForPlatform(platform, options.toolStyle !== undefined ? options.toolStyle : options.style);
   const store = threadStoreFor(platform);
-  // Enterprise variant named by the model id (or an explicit desiredModel):
-  // it keys the thread store and rides along to the extension, which selects
-  // that model in the tab before injecting the prompt. Plain
-  // gemini-enterprise has no variant and changes nothing.
-  const resolvedDesiredRaw = resolveDesiredModel({ modelId, desiredModel: options.desiredModel }, modelId);
+  // Enterprise/AI Pass variant named by the model id (or an explicit
+  // desiredModel): it keys the thread store and rides along to the
+  // extension, which selects that model in the tab before injecting the
+  // prompt. Plain gemini-enterprise / aipass-web has no variant and
+  // changes nothing.
+  const resolvedDesiredRaw = resolveDesiredModel({ modelId, desiredModel: options.desiredModel }, modelId, platform);
   const resolvedDesired =
-    resolvedDesiredRaw && routing.normalizePlatformName(platform) === 'Gemini Enterprise' ? resolvedDesiredRaw : null;
+    resolvedDesiredRaw &&
+    (routing.normalizePlatformName(platform) === 'Gemini Enterprise' ||
+      routing.normalizePlatformName(platform) === 'AI Pass')
+      ? resolvedDesiredRaw
+      : null;
   const desiredModel = resolvedDesired ? resolvedDesired.variant : null;
 
   // One tab is leased for the whole request (main prompt and fix prompts);
@@ -2628,7 +2664,7 @@ function buildModelList() {
     seen.add(id);
     data.push({ id, object: 'model', created: now, owned_by: ownedBy });
   };
-  const ownedBy = { Gemini: 'google', 'Gemini Enterprise': 'google', ChatGPT: 'openai', Claude: 'anthropic' };
+  const ownedBy = { Gemini: 'google', 'Gemini Enterprise': 'google', ChatGPT: 'openai', Claude: 'anthropic', 'AI Pass': 'aipass' };
   for (const platform of routing.PLATFORMS) {
     if (liveTabs().some((t) => t.platform === platform)) {
       addModel(routing.modelIdForPlatform(platform), ownedBy[platform] || platform.toLowerCase());
@@ -2637,11 +2673,16 @@ function buildModelList() {
       if (platform === 'Gemini Enterprise') {
         for (const variant of routing.ENTERPRISE_MODEL_VARIANTS) addModel(variant.id, 'google');
       }
+      // AI Pass variants likewise ride with the plain aipass-web id.
+      if (platform === 'AI Pass') {
+        for (const variant of routing.AIPASS_MODEL_VARIANTS) addModel(variant.id, 'aipass');
+      }
     }
   }
   // The variant ids are also listed like the legacy aliases below, so they
   // are discoverable (and /v1/models/{id} resolves) before a tab connects.
   for (const variant of routing.ENTERPRISE_MODEL_VARIANTS) addModel(variant.id, 'google');
+  for (const variant of routing.AIPASS_MODEL_VARIANTS) addModel(variant.id, 'aipass');
   // Legacy aliases keep working (they route to the default platform,
   // except the ones naming Claude/ChatGPT above).
   for (const [id, owner] of [

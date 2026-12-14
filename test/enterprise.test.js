@@ -35,11 +35,12 @@ test('manifest.json registers enterprise-main.js as a MAIN-world script for Ente
 
 /* ---------------- background.js harness ---------------- */
 
-function createBackgroundHarness({ stored = {}, existingTabs = [] } = {}) {
+function createBackgroundHarness({ stored = {}, existingTabs = [], sendMessageImpl = null } = {}) {
   const code = fs.readFileSync(path.join(EXT_DIR, 'background.js'), 'utf8');
   const storageData = { ...stored };
   const createdTabs = [];
   const updatedTabs = [];
+  const reloadedTabs = [];
   const sentTabMessages = [];
   const intervals = new Map();
   let nextIntervalId = 1;
@@ -102,9 +103,13 @@ function createBackgroundHarness({ stored = {}, existingTabs = [] } = {}) {
       update: async (id, opts) => {
         updatedTabs.push({ id, opts });
       },
-      reload: async () => {},
+      reload: async (tabId) => {
+        reloadedTabs.push(tabId);
+      },
       sendMessage: async (tabId, message) => {
         sentTabMessages.push({ tabId, message });
+        if (sendMessageImpl) return sendMessageImpl(tabId, message);
+        return { ok: true, pong: true };
       },
       onUpdated: {
         addListener: (fn) => {
@@ -163,6 +168,7 @@ function createBackgroundHarness({ stored = {}, existingTabs = [] } = {}) {
     storageData,
     createdTabs,
     updatedTabs,
+    reloadedTabs,
     sentTabMessages,
     fireIntervals: (ms) => {
       for (const entry of [...intervals.values()]) {
@@ -239,6 +245,111 @@ test('background.js does not hijack an Enterprise tab already on a conversation'
   assert.equal(h.updatedTabs[0].id, 7);
   assert.equal(h.updatedTabs[0].opts.active, true);
   assert.equal(h.updatedTabs[0].opts.url, undefined);
+});
+
+test('background.js protectWebchatTabs sets autoDiscardable:false and skips tabs already protected', async () => {
+  const h = createBackgroundHarness({
+    existingTabs: [
+      { id: 11, windowId: 1, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123', autoDiscardable: true },
+      { id: 12, windowId: 1, url: 'https://gemini.google.com/app', autoDiscardable: false },
+      { id: 13, windowId: 1, url: 'https://vertexaisearch.cloud.google/us/home/cid/other-456' }
+    ]
+  });
+
+  await h.ctx.protectWebchatTabs();
+
+  assert.equal(h.updatedTabs.length, 2);
+  assert.deepEqual(
+    h.updatedTabs.map((u) => u.id),
+    [11, 13]
+  );
+  for (const update of h.updatedTabs) {
+    assert.equal(update.opts.autoDiscardable, false);
+  }
+});
+
+test('background.js recoverStaleWebchatTabs reloads a discarded tab when disconnected', async () => {
+  const h = createBackgroundHarness({
+    existingTabs: [
+      { id: 21, windowId: 1, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123', discarded: true, autoDiscardable: true }
+    ]
+  });
+
+  assert.equal(await h.ctx.recoverStaleWebchatTabs({ connected: true }), 0);
+  assert.deepEqual(h.reloadedTabs, []);
+
+  const recovered = await h.ctx.recoverStaleWebchatTabs({ connected: false });
+  assert.equal(recovered, 1);
+  assert.deepEqual(h.reloadedTabs, [21]);
+  assert.ok(h.storageData.lastRecoverAt > 0);
+});
+
+test('background.js recoverStaleWebchatTabs reloads an unresponsive tab (BRIDGE_PING rejects)', async () => {
+  const h = createBackgroundHarness({
+    existingTabs: [
+      { id: 22, windowId: 1, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123', discarded: false }
+    ],
+    sendMessageImpl: async (tabId, message) => {
+      if (message && message.type === 'BRIDGE_PING') throw new Error('no receiver');
+      return { ok: true, pong: true };
+    }
+  });
+
+  const recovered = await h.ctx.recoverStaleWebchatTabs({ connected: false });
+  assert.equal(recovered, 1);
+  assert.deepEqual(h.reloadedTabs, [22]);
+});
+
+test('background.js recoverStaleWebchatTabs skips healthy responsive and loading tabs', async () => {
+  const h = createBackgroundHarness({
+    existingTabs: [
+      { id: 23, windowId: 1, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123', status: 'complete' },
+      { id: 24, windowId: 1, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123', status: 'loading', discarded: true }
+    ]
+  });
+
+  const recovered = await h.ctx.recoverStaleWebchatTabs({ connected: false });
+  assert.equal(recovered, 0);
+  assert.deepEqual(h.reloadedTabs, []);
+  assert.equal(h.storageData.lastRecoverAt, undefined);
+});
+
+test('background.js recoverStaleWebchatTabs enforces RECOVER_COOLDOWN_MS', async () => {
+  const h = createBackgroundHarness({
+    existingTabs: [
+      { id: 25, windowId: 1, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123', discarded: true }
+    ]
+  });
+
+  assert.equal(await h.ctx.recoverStaleWebchatTabs({ connected: false }), 1);
+  assert.deepEqual(h.reloadedTabs, [25]);
+
+  // A second attempt inside the cooldown does not reload again.
+  assert.equal(await h.ctx.recoverStaleWebchatTabs({ connected: false }), 0);
+  assert.deepEqual(h.reloadedTabs, [25]);
+});
+
+test('background.js recoverStaleWebchatTabs navigates a crashed bare-root Enterprise tab to the stored home URL', async () => {
+  const storedHome = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123';
+  const h = createBackgroundHarness({
+    stored: { enterpriseHomeUrl: storedHome },
+    existingTabs: [{ id: 31, windowId: 3, url: 'https://vertexaisearch.cloud.google/', discarded: true }]
+  });
+
+  const recovered = await h.ctx.recoverStaleWebchatTabs({ connected: false });
+  assert.equal(recovered, 1);
+  assert.deepEqual(h.reloadedTabs, []);
+  assert.equal(h.updatedTabs.length, 1);
+  assert.equal(h.updatedTabs[0].id, 31);
+  assert.equal(h.updatedTabs[0].opts.url, storedHome);
+  assert.equal(h.updatedTabs[0].opts.autoDiscardable, false);
+});
+
+test('background.js isAuthRedirectUrl treats aipass.go.th as an auth/portal URL', () => {
+  const h = createBackgroundHarness();
+  assert.equal(h.ctx.isAuthRedirectUrl('https://aipass.go.th/'), true);
+  assert.equal(h.ctx.isAuthRedirectUrl('https://login.aipass.go.th/'), true);
+  assert.equal(h.ctx.isAuthRedirectUrl('https://vertexaisearch.cloud.google/us/home/cid/abc-123'), false);
 });
 
 test('background.js relays BRIDGE_TICK every 500ms while a prompt is in flight, and stops on finish/close', async () => {

@@ -17,12 +17,14 @@ const DEFAULTS = {
 const CHECK_ALARM = 'bridge-health';
 const CHECK_PERIOD_MINUTES = 1;
 const REOPEN_COOLDOWN_MS = 5 * 60 * 1000;
+const RECOVER_COOLDOWN_MS = 60 * 1000;
 
 const WEBCHAT_URLS = {
   Gemini: 'https://gemini.google.com/app',
   'Gemini Enterprise': 'https://vertexaisearch.cloud.google/',
   ChatGPT: 'https://chatgpt.com/',
-  Claude: 'https://claude.ai/new'
+  Claude: 'https://claude.ai/new',
+  'AI Pass': 'https://de.aipass.net/chat'
 };
 
 const PLATFORM_MATCHES = {
@@ -33,7 +35,8 @@ const PLATFORM_MATCHES = {
     'https://vertexaisearch.cloud.google.com/*'
   ],
   ChatGPT: ['https://chatgpt.com/*', 'https://chat.openai.com/*'],
-  Claude: ['https://claude.ai/*']
+  Claude: ['https://claude.ai/*'],
+  'AI Pass': ['https://de.aipass.net/*']
 };
 
 const WEBCHAT_MATCHES = Object.values(PLATFORM_MATCHES).flat();
@@ -69,6 +72,103 @@ async function resolveWebchatUrl(platform) {
     if (remembered) return remembered;
   }
   return WEBCHAT_URLS[platform] || WEBCHAT_URLS.Gemini;
+}
+
+function isAuthRedirectUrl(rawUrl) {
+  try {
+    const url = new URL(String(rawUrl || ''));
+    const host = url.hostname.toLowerCase();
+    if (
+      host === 'accounts.google.com' ||
+      host.endsWith('.accounts.google.com') ||
+      host === 'login.microsoftonline.com' ||
+      host.endsWith('.login.microsoftonline.com') ||
+      host === 'auth0.com' ||
+      host.endsWith('.auth0.com') ||
+      host === 'aipass.go.th' ||
+      host.endsWith('.aipass.go.th')
+    ) {
+      return true;
+    }
+    const pathname = url.pathname.toLowerCase();
+    if (host === 'de.aipass.net' && pathname.includes('/sign-in')) return true;
+    return pathname.includes('/signin') || pathname.includes('/login');
+  } catch {
+    return false;
+  }
+}
+
+async function protectTab(tab) {
+  if (!tab || !tab.id || tab.autoDiscardable === false) return false;
+  try {
+    await chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+  } catch {}
+  return true;
+}
+
+async function protectWebchatTabs() {
+  const tabs = await chrome.tabs.query({ url: WEBCHAT_MATCHES });
+  let protectedCount = 0;
+  for (const tab of tabs || []) {
+    if (await protectTab(tab)) protectedCount++;
+  }
+  return protectedCount;
+}
+
+async function pingTab(tabId) {
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'BRIDGE_PING' });
+    return !!(res && res.ok);
+  } catch {
+    return false;
+  }
+}
+
+async function recoverStaleWebchatTabs(status) {
+  if (!status || status.connected) return 0;
+  const tabs = await chrome.tabs.query({ url: WEBCHAT_MATCHES });
+  if (!tabs || tabs.length === 0) return 0;
+  const { lastRecoverAt = 0 } = await chrome.storage.local.get({ lastRecoverAt: 0 });
+  if (Date.now() - lastRecoverAt < RECOVER_COOLDOWN_MS) return 0;
+
+  let recovered = 0;
+  for (const tab of tabs) {
+    if (!tab || !tab.id) continue;
+    if (tab.status === 'loading') continue;
+    if (isAuthRedirectUrl(tab.url)) continue;
+    const needsRecovery = tab.discarded === true || !(await pingTab(tab.id));
+    if (!needsRecovery) continue;
+
+    await chrome.storage.local.set({ lastRecoverAt: Date.now() });
+
+    let isEnterpriseBareRoot = false;
+    try {
+      const parsed = new URL(String(tab.url || ''));
+      isEnterpriseBareRoot = isEnterpriseHost(parsed.hostname) && !enterpriseHomeUrlFrom(tab.url);
+    } catch {
+      isEnterpriseBareRoot = false;
+    }
+
+    let navigatedToHome = false;
+    if (isEnterpriseBareRoot) {
+      const homeUrl = await resolveWebchatUrl('Gemini Enterprise');
+      if (homeUrl && homeUrl !== WEBCHAT_URLS['Gemini Enterprise'] && !enterpriseHomeUrlFrom(tab.url)) {
+        try {
+          await chrome.tabs.update(tab.id, { url: homeUrl, autoDiscardable: false }).catch(() => {});
+        } catch {}
+        navigatedToHome = true;
+      }
+    }
+
+    if (!navigatedToHome) {
+      try {
+        await chrome.tabs.reload(tab.id).catch(() => {});
+      } catch {}
+      await protectTab(tab);
+    }
+    recovered++;
+  }
+  return recovered;
 }
 
 async function getSettings() {
@@ -132,7 +232,8 @@ async function maybeReopenWebchat(status) {
   const url = await resolveWebchatUrl(platform);
 
   await chrome.storage.local.set({ lastReopenAt: Date.now() });
-  await chrome.tabs.create({ url, active: false });
+  const created = await chrome.tabs.create({ url, active: false });
+  await protectTab(created);
 }
 
 async function ensureAlarm() {
@@ -228,11 +329,11 @@ async function openOrFocusWebchat(platform) {
       tab.url &&
       !enterpriseHomeUrlFrom(tab.url)
     ) {
-      await chrome.tabs.update(tab.id, { url, active: true });
+      await chrome.tabs.update(tab.id, { url, active: true, autoDiscardable: false });
       if (tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
       return { opened: false, tabId: tab.id, url };
     }
-    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.tabs.update(tab.id, { active: true, autoDiscardable: false });
     if (tab.windowId) await chrome.windows.update(tab.windowId, { focused: true });
     return { opened: false, tabId: tab.id };
   }
@@ -322,7 +423,13 @@ async function ensureControlSocket() {
 async function tick() {
   const status = await checkHealth();
   await ensureControlSocket();
-  if (!status || !status.connected) {
+  await protectWebchatTabs().catch(() => {});
+  if (status && !status.connected) {
+    const recovered = await recoverStaleWebchatTabs(status);
+    if (!recovered) {
+      await maybeReopenWebchat(status);
+    }
+  } else if (!status) {
     await maybeReopenWebchat(status);
   }
 }
@@ -520,9 +627,28 @@ if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addList
 // there, in case the content-script report races a sleeping worker.
 if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === 'function') {
   chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-    const url = enterpriseHomeUrlFrom((changeInfo && changeInfo.url) || (tab && tab.url));
-    if (!url) return;
-    Promise.resolve(chrome.storage.local.set({ [ENTERPRISE_HOME_KEY]: url })).catch(() => {});
+    const rawUrl = (changeInfo && changeInfo.url) || (tab && tab.url);
+    const url = enterpriseHomeUrlFrom(rawUrl);
+    if (url) {
+      Promise.resolve(chrome.storage.local.set({ [ENTERPRISE_HOME_KEY]: url })).catch(() => {});
+    }
+    if (tab && tab.id && tab.autoDiscardable !== false && rawUrl) {
+      let hostname = '';
+      try {
+        hostname = new URL(String(rawUrl)).hostname.toLowerCase();
+      } catch {
+        hostname = String(rawUrl).toLowerCase();
+      }
+      const isWebchatHost =
+        hostname.includes('gemini.google.com') ||
+        hostname.includes('vertexaisearch') ||
+        hostname.includes('chatgpt.com') ||
+        hostname.includes('chat.openai.com') ||
+        hostname.includes('claude.ai');
+      if (isWebchatHost) {
+        protectTab(tab);
+      }
+    }
   });
 }
 
