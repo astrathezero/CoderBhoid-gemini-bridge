@@ -40,7 +40,8 @@ function req(atIso, opts = {}) {
     source = 'openai',
     served_model,
     thread,
-    breakdown
+    breakdown,
+    account
   } = opts;
   return {
     at: atIso,
@@ -50,6 +51,7 @@ function req(atIso, opts = {}) {
     ...(served_model !== undefined ? { served_model } : {}),
     ...(thread !== undefined ? { thread } : {}),
     ...(breakdown !== undefined ? { breakdown } : {}),
+    ...(account !== undefined ? { account } : {}),
     fixes,
     ...(ok !== undefined ? { ok } : {}),
     ...(error !== undefined ? { error } : {}),
@@ -66,8 +68,8 @@ function req(atIso, opts = {}) {
   };
 }
 
-function quota(atIso, platform = 'Gemini Enterprise') {
-  return { at: atIso, type: 'quota_exceeded', platform };
+function quota(atIso, platform = 'Gemini Enterprise', account) {
+  return { at: atIso, type: 'quota_exceeded', platform, ...(account ? { account } : {}) };
 }
 
 const textOf = (entries) => entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
@@ -624,4 +626,130 @@ test('--by-source adds source to the composition grouping (report, args, and CLI
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/* ---------------- account grouping ---------------- */
+
+test('account filter is a case-insensitive substring', () => {
+  const entries = [
+    req(at(0), { platform: 'AI Pass', account: 'alpha***@example.com', sent: 100 }),
+    req(at(1), { platform: 'AI Pass', account: 'beta***@example.com', sent: 200 }),
+    req(at(2), { platform: 'Gemini Enterprise', account: 'alpha***@corp.com', sent: 300 }),
+    req(at(3), { platform: 'Claude', sent: 400 })
+  ];
+
+  const alpha = reportFor(entries, { account: 'ALPHA' });
+  assert.equal(alpha.filters.account, 'ALPHA');
+  assert.equal(alpha.totals.ok, 2);
+  assert.equal(alpha.totals.sent_tokens, 400);
+  assert.deepEqual([...new Set(alpha.windows.map((w) => w.platform))].sort(), ['AI Pass', 'Gemini Enterprise']);
+
+  const none = reportFor(entries, { account: 'nomatch' });
+  assert.equal(none.totals.ok, 0);
+  assert.deepEqual(none.windows, []);
+
+  assert.equal(parseArgs(['--account', 'x']).account, 'x');
+  assert.equal(parseArgs(['--account=y']).account, 'y');
+});
+
+test('--by-account groups usage and days per platform and account', () => {
+  const entries = [
+    req(at(0), { platform: 'AI Pass', account: 'ab***@example.com', sent: 100, out: 10, fixes: 1 }),
+    req(at(10), { platform: 'AI Pass', account: 'ab***@example.com', sent: 50, out: 5 }),
+    req(at(20), { platform: 'AI Pass', account: 'cd***@example.com', sent: 300 }),
+    req(at(30), { platform: 'Gemini Enterprise', sent: 400 }),
+    quota(at(40), 'AI Pass', 'ab***@example.com')
+  ];
+
+  const report = reportFor(entries, { byAccount: true });
+  assert.equal(report.filters.byAccount, true);
+  assert.equal(report.byAccount.length, 3);
+
+  const ab = report.byAccount.find((r) => r.platform === 'AI Pass' && r.account === 'ab***@example.com');
+  assert.deepEqual(ab, {
+    platform: 'AI Pass',
+    account: 'ab***@example.com',
+    days: 1,
+    ok: 2,
+    failed: 0,
+    avg_ok_per_day: 2,
+    avg_sent_tokens_per_day: 150,
+    sent_tokens: 150,
+    output_tokens: 15,
+    transcript_tokens: 0,
+    cache_read_input_tokens: 0,
+    fixes: 1,
+    quota_events: 1
+  });
+  const unknown = report.byAccount.find((r) => r.platform === 'Gemini Enterprise');
+  assert.equal(unknown.account, 'unknown');
+  assert.equal(unknown.sent_tokens, 400);
+
+  // One local date -> one row per platform+account.
+  assert.equal(report.byAccountDay.length, 3);
+  const abDay = report.byAccountDay.find((d) => d.platform === 'AI Pass' && d.account === 'ab***@example.com');
+  assert.equal(abDay.ok, 2);
+  assert.equal(abDay.sent_tokens, 150);
+  assert.equal(abDay.quota_events, 1);
+
+  const text = formatTextReport(report, { file: 'usage.jsonl' });
+  assert.match(text, /By platform & account \(summary\)/);
+  assert.match(text, /Avg sent tokens\/day/);
+  assert.match(text, /By platform & account \(per day\)/);
+  assert.match(text, /ab\*\*\*@example\.com/);
+
+  assert.equal(parseArgs(['--by-account']).byAccount, true);
+  assert.equal(parseArgs(['--byAccount']).byAccount, true);
+  assert.equal(parseArgs([]).byAccount, false);
+});
+
+test('account grouping is auto-enabled when entries carry an account', () => {
+  const entries = [req(at(0), { platform: 'AI Pass', account: 'ab***@example.com', sent: 10, out: 2 })];
+  const report = reportFor(entries);
+  assert.equal(report.filters.byAccount, true);
+  assert.equal(report.byAccount.length, 1);
+  assert.equal(report.byAccount[0].account, 'ab***@example.com');
+  assert.equal(report.byAccount[0].days, 1);
+  assert.equal(report.byAccountDay.length, 1);
+
+  // No account anywhere and no flag: the default JSON keys stay unchanged.
+  const plain = reportFor([req(at(0), { sent: 10 })]);
+  assert.equal(plain.filters.byAccount, false);
+  assert.equal('byAccount' in plain, false);
+  assert.equal('byAccountDay' in plain, false);
+});
+
+test('quota windows and estimates split by platform+account', () => {
+  const entries = [
+    req(at(0), { platform: 'AI Pass', account: 'ab***@example.com', sent: 100 }),
+    req(at(1), { platform: 'AI Pass', account: 'cd***@example.com', sent: 200 }),
+    quota(at(2), 'AI Pass', 'ab***@example.com'),
+    req(at(3), { platform: 'AI Pass', account: 'ab***@example.com', sent: 300 }),
+    quota(at(4), 'AI Pass', 'ab***@example.com'),
+    req(at(5), { platform: 'AI Pass', account: 'cd***@example.com', sent: 400 })
+  ];
+  const report = reportFor(entries);
+  assert.equal(report.windows.length, 3);
+
+  const abClosed = report.windows.filter((w) => w.account === 'ab***@example.com' && w.ended_in_quota);
+  assert.equal(abClosed.length, 2);
+  assert.equal(abClosed[0].sent_tokens, 100);
+  assert.equal(abClosed[1].sent_tokens, 300);
+
+  // The ab quota events do not close the cd window.
+  const cdOpen = report.windows.find((w) => w.account === 'cd***@example.com' && w.open);
+  assert.equal(cdOpen.sent_tokens, 600);
+  assert.equal(cdOpen.requests, 2);
+
+  assert.equal(report.quotaEstimates.length, 1);
+  assert.equal(report.quotaEstimates[0].account, 'ab***@example.com');
+  assert.equal(report.quotaEstimates[0].closed_windows, 2);
+  assert.equal(report.quotaEstimates[0].avg_sent_tokens, 200);
+
+  const text = formatTextReport(report, { file: 'usage.jsonl' });
+  assert.match(text, /By quota window \(per platform\)/);
+  const quotaSection = text.slice(text.indexOf('By quota window (per platform)'));
+  const header = quotaSection.split('\n').find((l) => l.startsWith('Platform') && l.includes('Account'));
+  assert.ok(header, text);
+  assert.match(text, /ab\*\*\*@example\.com/);
 });

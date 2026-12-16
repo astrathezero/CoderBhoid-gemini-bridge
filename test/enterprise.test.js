@@ -91,7 +91,35 @@ function createBackgroundHarness({ stored = {}, existingTabs = [], sendMessageIm
     },
     tabs: {
       query: async ({ url }) => {
-        if (Array.isArray(url) && url.some((u) => String(u).includes('vertexaisearch'))) {
+        const patterns = Array.isArray(url) ? url : [url];
+        const isAuthQuery = patterns.some((u) =>
+          /accounts\.google\.com|auth\.cloud\.google|aipass\.go\.th|login\.microsoftonline\.com|auth0\.com/.test(String(u))
+        );
+        if (isAuthQuery) {
+          return existingTabs
+            .filter((t) => {
+              let host = '';
+              try {
+                host = new URL(String(t.url || '')).hostname.toLowerCase();
+              } catch {
+                return false;
+              }
+              return (
+                host === 'accounts.google.com' ||
+                host.endsWith('.accounts.google.com') ||
+                host === 'auth.cloud.google' ||
+                host.endsWith('.auth.cloud.google') ||
+                host === 'aipass.go.th' ||
+                host.endsWith('.aipass.go.th') ||
+                host === 'login.microsoftonline.com' ||
+                host.endsWith('.login.microsoftonline.com') ||
+                host === 'auth0.com' ||
+                host.endsWith('.auth0.com')
+              );
+            })
+            .map((t) => ({ ...t }));
+        }
+        if (patterns.some((u) => String(u).includes('vertexaisearch'))) {
           return existingTabs.map((t) => ({ ...t }));
         }
         return [{ id: 1, windowId: 10 }];
@@ -140,8 +168,8 @@ function createBackgroundHarness({ stored = {}, existingTabs = [], sendMessageIm
     WebSocket: class {
       close() {}
     },
-    setTimeout: () => 0,
-    clearTimeout: () => {},
+    setTimeout,
+    clearTimeout,
     setInterval: (cb, ms) => {
       const id = nextIntervalId++;
       intervals.set(id, { cb, ms });
@@ -350,6 +378,377 @@ test('background.js isAuthRedirectUrl treats aipass.go.th as an auth/portal URL'
   assert.equal(h.ctx.isAuthRedirectUrl('https://aipass.go.th/'), true);
   assert.equal(h.ctx.isAuthRedirectUrl('https://login.aipass.go.th/'), true);
   assert.equal(h.ctx.isAuthRedirectUrl('https://vertexaisearch.cloud.google/us/home/cid/abc-123'), false);
+});
+
+test('manifest.json requests the tabs permission (title/auth-tab inspection) without changing host or script matches', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+  assert.ok(manifest.permissions.includes('tabs'));
+  assert.ok(manifest.host_permissions.includes('https://de.aipass.net/*'));
+  assert.ok(manifest.content_scripts[0].matches.includes('https://de.aipass.net/*'));
+});
+
+test('background.js isErrorOrConfirmTitle covers sign-in confirmation and HTTP/browser error titles; isAuthRedirectUrl covers auth.cloud.google', () => {
+  const h = createBackgroundHarness();
+  for (const title of [
+    'Sign-in confirmation',
+    'Confirm sign-in',
+    'ยืนยันการลงชื่อเข้าใช้',
+    'Error 405',
+    'Error 400',
+    'Error 503',
+    '405 Method Not Allowed',
+    '502 Bad Gateway',
+    '503 Service Unavailable',
+    '504 Gateway Time-out',
+    "That's an error",
+    'That’s an error',
+    'Aw, Snap!',
+    'This site can’t be reached',
+    'This page isn’t working',
+    'หน้าเว็บนี้ไม่ทำงาน',
+    'ไม่สามารถเข้าถึงเว็บไซต์นี้'
+  ]) {
+    assert.equal(h.ctx.isErrorOrConfirmTitle(title), true, title);
+  }
+  for (const title of ['', 'Gemini Enterprise - Home', 'ChatGPT', '404 Nothing here']) {
+    assert.equal(h.ctx.isErrorOrConfirmTitle(title), false, title || '(empty)');
+  }
+  assert.equal(h.ctx.isAuthRedirectUrl('https://auth.cloud.google/oauth2/v2/auth'), true);
+  assert.equal(h.ctx.isAuthRedirectUrl('https://login.auth.cloud.google/'), true);
+});
+
+function errorPing(tab, overrides = {}) {
+  return {
+    ok: true,
+    pong: true,
+    platform: 'Gemini Enterprise',
+    ready: false,
+    hasInputBox: false,
+    busy: false,
+    hasUnsentInput: false,
+    pageError: 'http_error',
+    title: tab.title || '',
+    url: tab.url,
+    lastActivityAt: Date.now(),
+    ...overrides
+  };
+}
+
+for (const [label, title, pageError] of [
+  ['Error 405', 'Error 405', 'http_error'],
+  ['Sign-in confirmation', 'Sign-in confirmation', 'sign_in_confirmation']
+]) {
+  test(`background.js recoverErrorAndConfirmTabs navigates a ${label} tab back to its last good Enterprise URL`, async () => {
+    const home = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123';
+    const tab = { id: 7, windowId: 1, url: `${home}/r/session/s1?x=1`, title, status: 'complete' };
+    const h = createBackgroundHarness({
+      stored: {
+        enterpriseHomeUrl: home,
+        tabHealthState: { 7: { platform: 'Gemini Enterprise', lastGoodUrl: home, consecutiveRecovers: 0 } }
+      },
+      existingTabs: [tab],
+      sendMessageImpl: async () => errorPing(tab, { pageError })
+    });
+
+    const recovered = await h.ctx.recoverErrorAndConfirmTabs({
+      connected: true,
+      tabs: [{ tabId: 7, platform: 'Gemini Enterprise', ready: false, pageError, title }]
+    });
+
+    assert.equal(recovered, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.updatedTabs)), [{ id: 7, opts: { url: home, autoDiscardable: false } }]);
+    assert.deepEqual(h.reloadedTabs, []);
+    assert.equal(h.storageData.tabHealthState['7'].consecutiveRecovers, 1);
+    assert.equal(h.storageData.tabHealthState['7'].lastGoodUrl, home);
+  });
+}
+
+test('background.js recoverErrorAndConfirmTabs skips a tab with a usable input box (normal form/chat page)', async () => {
+  const tab = {
+    id: 7,
+    windowId: 1,
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123',
+    title: 'Error 405',
+    status: 'complete'
+  };
+  const h = createBackgroundHarness({
+    existingTabs: [tab],
+    sendMessageImpl: async () => errorPing(tab, { ready: true, hasInputBox: true, pageError: null })
+  });
+
+  assert.equal(await h.ctx.recoverErrorAndConfirmTabs({ connected: true }), 0);
+  assert.deepEqual(h.updatedTabs, []);
+  assert.deepEqual(h.reloadedTabs, []);
+});
+
+test('background.js recoverErrorAndConfirmTabs skips busy tabs (ping.busy and server inFlight)', async () => {
+  const tab = {
+    id: 7,
+    windowId: 1,
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123',
+    title: 'Error 405',
+    status: 'complete'
+  };
+  const pingBusy = createBackgroundHarness({
+    existingTabs: [tab],
+    sendMessageImpl: async () => errorPing(tab, { busy: true })
+  });
+  assert.equal(await pingBusy.ctx.recoverErrorAndConfirmTabs({ connected: true }), 0);
+  assert.deepEqual(pingBusy.updatedTabs, []);
+
+  const serverBusy = createBackgroundHarness({
+    existingTabs: [tab],
+    sendMessageImpl: async () => errorPing(tab)
+  });
+  assert.equal(
+    await serverBusy.ctx.recoverErrorAndConfirmTabs({ connected: true, tabs: [{ tabId: 7, inFlight: true, busy: false }] }),
+    0
+  );
+  assert.deepEqual(serverBusy.updatedTabs, []);
+});
+
+test('background.js recoverErrorAndConfirmTabs backs off exponentially and resets consecutiveRecovers when healthy', async () => {
+  const home = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123';
+  const resolvedHome = 'https://vertexaisearch.cloud.google/us/home/cid/resolved-999';
+  const tab = { id: 7, windowId: 1, url: home, title: 'Error 405', status: 'complete' };
+
+  // consecutiveRecovers=1 doubles the 60s cooldown to 120s: 70s ago is too soon.
+  const tooSoon = createBackgroundHarness({
+    stored: {
+      enterpriseHomeUrl: resolvedHome,
+      tabHealthState: {
+        7: { platform: 'Gemini Enterprise', lastGoodUrl: home, consecutiveRecovers: 1, lastRecoverAt: Date.now() - 70000 }
+      }
+    },
+    existingTabs: [tab],
+    sendMessageImpl: async () => errorPing(tab)
+  });
+  assert.equal(await tooSoon.ctx.recoverErrorAndConfirmTabs({ connected: true }), 0);
+  assert.deepEqual(tooSoon.updatedTabs, []);
+
+  // 130s ago clears the doubled cooldown, and a repeat failure resolves the
+  // platform URL (stored Enterprise home) instead of the older lastGoodUrl.
+  const readyNow = createBackgroundHarness({
+    stored: {
+      enterpriseHomeUrl: resolvedHome,
+      tabHealthState: {
+        7: { platform: 'Gemini Enterprise', lastGoodUrl: home, consecutiveRecovers: 1, lastRecoverAt: Date.now() - 130000 }
+      }
+    },
+    existingTabs: [tab],
+    sendMessageImpl: async () => errorPing(tab)
+  });
+  assert.equal(await readyNow.ctx.recoverErrorAndConfirmTabs({ connected: true }), 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(readyNow.updatedTabs)), [{ id: 7, opts: { url: resolvedHome, autoDiscardable: false } }]);
+  assert.equal(readyNow.storageData.tabHealthState['7'].consecutiveRecovers, 2);
+
+  // A healthy tab (usable input, no error) resets the counter.
+  const healthy = createBackgroundHarness({
+    stored: { tabHealthState: { 7: { platform: 'Gemini Enterprise', lastGoodUrl: home, consecutiveRecovers: 2 } } },
+    existingTabs: [{ ...tab, title: 'Gemini Enterprise' }],
+    sendMessageImpl: async () =>
+      errorPing(tab, { ready: true, hasInputBox: true, pageError: null, title: 'Gemini Enterprise' })
+  });
+  assert.equal(await healthy.ctx.recoverErrorAndConfirmTabs({ connected: true }), 0);
+  assert.equal(healthy.storageData.tabHealthState['7'].consecutiveRecovers, 0);
+});
+
+test('background.js recoverErrorAndConfirmTabs navigates a tracked auth.cloud.google tab back to the Enterprise home URL (and waits 45s when alone)', async () => {
+  const home = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123';
+  const fresh = createBackgroundHarness({
+    stored: {
+      enterpriseHomeUrl: home,
+      tabHealthState: { 9: { platform: 'Gemini Enterprise', lastGoodUrl: home, firstSeenAt: Date.now() } }
+    },
+    existingTabs: [
+      {
+        id: 9,
+        windowId: 1,
+        url: 'https://auth.cloud.google/oauth2/v2/auth?continue=https%3A%2F%2Fvertexaisearch.cloud.google%2Fus%2Fhome%2Fcid%2Fabc-123',
+        title: 'Sign-in confirmation',
+        status: 'complete'
+      }
+    ]
+  });
+  assert.equal(await fresh.ctx.recoverErrorAndConfirmTabs({ connected: true }), 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(fresh.updatedTabs)), [{ id: 9, opts: { url: home, autoDiscardable: false } }]);
+
+  // With no error title/pageError, an auth tab recovers only after persisting >= 45s.
+  const authTab = {
+    id: 9,
+    windowId: 1,
+    url: 'https://auth.cloud.google/oauth2/v2/auth?continue=https%3A%2F%2Fvertexaisearch.cloud.google%2Fus%2Fhome%2Fcid%2Fabc-123',
+    title: '',
+    status: 'complete'
+  };
+  const justArrived = createBackgroundHarness({
+    stored: {
+      enterpriseHomeUrl: home,
+      tabHealthState: { 9: { platform: 'Gemini Enterprise', lastGoodUrl: home, authSince: Date.now() } }
+    },
+    existingTabs: [authTab]
+  });
+  assert.equal(await justArrived.ctx.recoverErrorAndConfirmTabs({ connected: true }), 0);
+  assert.deepEqual(justArrived.updatedTabs, []);
+
+  const persisted = createBackgroundHarness({
+    stored: {
+      enterpriseHomeUrl: home,
+      tabHealthState: { 9: { platform: 'Gemini Enterprise', lastGoodUrl: home, authSince: Date.now() - 50000 } }
+    },
+    existingTabs: [authTab]
+  });
+  assert.equal(await persisted.ctx.recoverErrorAndConfirmTabs({ connected: true }), 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(persisted.updatedTabs)), [{ id: 9, opts: { url: home, autoDiscardable: false } }]);
+});
+
+test('background.js recoverStaleWebchatTabs stays backward-compatible, then recovers tabs missing from a multi-tab status', async () => {
+  const h = createBackgroundHarness({
+    existingTabs: [
+      { id: 7, windowId: 1, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123', status: 'complete' },
+      { id: 8, windowId: 1, url: 'https://claude.ai/new', status: 'complete' }
+    ]
+  });
+
+  // Legacy single-tab connected status: no recovery (old behaviour).
+  assert.equal(await h.ctx.recoverStaleWebchatTabs({ connected: true }), 0);
+  assert.deepEqual(h.reloadedTabs, []);
+
+  // Multi-tab status: tab 7 is present, tab 8 is missing from the server list.
+  const recovered = await h.ctx.recoverStaleWebchatTabs({
+    connected: true,
+    tabs: [{ tabId: 7, platform: 'Gemini Enterprise', ready: true }]
+  });
+  assert.equal(recovered, 1);
+  assert.deepEqual(h.reloadedTabs, [8]);
+});
+
+test('background.js refreshIdleWebchatTabs reloads only past the idle threshold and staggers one tab per minute', async () => {
+  const now = Date.now();
+  const mkTab = (id) => ({
+    id,
+    windowId: 1,
+    url: `https://vertexaisearch.cloud.google/us/home/cid/ent-${id}`,
+    title: 'Gemini Enterprise',
+    status: 'complete'
+  });
+  const idlePingFor = (tab) => ({
+    ok: true,
+    pong: true,
+    platform: 'Gemini Enterprise',
+    ready: true,
+    hasInputBox: true,
+    busy: false,
+    hasUnsentInput: false,
+    pageError: null,
+    title: tab.title,
+    url: tab.url,
+    lastActivityAt: now - 31 * 60000
+  });
+
+  // Below threshold: no reload.
+  const below2 = createBackgroundHarness({
+    stored: { idleRefreshMinutes: 30 },
+    existingTabs: [mkTab(7)],
+    sendMessageImpl: async (tabId) => ({ ...idlePingFor(mkTab(tabId)), lastActivityAt: Date.now() - 10000 })
+  });
+  assert.equal(await below2.ctx.refreshIdleWebchatTabs({ connected: true, tabs: [{ tabId: 7 }] }), 0);
+  assert.deepEqual(below2.reloadedTabs, []);
+  assert.ok(below2.storageData.tabHealthState['7'].firstSeenAt > 0);
+
+  // Past threshold, two idle tabs: only the first reloads, the next call in
+  // the same 60s stagger window reloads nothing.
+  const h = createBackgroundHarness({
+    stored: { idleRefreshMinutes: 30 },
+    existingTabs: [mkTab(7), mkTab(8)],
+    sendMessageImpl: async (tabId) => idlePingFor(mkTab(tabId))
+  });
+  assert.equal(await h.ctx.refreshIdleWebchatTabs({ connected: true, tabs: [{ tabId: 7 }, { tabId: 8 }] }), 1);
+  assert.deepEqual(h.reloadedTabs, [7]);
+  assert.equal(await h.ctx.refreshIdleWebchatTabs({ connected: true, tabs: [{ tabId: 7 }, { tabId: 8 }] }), 0);
+  assert.deepEqual(h.reloadedTabs, [7]);
+});
+
+test('background.js refreshIdleWebchatTabs seeds firstSeenAt for unknown-age tabs and skips busy / unsent-input tabs', async () => {
+  const now = Date.now();
+  const mkTab = (id) => ({
+    id,
+    windowId: 1,
+    url: `https://vertexaisearch.cloud.google/us/home/cid/ent-${id}`,
+    title: 'Gemini Enterprise',
+    status: 'complete'
+  });
+  const basePing = (tab, overrides = {}) => ({
+    ok: true,
+    pong: true,
+    platform: 'Gemini Enterprise',
+    ready: true,
+    hasInputBox: true,
+    busy: false,
+    hasUnsentInput: false,
+    pageError: null,
+    title: tab.title,
+    url: tab.url,
+    lastActivityAt: now - 60 * 60000,
+    ...overrides
+  });
+
+  // Unknown age: no lastActivityAt anywhere -> seed firstSeenAt, no early reload.
+  const unknown = createBackgroundHarness({
+    existingTabs: [mkTab(7)],
+    sendMessageImpl: async (tabId) => {
+      const ping = basePing(mkTab(tabId));
+      delete ping.lastActivityAt;
+      return ping;
+    }
+  });
+  assert.equal(await unknown.ctx.refreshIdleWebchatTabs({ connected: true, tabs: [{ tabId: 7 }] }), 0);
+  assert.deepEqual(unknown.reloadedTabs, []);
+  assert.ok(unknown.storageData.tabHealthState['7'].firstSeenAt > 0);
+
+  // Busy (server), busy (ping), and unsent-input tabs are skipped; the healthy idle one reloads.
+  const h = createBackgroundHarness({
+    existingTabs: [mkTab(1), mkTab(2), mkTab(3), mkTab(4)],
+    sendMessageImpl: async (tabId) => {
+      const tab = mkTab(tabId);
+      if (tabId === 2) return basePing(tab, { busy: true });
+      if (tabId === 3) return basePing(tab, { hasUnsentInput: true });
+      return basePing(tab);
+    }
+  });
+  const status = {
+    connected: true,
+    tabs: [{ tabId: 1, busy: true }, { tabId: 2 }, { tabId: 3 }, { tabId: 4 }]
+  };
+  assert.equal(await h.ctx.refreshIdleWebchatTabs(status), 1);
+  assert.deepEqual(h.reloadedTabs, [4]);
+});
+
+test('background.js schedules a debounced recovery on BRIDGE_PAGE_ERROR and prunes tabHealthState on tab close', async () => {
+  const home = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123';
+  const tab = { id: 7, windowId: 1, url: home, title: 'Error 405', status: 'complete' };
+  const h = createBackgroundHarness({
+    stored: { tabHealthState: { 7: { platform: 'Gemini Enterprise', lastGoodUrl: home }, 8: { platform: 'Claude' } } },
+    existingTabs: [tab],
+    sendMessageImpl: async () => errorPing(tab)
+  });
+
+  await h.sendRuntimeMessage({ type: 'BRIDGE_PAGE_ERROR', platform: 'Gemini Enterprise', pageError: 'http_error', title: 'Error 405', url: home }, { tab: { id: 7, url: home } });
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.deepEqual(JSON.parse(JSON.stringify(h.updatedTabs)), [{ id: 7, opts: { url: home, autoDiscardable: false } }]);
+
+  h.notifyTabRemoved(7);
+  await waitFor(() => !h.storageData.tabHealthState || !h.storageData.tabHealthState['7']);
+  assert.equal(h.storageData.tabHealthState['8'].platform, 'Claude');
+});
+
+test('background.js onUpdated protects de.aipass.net tabs and records healthy tab health', async () => {
+  const h = createBackgroundHarness();
+  h.notifyTabUpdated({ id: 11, windowId: 1, url: 'https://de.aipass.net/chat?session=x', title: 'AI Pass', autoDiscardable: true });
+  await waitFor(() => h.storageData.tabHealthState && h.storageData.tabHealthState['11']);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.updatedTabs)), [{ id: 11, opts: { autoDiscardable: false } }]);
+  assert.equal(h.storageData.tabHealthState['11'].platform, 'AI Pass');
+  assert.equal(h.storageData.tabHealthState['11'].lastGoodUrl, 'https://de.aipass.net/chat');
 });
 
 test('background.js relays BRIDGE_TICK every 500ms while a prompt is in flight, and stops on finish/close', async () => {
@@ -659,12 +1058,20 @@ function createContentHarness({
   // reload) and, with reattachPreExistingOnInject, puts it back when the
   // prompt is injected - i.e. after the pre-inject baseline was taken.
   withNewChatButton = false,
+  title = '',
+  bodyText = '',
   reattachPreExistingOnInject = false,
   // Delay before the submitted prompt's turn renders, so the monitor
   // runs while only the previous answer is on the page.
   newTurnDelayMs = 0
 } = {}) {
   const { doc, body, Element, triggerDocumentEvent } = createEnterpriseDomHarness();
+  doc.title = title || '';
+  if (bodyText) {
+    const bodyTextEl = new Element('div');
+    bodyTextEl.textContent = bodyText;
+    body.appendChild(bodyTextEl);
+  }
   const mutationObservers = [];
   class FakeMutationObserver {
     constructor(callback) {
@@ -1088,6 +1495,13 @@ function createContentHarness({
     barShadow.appendChild(sendBtn);
     appShadow.appendChild(searchBar);
 
+    // Signed-in nav account label: a display name, not an email.
+    const nav = new Element('nav');
+    const navAccountName = new Element('div', { class: 'nav-account-name', title: 'Somporn Jitdee' });
+    navAccountName.textContent = 'Somporn Jitdee';
+    nav.appendChild(navAccountName);
+    appShadow.appendChild(nav);
+
     sendBtn.addEventListener('click', () => {
       submittedPrompt = editor.textContent;
       eventOrder.push({ type: 'submit', text: submittedPrompt });
@@ -1382,6 +1796,14 @@ function createContentHarness({
     sendBridgeTick: () => {
       if (runtimeOnMessageListener) runtimeOnMessageListener({ type: 'BRIDGE_TICK' }, {}, () => {});
     },
+    ping: () =>
+      new Promise((resolve) => {
+        if (runtimeOnMessageListener) runtimeOnMessageListener({ type: 'BRIDGE_PING' }, {}, resolve);
+        else resolve(null);
+      }),
+    setEditorText: (text) => {
+      if (editor) editor.textContent = text;
+    },
     triggerMutations: () => {
       for (const obs of mutationObservers) {
         if (!obs.disconnected) obs.callback([], obs);
@@ -1444,6 +1866,7 @@ test('content.js extracts only the ucs-summary answer (fence intact, no thinking
     assert.equal(hello.model, 'Gemini 4 Hydrogen');
     assert.equal(hello.ready, true);
     assert.equal(hello.signedIn, true);
+    assert.equal(hello.account, 'Somporn Jitdee');
 
     const homeReport = h.runtimeMessages.find((m) => m.type === 'ENTERPRISE_HOME_URL');
     assert.ok(homeReport, 'content script should report the Enterprise home URL to the background worker');
@@ -1607,6 +2030,114 @@ test('content.js is not ready on an Enterprise page without an input box and rej
     assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
   } finally {
     h.cleanup();
+  }
+});
+
+test('content.js BRIDGE_PING reports platform/ready/input/busy/unsent/pageError/title/url/lastActivityAt and tracks activity', async () => {
+  const h = createContentHarness();
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const ping = await h.ping();
+    assert.equal(ping.ok, true);
+    assert.equal(ping.pong, true);
+    assert.equal(ping.platform, 'Gemini Enterprise');
+    assert.equal(ping.ready, true);
+    assert.equal(ping.hasInputBox, true);
+    assert.equal(ping.busy, false);
+    assert.equal(ping.hasUnsentInput, false);
+    assert.equal(ping.pageError, null);
+    assert.equal(ping.title, '');
+    assert.match(ping.url, /vertexaisearch\.cloud\.google\/us\/home\/cid\/enterprise-123/);
+    assert.equal(typeof ping.lastActivityAt, 'number');
+    assert.ok(ping.lastActivityAt > 0);
+
+    // Unsent draft text in the input box is reported...
+    h.setEditorText('a draft typed by hand, not sent yet');
+    const draftPing = await h.ping();
+    assert.equal(draftPing.hasUnsentInput, true);
+
+    // ...and passive document activity updates lastActivityAt.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    h.triggerDocumentEvent('keydown');
+    const activePing = await h.ping();
+    assert.ok(activePing.lastActivityAt > draftPing.lastActivityAt, 'keydown updates lastActivityAt');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js reports pageError in HELLO/ping and notifies BRIDGE_PAGE_ERROR once for Error 405 / sign-in confirmation titles', async () => {
+  for (const [title, pageError] of [
+    ['Error 405', 'http_error'],
+    ['Sign-in confirmation', 'sign_in_confirmation'],
+    ['ยืนยันการลงชื่อเข้าใช้', 'sign_in_confirmation']
+  ]) {
+    const h = createContentHarness({ withInput: false, title });
+    try {
+      await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+      const hello = h.sentOverWs.find((m) => m.type === 'HELLO');
+      assert.equal(hello.ready, false, title);
+      assert.equal(hello.title, title);
+      assert.equal(hello.pageError, pageError, title);
+      assert.match(h.badgeText(), /Not ready — not a chat page\. Open the \/home\/cid\/\.\.\. URL/);
+
+      const reports = h.runtimeMessages.filter((m) => m.type === 'BRIDGE_PAGE_ERROR');
+      assert.equal(reports.length, 1, `${title}: one transition report`);
+      assert.equal(reports[0].platform, 'Gemini Enterprise');
+      assert.equal(reports[0].pageError, pageError);
+      assert.equal(reports[0].title, title);
+      assert.match(reports[0].url, /vertexaisearch\.cloud\.google/);
+
+      const ping = await h.ping();
+      assert.equal(ping.ready, false);
+      assert.equal(ping.hasInputBox, false);
+      assert.equal(ping.pageError, pageError);
+      assert.equal(ping.title, title);
+      // A second ping with the same error does not re-notify.
+      assert.equal(h.runtimeMessages.filter((m) => m.type === 'BRIDGE_PAGE_ERROR').length, 1);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test('content.js detectPageError also reads body text, ignores the bare-root 404 fixture, and never fires while a chat input exists', async () => {
+  // Body-text HTTP error with an empty title.
+  const bodyError = createContentHarness({ withInput: false, bodyText: '405 Method Not Allowed' });
+  try {
+    await waitFor(() => bodyError.sentOverWs.some((m) => m.type === 'HELLO'));
+    const ping = await bodyError.ping();
+    assert.equal(ping.pageError, 'http_error');
+    assert.equal(ping.ready, false);
+  } finally {
+    bodyError.cleanup();
+  }
+
+  // Bare-root fixture: title empty, "404 Nothing here" — no pageError, and
+  // readiness is still false via the existing no-input path.
+  const bare = createContentHarness({ url: 'https://vertexaisearch.cloud.google/', withInput: false });
+  try {
+    await waitFor(() => bare.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = bare.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.equal(hello.pageError, null);
+    assert.equal(hello.ready, false);
+    const ping = await bare.ping();
+    assert.equal(ping.pageError, null);
+    assert.equal(bare.runtimeMessages.some((m) => m.type === 'BRIDGE_PAGE_ERROR'), false);
+  } finally {
+    bare.cleanup();
+  }
+
+  // Error-looking title but a real chat input is present: not an error page.
+  const withInput = createContentHarness({ title: 'Error 405' });
+  try {
+    await waitFor(() => withInput.sentOverWs.some((m) => m.type === 'HELLO'));
+    const ping = await withInput.ping();
+    assert.equal(ping.hasInputBox, true);
+    assert.equal(ping.pageError, null);
+    assert.equal(ping.ready, true);
+  } finally {
+    withInput.cleanup();
   }
 });
 

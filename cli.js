@@ -935,6 +935,29 @@ function getTabForPlatform(platform) {
   return selectTabFor({ platformHint: platform }).tab;
 }
 
+/**
+ * Account label for usage logs: the tab that served the request, then any tab
+ * of the platform, then the per-platform env override (BRIDGE_ACCOUNT as the
+ * fallback). Null when nothing is known.
+ */
+function accountForTab(tab, platform) {
+  const fromTab = tab && tab.session && tab.session.account;
+  if (fromTab) return fromTab;
+  const platformTab = getTabForPlatform(platform);
+  const fromPlatformTab = platformTab && platformTab.session && platformTab.session.account;
+  if (fromPlatformTab) return fromPlatformTab;
+  const name = routing.normalizePlatformName(platform) || platform || '';
+  const env = process.env;
+  let override = null;
+  if (name === 'AI Pass') override = env.BRIDGE_AIPASS_ACCOUNT;
+  else if (name === 'Gemini Enterprise') override = env.BRIDGE_ENTERPRISE_ACCOUNT;
+  else if (name === 'Gemini') override = env.BRIDGE_GEMINI_ACCOUNT;
+  else if (name === 'ChatGPT') override = env.BRIDGE_CHATGPT_ACCOUNT;
+  else if (name === 'Claude') override = env.BRIDGE_CLAUDE_ACCOUNT;
+  if (!override) override = env.BRIDGE_ACCOUNT;
+  return override || null;
+}
+
 function defaultPlatformName() {
   const tab = getDefaultTab();
   return tab ? tab.platform : 'Gemini';
@@ -1036,6 +1059,8 @@ function upsertTab(ws, data) {
       capabilities: [],
       version: null,
       ready: null,
+      title: null,
+      pageError: null,
       focused: false,
       visibilityState: null,
       busy: false,
@@ -1054,6 +1079,7 @@ function upsertTab(ws, data) {
   if (chromeTabId !== null) tab.tabId = chromeTabId;
   const prevPlatform = tab.platform;
   const prevModel = tab.model;
+  const prevPageError = tab.pageError || null;
   tab.platform = routing.normalizePlatformName(rawPlatform) || rawPlatform;
   if (data.model) tab.model = data.model;
   if (data.url) tab.url = data.url;
@@ -1072,6 +1098,15 @@ function upsertTab(ws, data) {
     tab.session = { signedIn: data.signedIn, account: data.account || null, url: data.url || tab.url, reportedAt: now };
   }
   if (data.ready !== undefined) tab.ready = Boolean(data.ready);
+  if (data.type === 'HELLO' || data.type === 'STATUS') {
+    if ('title' in data) tab.title = data.title ? String(data.title) : null;
+    if ('pageError' in data) tab.pageError = data.pageError || null;
+    if (tab.pageError && tab.pageError !== prevPageError) {
+      console.log(
+        `\x1b[33m[Bridge] ${tab.platform} tab pageError: ${tab.pageError}${tab.title ? ` (${tab.title})` : ''}\x1b[0m`
+      );
+    }
+  }
   if (typeof data.visibilityState === 'string' && data.visibilityState) {
     tab.visibilityState = data.visibilityState;
   } else if (typeof data.visible === 'boolean') {
@@ -1167,12 +1202,12 @@ const usageRecorder = new usageLib.UsageRecorder({
  * the closed window includes that failure. Returns the event, or null when
  * no event is pending for the platform.
  */
-function flushPendingQuotaEvent(platform) {
+function flushPendingQuotaEvent(platform, account) {
   const key = quotaPlatformKey(platform);
   if (!pendingQuotaEvents.has(key)) return null;
   pendingQuotaEvents.delete(key);
   quotaEventReportedAt.set(key, Date.now());
-  const event = usageRecorder.recordQuotaEvent(key);
+  const event = usageRecorder.recordQuotaEvent(key, undefined, account);
   const w = event.window;
   const since = new Date(w.since);
   const hh = String(since.getHours()).padStart(2, '0');
@@ -1230,7 +1265,7 @@ async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
   } catch (err) {
     // Raw prompts have no failed usage line, but a quota failure still
     // closes/logs the platform's quota window here.
-    if (isQuotaError(err)) flushPendingQuotaEvent(platform);
+    if (isQuotaError(err)) flushPendingQuotaEvent(platform, accountForTab(lease.tab, platform));
     throw err;
   } finally {
     lease.release();
@@ -2291,6 +2326,7 @@ async function completeChat(payload, options = {}) {
       replies
     });
     const servedModel = result.model || (getTabForPlatform(platform) || {}).model || null;
+    const logAccount = accountForTab(lease && lease.tab, result.platform || platform);
     usageRecorder.record({
       source: options.source || 'unknown',
       platform: result.platform || platform,
@@ -2299,10 +2335,13 @@ async function completeChat(payload, options = {}) {
       thread: plan.mode,
       fixes: retries,
       tool_calls: toolCalls.length,
+      ...(logAccount ? { account: logAccount } : {}),
       ...(logBreakdownTokens ? { breakdown: logBreakdownTokens } : {}),
       usage: tokenUsage
     });
-    console.log(`\x1b[90m[Usage] ${usageLib.formatUsageLine(tokenUsage)}\x1b[0m`);
+    console.log(
+      `\x1b[90m[Usage] ${result.platform || platform}${logAccount ? ` (${logAccount})` : ''} ${usageLib.formatUsageLine(tokenUsage)}\x1b[0m`
+    );
 
     return {
       platform: result.platform || platform,
@@ -2329,6 +2368,7 @@ async function completeChat(payload, options = {}) {
     // typed for this request (main + sent fix prompts; tab_busy refusals
     // typed nothing). Failures before typing (planning, leasing, quota
     // cooldown refusals above) log nothing. The error propagates unchanged.
+    const logAccount = accountForTab(lease && lease.tab, logPlatform);
     if (typedPrompts.length) {
       const servedModel =
         logServedModel || (lease && lease.tab && lease.tab.model) || (getTabForPlatform(logPlatform) || {}).model || null;
@@ -2341,6 +2381,7 @@ async function completeChat(payload, options = {}) {
         ok: false,
         error: (err && (err.type || err.errorType)) || (err && err.status ? String(err.status) : 'error'),
         fixes: Math.max(0, typedPrompts.length - 1),
+        ...(logAccount ? { account: logAccount } : {}),
         ...(logBreakdownTokens ? { breakdown: logBreakdownTokens } : {}),
         usage: {
           input_tokens: 0,
@@ -2369,7 +2410,7 @@ async function completeChat(payload, options = {}) {
     }
     // A quota failure closes the platform's quota window in the usage log;
     // flush after the failed line above so the window includes it.
-    if (isQuotaError(err)) flushPendingQuotaEvent(platform);
+    if (isQuotaError(err)) flushPendingQuotaEvent(platform, logAccount);
     throw err;
   } finally {
     if (lease) lease.release();
@@ -2940,6 +2981,10 @@ function start() {
         return {
           platform: tab.platform,
           model: tab.model,
+          tabId: tab.tabId !== undefined && tab.tabId !== null ? tab.tabId : null,
+          busy: Boolean(inFlight || tabPool.isLeased(tab) || (tab.busyUntil && tab.busyUntil > Date.now())),
+          title: tab.title || null,
+          pageError: tab.pageError || null,
           url: stripUrlQuery(tab.url),
           ready: tab.ready,
           session: { signedIn: tab.session.signedIn, account: tab.session.account },

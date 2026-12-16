@@ -20,6 +20,11 @@
   let lastReportedModel = '';
   let inFlightPromptId = null;
   let promptSignalActive = false;
+  let lastActivityAt = Date.now();
+  let lastReportedPageError = null;
+  function noteActivity() {
+    lastActivityAt = Date.now();
+  }
 
   // Hidden tabs throttle page timers (>= 1 s, intensively ~once a minute), so
   // nothing prompt-critical may rely on this page's own timers alone. The
@@ -71,7 +76,28 @@
           return false;
         }
         if (message.type === 'BRIDGE_PING') {
-          sendResponse({ ok: true, pong: true });
+          let payload = { ok: true, pong: true };
+          try {
+            const pageError = checkAndReportPageError();
+            let hasInputBox = false;
+            try {
+              hasInputBox = Boolean(currentAdapter && currentAdapter.findInputBox());
+            } catch {}
+            payload = {
+              ok: true,
+              pong: true,
+              platform,
+              ready: pageError ? false : enterpriseChatReady(),
+              hasInputBox,
+              busy: isTabBusy(),
+              hasUnsentInput: hasUnsentInputText(),
+              pageError: pageError || null,
+              title: currentPageTitle(),
+              url: currentPageUrl(),
+              lastActivityAt
+            };
+          } catch {}
+          sendResponse(payload);
           return false;
         }
         return false;
@@ -88,6 +114,11 @@
       h === 'vertexaisearch.cloud.google.com' ||
       h.endsWith('.vertexaisearch.cloud.google.com')
     );
+  }
+
+  function isAIPassHost(host) {
+    const h = String(host || '').toLowerCase();
+    return h === 'de.aipass.net' || h.endsWith('.de.aipass.net') || h === 'aipass.go.th' || h.endsWith('.aipass.go.th');
   }
 
   function getPlatform() {
@@ -554,6 +585,44 @@
     return useDeepDom ? queryAllDeep(selector, root) : Array.from(root.querySelectorAll(selector));
   }
 
+  const ACCOUNT_NAME_UI_WORDS = new Set([
+    'new chat',
+    'settings',
+    'search',
+    'history',
+    'upgrade',
+    'help',
+    'share',
+    'sign in',
+    'แชทใหม่',
+    'ตั้งค่า',
+    'ค้นหา',
+    'ประวัติ',
+    'อัปเกรด',
+    'ช่วยเหลือ',
+    'แชร์',
+    'เข้าสู่ระบบ'
+  ]);
+
+  // The account label is a display name (e.g. "Somporn Jitdee"), never an email.
+  function looksLikeAccountName(raw) {
+    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (text.length < 2 || text.length > 60) return false;
+    if (text.includes('@') || /\d/.test(text)) return false;
+    if (ACCOUNT_NAME_UI_WORDS.has(text.toLowerCase())) return false;
+    // Mostly letters plus spaces: allow spaces and common name punctuation,
+    // but every remaining character must be a Unicode letter (Thai included).
+    const letters = text.replace(/[\s.'’\-]/g, '');
+    return letters.length >= 2 && /^\p{L}+$/u.test(letters);
+  }
+
+  function hasAccountMenuContext(el) {
+    return Boolean(
+      el.closest('button, a, [role="button"]') ||
+        el.closest('header, nav, aside, [role="banner"], [role="navigation"], [role="complementary"]')
+    );
+  }
+
   // 1b. Session detection: the tab runs inside the real Chrome profile, so it
   // answers with whatever account is signed in there. We only report the
   // signed-in state and a masked account label, never cookies or tokens.
@@ -589,6 +658,53 @@
           const raw = accountEl.getAttribute('aria-label') || '';
           return { signedIn: true, account: raw ? maskAccount(raw) : null };
         }
+        // The nav account label may be a display name, not an email.
+        const navAccountEl = queryDeep('.nav-account-name') || document.querySelector('.nav-account-name');
+        if (navAccountEl) {
+          const raw = (navAccountEl.getAttribute('title') || navAccountEl.innerText || navAccountEl.textContent || '').trim();
+          return { signedIn: true, account: maskAccount(raw) };
+        }
+        if (currentAdapter && currentAdapter.findInputBox()) {
+          return { signedIn: true, account: null };
+        }
+        return { signedIn: null, account: null };
+      }
+
+      if (isAIPassHost(host)) {
+        // Signed-out AI Pass pages show a login link; signed-in pages carry the
+        // account email on the user/profile menu (aria-label or visible text)
+        // or somewhere in the header/nav/sidebar.
+        if (
+          domQuery(
+            'a[href*="/login"], a[href*="/signin"], a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"], button[aria-label*="sign in" i], button[aria-label*="เข้าสู่ระบบ" i]'
+          )
+        ) {
+          return { signedIn: false, account: null };
+        }
+        const accountEl = domQuery(
+          '[aria-label*="@"], button[aria-label*="account" i], button[aria-label*="profile" i], button[aria-label*="บัญชี" i], button[aria-label*="โปรไฟล์" i], header img[alt*="@"], nav img[alt*="@"]'
+        );
+        if (accountEl) {
+          const raw = `${accountEl.getAttribute('aria-label') || ''} ${accountEl.getAttribute('alt') || ''} ${
+            accountEl.innerText || accountEl.textContent || ''
+          }`.trim();
+          return { signedIn: true, account: raw ? maskAccount(raw) : null };
+        }
+        for (const scope of ['header', 'nav', 'aside', '[role="banner"]', '[role="navigation"]', '[role="complementary"]']) {
+          const el = document.querySelector(scope);
+          const text = el && (el.innerText || el.textContent || '');
+          const match = text && text.match(/[\w.+-]+@[\w.-]+/);
+          if (match) return { signedIn: true, account: maskAccount(match[0]) };
+        }
+        // The account label can be a display name with no email or aria-label.
+        const nameCandidates = domQueryAll(
+          'span[class*="truncate"][class*="text-text-primary"], span[class*="truncate"][class*="font-medium"], [class*="truncate"][class*="text-text-primary"]'
+        );
+        const names = nameCandidates
+          .map((el) => ({ el, text: (el.innerText || el.textContent || '').trim() }))
+          .filter(({ text }) => looksLikeAccountName(text));
+        const preferred = names.find(({ el }) => hasAccountMenuContext(el)) || names[0];
+        if (preferred) return { signedIn: true, account: maskAccount(preferred.text) };
         if (currentAdapter && currentAdapter.findInputBox()) {
           return { signedIn: true, account: null };
         }
@@ -599,14 +715,26 @@
         const signIn = document.querySelector('a[href*="/auth/login"], button[data-testid="login-button"]');
         const profile = document.querySelector('[data-testid="profile-button"], button[aria-label*="account" i]');
         if (signIn) return { signedIn: false, account: null };
-        return { signedIn: profile ? true : null, account: null };
+        let account = null;
+        if (profile) {
+          const raw = `${profile.getAttribute('aria-label') || ''} ${profile.innerText || profile.textContent || ''}`.trim();
+          const match = raw.match(/[\w.+-]+@[\w.-]+/);
+          if (match) account = maskAccount(match[0]);
+        }
+        return { signedIn: profile ? true : null, account };
       }
 
       if (host.includes('claude.ai')) {
         const signIn = document.querySelector('a[href*="/login"], button[data-testid="login-with-google"]');
         const userMenu = document.querySelector('[data-testid="user-menu"], button[aria-label*="settings" i], [data-testid="avatar"]');
         if (signIn) return { signedIn: false, account: null };
-        return { signedIn: userMenu ? true : null, account: null };
+        let account = null;
+        if (userMenu) {
+          const raw = `${userMenu.getAttribute('aria-label') || ''} ${userMenu.innerText || userMenu.textContent || ''}`.trim();
+          const match = raw.match(/[\w.+-]+@[\w.-]+/);
+          if (match) account = maskAccount(match[0]);
+        }
+        return { signedIn: userMenu ? true : null, account };
       }
     } catch (err) {
       /* DOM changed: report unknown rather than a wrong state */
@@ -619,7 +747,7 @@
     const match = text.match(/[\w.+-]+@[\w.-]+/);
     const email = match ? match[0] : '';
     const at = email.indexOf('@');
-    if (at < 1) return text.slice(0, 24);
+    if (at < 1) return text.slice(0, 24).trim();
     const name = email.slice(0, at);
     const domain = email.slice(at + 1);
     return `${name.slice(0, 2)}***@${domain}`;
@@ -2180,9 +2308,139 @@
     }
   });
 
+  function currentPageTitle() {
+    try {
+      return typeof document.title === 'string' ? document.title : document.title ? String(document.title) : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function currentPageUrl() {
+    try {
+      return window.location.href;
+    } catch {
+      try {
+        return location.href;
+      } catch {
+        return '';
+      }
+    }
+  }
+
+  // Error / sign-in confirmation pages have no chat input: the tab title or
+  // page text replaces the chat. The bare-root "404 Nothing here" fixture
+  // (title empty, that exact body text) must NOT match, so only an explicit
+  // "Error <code>" (or the phrases below) counts — never a bare "404".
+  function matchErrorOrConfirmTitle(title) {
+    const text = String(title || '');
+    if (!text.trim()) return null;
+    if (/Sign-in confirmation|Confirm sign-in|ยืนยันการลงชื่อเข้าใช้/i.test(text)) return 'sign_in_confirmation';
+    if (
+      /\bError\s+(?:400|401|403|404|405|408|5\d\d)\b/i.test(text) ||
+      /405\s*Method Not Allowed/i.test(text) ||
+      /That(?:['’]s| is) an error/i.test(text) ||
+      /502\s+Bad Gateway/i.test(text) ||
+      /503\s+Service Unavailable/i.test(text) ||
+      /504\s+Gateway Time-?out/i.test(text) ||
+      /Aw,?\s+Snap/i.test(text) ||
+      /This site can(?:['’]t|not) be reached/i.test(text) ||
+      /This page isn(?:['’]t| not) working/i.test(text) ||
+      /หน้าเว็บนี้ไม่ทำงาน/.test(text) ||
+      /ไม่สามารถเข้าถึงเว็บไซต์นี้/.test(text)
+    ) {
+      return 'http_error';
+    }
+    return null;
+  }
+
+  function detectPageError() {
+    try {
+      if (!currentAdapter || currentAdapter.findInputBox()) return null;
+    } catch {
+      return null;
+    }
+    const title = currentPageTitle();
+    const fromTitle = matchErrorOrConfirmTitle(title);
+    if (fromTitle) return fromTitle;
+    let bodyText = '';
+    try {
+      const bodyEl = document.body || document.documentElement;
+      bodyText = String((bodyEl && (bodyEl.innerText || bodyEl.textContent)) || '').slice(0, 2000);
+    } catch {}
+    if (bodyText) {
+      // Bare-root fixture stays unmatched when the title is empty.
+      if (!title && /^\s*404 Nothing here\s*$/i.test(bodyText.slice(0, 2000))) return null;
+      return matchErrorOrConfirmTitle(bodyText);
+    }
+    return null;
+  }
+
+  function checkAndReportPageError() {
+    let pageError = null;
+    try {
+      pageError = detectPageError();
+    } catch {
+      return lastReportedPageError;
+    }
+    if (pageError) {
+      if (pageError !== lastReportedPageError) {
+        lastReportedPageError = pageError;
+        try {
+          sendRuntimeMessage({
+            type: 'BRIDGE_PAGE_ERROR',
+            platform,
+            pageError,
+            title: currentPageTitle(),
+            url: currentPageUrl()
+          }).catch(() => {});
+        } catch {}
+      }
+    } else {
+      lastReportedPageError = null;
+    }
+    return pageError;
+  }
+
+  function hasUnsentInputText() {
+    try {
+      const input = currentAdapter && currentAdapter.findInputBox();
+      if (!input) return false;
+      const parts = [input.value, input.textContent, input.innerText];
+      return parts.some((part) => typeof part === 'string' && part.trim().length > 0);
+    } catch {
+      return false;
+    }
+  }
+
+  function isTabBusy() {
+    try {
+      if (isGenerating || promptSignalActive || inFlightPromptId) return true;
+      return Boolean(currentAdapter && typeof currentAdapter.findStopButton === 'function' && currentAdapter.findStopButton());
+    } catch {
+      return Boolean(isGenerating || promptSignalActive || inFlightPromptId);
+    }
+  }
+
+  try {
+    if (document && typeof document.addEventListener === 'function') {
+      for (const type of ['keydown', 'mousedown', 'input', 'paste']) {
+        try {
+          document.addEventListener(type, noteActivity, { passive: true });
+        } catch {
+          document.addEventListener(type, noteActivity);
+        }
+      }
+    }
+  } catch {}
+
   // On Gemini Enterprise a page without the chat input (e.g. the Google 404
   // page at the bare root) is not a chat page, however well the socket is doing.
+  // Any detected error/confirmation page is likewise never ready.
   function enterpriseChatReady() {
+    try {
+      if (detectPageError()) return false;
+    } catch {}
     if (platform !== 'Gemini Enterprise') return true;
     try {
       return Boolean(currentAdapter.findInputBox());
@@ -3739,6 +3997,7 @@
     // Claim the tab before the first await: a second prompt arriving while
     // this one waits for the page must be refused, never typed in too.
     isGenerating = true;
+    noteActivity();
     setStatus('busy');
     signalPromptStart(id);
 
@@ -3757,6 +4016,7 @@
           url: location.href
         });
         signalPromptFinish();
+        noteActivity();
         isGenerating = false;
         setStatus('ready');
         return;
@@ -3920,6 +4180,7 @@
       });
     } finally {
       signalPromptFinish();
+      noteActivity();
       isGenerating = false;
       setStatus('ready');
     }
@@ -4009,6 +4270,7 @@
       lastReportedModel = activeModel;
       console.log(`[Agent Bridge] Connected to CLI orchestrator on ${platform} (${activeModel}) [Safe Mode: ${safeModeActive}]`);
       setStatus(isGenerating ? 'busy' : 'ready');
+      const helloPageError = checkAndReportPageError();
 
       socket.send(
         JSON.stringify({
@@ -4019,7 +4281,9 @@
           ...(inFlightPromptId ? { activePromptId: inFlightPromptId } : {}),
           platform,
           model: activeModel,
-          ready: enterpriseChatReady(),
+          ready: helloPageError ? false : enterpriseChatReady(),
+          title: currentPageTitle(),
+          pageError: helloPageError || null,
           safeMode: safeModeActive,
           ...visibilityFields(),
           url: window.location.href,
@@ -4079,11 +4343,13 @@
       return;
     }
     reportEnterpriseHomeUrl();
+    const periodicPageError = checkAndReportPageError();
     if (socket && socket.readyState === WebSocket.OPEN) {
       const currentModel = currentAdapter.getModelName();
       const session = getSessionState();
-      const ready = enterpriseChatReady();
-      const sessionSignature = `${session.signedIn}|${session.account || ''}|${ready}|${document.visibilityState}|${tabFocused()}`;
+      const ready = periodicPageError ? false : enterpriseChatReady();
+      const pageTitle = currentPageTitle();
+      const sessionSignature = `${session.signedIn}|${session.account || ''}|${ready}|${document.visibilityState}|${tabFocused()}|${periodicPageError || ''}|${pageTitle}`;
       if (currentModel !== lastReportedModel || sessionSignature !== lastSessionSignature) {
         lastReportedModel = currentModel;
         lastSessionSignature = sessionSignature;
@@ -4094,6 +4360,8 @@
             platform,
             model: currentModel,
             ready,
+            title: pageTitle,
+            pageError: periodicPageError || null,
             safeMode: safeModeActive,
             ...visibilityFields(),
             url: window.location.href,
@@ -4119,6 +4387,8 @@
           platform,
           model: currentAdapter.getModelName(),
           ready: enterpriseChatReady(),
+          title: currentPageTitle(),
+          pageError: checkAndReportPageError() || null,
           safeMode: safeModeActive,
           ...visibilityFields(),
           url: window.location.href
@@ -4140,6 +4410,11 @@
   }
   window.__geminiBridgeCleanup = () => {
     signalPromptFinish();
+    try {
+      if (document && typeof document.removeEventListener === 'function') {
+        for (const type of ['keydown', 'mousedown', 'input', 'paste']) document.removeEventListener(type, noteActivity);
+      }
+    } catch {}
     teardownEnterpriseMainClient();
     stopped = true;
     clearInterval(statusTimer);

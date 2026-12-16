@@ -5,8 +5,9 @@
  * Reports token usage from a bridge usage log (.bridge/usage.jsonl).
  *
  *   node scripts/usage-report.js [--file <path>] [--days N]
- *                                [--platform <name>] [--json] [-h|--help]
- *   npm run usage [-- --days 7 --platform "Gemini Enterprise"]
+ *                                [--platform <name>] [--account <name>]
+ *                                [--by-account] [--json] [-h|--help]
+ *   npm run usage [-- --days 7 --platform "Gemini Enterprise" --by-account]
  *
  * Input is one JSON object per line: successful requests, failed requests
  * (`ok: false`, lines without `ok` are successful) and quota events
@@ -45,6 +46,9 @@ Options:
   --days <N>         Only the last N local days, today included (default: all)
   --platform <name>  Only platforms whose name contains <name>
                      (case-insensitive substring)
+  --account <name>   Only accounts whose name contains <name>
+                     (case-insensitive substring)
+  --by-account       Also group usage and quota windows by platform and account
   --json             Machine-readable JSON output of the same data
   --by-source        Group prompt composition by source (openai/anthropic)
                      in addition to platform and model
@@ -252,14 +256,19 @@ function emptyDayTotals() {
  * @param {object} [opts]
  * @param {number} [opts.days]      Only the last N local days (today included).
  * @param {string} [opts.platform]  Case-insensitive platform substring filter.
+ * @param {string} [opts.account]   Case-insensitive account substring filter.
+ * @param {boolean} [opts.byAccount] Also group usage and quota windows by
+ *   platform + account (auto-enabled when any entry carries an account).
  * @param {boolean} [opts.bySource] Also group prompt composition by the
  *   entry source (openai/anthropic/...).
  * @param {Date|string|number} [opts.now]  "Now" for the open window, the
  *   --days cutoff and generatedAt. Defaults to the current time.
  * @returns {{generatedAt: string, skipped: number, corrupt: number,
- *   filters: {days: number|null, platform: string|null, bySource: boolean},
+ *   filters: {days: number|null, platform: string|null, account: string|null,
+ *   bySource: boolean, byAccount: boolean},
  *   byDay: Array, totals: object, windows: Array, quotaEstimates: Array,
- *   composition: {skipped: number, rows: Array, totals: Array}}}
+ *   composition: {skipped: number, rows: Array, totals: Array},
+ *   byAccount?: Array, byAccountDay?: Array}}
  *
  * Windows are computed per platform in entry order: a window starts at the
  * first request after the previous quota event of that platform (or at the
@@ -295,7 +304,13 @@ function buildReport(entries, opts = {}) {
       ? null
       : String(options.platform);
   const needle = platformFilter ? platformFilter.toLowerCase() : null;
+  const accountFilter =
+    options.account === undefined || options.account === null || String(options.account) === ''
+      ? null
+      : String(options.account);
+  const accountNeedle = accountFilter ? accountFilter.toLowerCase() : null;
   const bySource = Boolean(options.bySource || options['by-source'] || options.by_source);
+  const byAccountOpt = Boolean(options.byAccount || options['by-account'] || options.by_account);
   const cutoffMs =
     days === null ? null : new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1)).getTime();
 
@@ -314,15 +329,20 @@ function buildReport(entries, opts = {}) {
     }
     const rawPlatform = entry.platform === undefined || entry.platform === null ? '' : String(entry.platform);
     if (needle && !rawPlatform.toLowerCase().includes(needle)) continue;
+    const rawAccount =
+      entry.account === undefined || entry.account === null ? '' : String(entry.account).trim();
+    if (accountNeedle && !rawAccount.toLowerCase().includes(accountNeedle)) continue;
     if (cutoffMs !== null && date.getTime() < cutoffMs) continue;
     prepared.push({
       entry,
       date,
       platform: rawPlatform === '' ? 'unknown' : rawPlatform,
+      account: rawAccount === '' ? null : rawAccount,
       quota: isQuotaEvent(entry),
       failed: isFailedRequest(entry)
     });
   }
+  const includeAccounts = byAccountOpt || prepared.some((p) => p.account);
 
   // --- A. by day (local date) ---
   const dayMap = new Map();
@@ -358,19 +378,98 @@ function buildReport(entries, opts = {}) {
   }
   const byDay = [...dayMap.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 
-  // --- B. quota windows per platform ---
+  // --- A2. by platform + account (summary and per day) ---
+  // Entries without an account group under 'unknown'. The rows are only
+  // attached to the report when --by-account is given or the log carries
+  // accounts at all (see includeAccounts above).
+  const accountDayMap = new Map();
+  const accountMap = new Map();
+  for (const p of prepared) {
+    const account = p.account || 'unknown';
+    const date = localDateKey(p.date);
+    const dayKey = `${date}\0${p.platform}\0${account}`;
+    let dayRow = accountDayMap.get(dayKey);
+    if (!dayRow) {
+      dayRow = { date, platform: p.platform, account, ...emptyDayTotals() };
+      accountDayMap.set(dayKey, dayRow);
+    }
+    const summaryKey = `${p.platform}\0${account}`;
+    let summary = accountMap.get(summaryKey);
+    if (!summary) {
+      summary = { platform: p.platform, account, days: 0, ...emptyDayTotals() };
+      accountMap.set(summaryKey, summary);
+    }
+    if (p.quota) {
+      dayRow.quota_events++;
+      summary.quota_events++;
+      continue;
+    }
+    const u = usageNumbers(p.entry);
+    const fixes = numValue(p.entry.fixes);
+    if (p.failed) {
+      dayRow.failed++;
+      summary.failed++;
+    } else {
+      dayRow.ok++;
+      summary.ok++;
+    }
+    for (const target of [dayRow, summary]) {
+      target.sent_tokens += u.sent_tokens;
+      target.output_tokens += u.output_tokens;
+      target.transcript_tokens += u.transcript_tokens;
+      target.cache_read_input_tokens += u.cache_read_input_tokens;
+      target.fixes += fixes;
+    }
+  }
+  const cmpAccount = (a, b) =>
+    a.platform < b.platform
+      ? -1
+      : a.platform > b.platform
+        ? 1
+        : a.account < b.account
+          ? -1
+          : a.account > b.account
+            ? 1
+            : 0;
+  const byAccountDay = [...accountDayMap.values()].sort(
+    (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : cmpAccount(a, b))
+  );
+  const byAccount = [...accountMap.values()]
+    .map((s) => {
+      const days = byAccountDay.filter((d) => d.platform === s.platform && d.account === s.account).length;
+      return {
+        platform: s.platform,
+        account: s.account,
+        days,
+        ok: s.ok,
+        failed: s.failed,
+        avg_ok_per_day: days ? Math.round(s.ok / days) : 0,
+        avg_sent_tokens_per_day: days ? Math.round(s.sent_tokens / days) : 0,
+        sent_tokens: s.sent_tokens,
+        output_tokens: s.output_tokens,
+        transcript_tokens: s.transcript_tokens,
+        cache_read_input_tokens: s.cache_read_input_tokens,
+        fixes: s.fixes,
+        quota_events: s.quota_events
+      };
+    })
+    .sort(cmpAccount);
+
+  // --- B. quota windows per platform (+ account when logged) ---
   const states = new Map();
-  const stateFor = (platform) => {
-    let s = states.get(platform);
+  const stateFor = (platform, account) => {
+    const key = account ? `${platform}\0${account}` : platform;
+    let s = states.get(key);
     if (!s) {
-      s = { platform, windows: [], current: null, lastClosed: null, awaitingFirstSuccess: false };
-      states.set(platform, s);
+      s = { platform, account: account || null, windows: [], current: null, lastClosed: null, awaitingFirstSuccess: false };
+      states.set(key, s);
     }
     return s;
   };
   const startWindow = (state, startMs) => {
     const w = {
       platform: state.platform,
+      ...(state.account ? { account: state.account } : {}),
       startMs,
       endMs: null,
       ended_in_quota: false,
@@ -393,7 +492,7 @@ function buildReport(entries, opts = {}) {
   };
 
   for (const p of prepared) {
-    const state = stateFor(p.platform);
+    const state = stateFor(p.platform, p.account);
     if (p.quota) {
       if (state.current) {
         state.current.endMs = p.date.getTime();
@@ -425,6 +524,7 @@ function buildReport(entries, opts = {}) {
       const endForDuration = w.ended_in_quota ? w.endMs : nowMs;
       windows.push({
         platform: w.platform,
+        ...(w.account ? { account: w.account } : {}),
         start: new Date(w.startMs).toISOString(),
         end: w.ended_in_quota ? new Date(w.endMs).toISOString() : null,
         open: !w.ended_in_quota,
@@ -439,22 +539,24 @@ function buildReport(entries, opts = {}) {
     }
   }
 
-  // Rough per-platform quota estimate from closed windows.
+  // Rough per-platform (and account) quota estimate from closed windows.
   const closedByPlatform = new Map();
   for (const w of windows) {
     if (!w.ended_in_quota) continue;
-    let arr = closedByPlatform.get(w.platform);
-    if (!arr) closedByPlatform.set(w.platform, (arr = []));
-    arr.push(w);
+    const key = w.account ? `${w.platform}\0${w.account}` : w.platform;
+    let group = closedByPlatform.get(key);
+    if (!group) closedByPlatform.set(key, (group = { platform: w.platform, account: w.account || null, closed: [] }));
+    group.closed.push(w);
   }
   const quotaEstimates = [];
-  for (const [platform, closed] of closedByPlatform) {
+  for (const { platform, account, closed } of closedByPlatform.values()) {
     if (closed.length < 2) continue;
     const reqs = closed.map((w) => w.requests);
     const sents = closed.map((w) => w.sent_tokens);
     const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
     quotaEstimates.push({
       platform,
+      ...(account ? { account } : {}),
       closed_windows: closed.length,
       avg_requests: Math.round(mean(reqs)),
       min_requests: Math.min(...reqs),
@@ -564,17 +666,22 @@ function buildReport(entries, opts = {}) {
   }
   const composition = { skipped: compositionSkipped, rows: compositionRows, totals: compositionTotals };
 
-  return {
+  const report = {
     generatedAt: now.toISOString(),
     skipped,
     corrupt,
-    filters: { days, platform: platformFilter, bySource },
+    filters: { days, platform: platformFilter, account: accountFilter, bySource, byAccount: includeAccounts },
     byDay,
     totals,
     windows,
     quotaEstimates,
     composition
   };
+  if (includeAccounts) {
+    report.byAccount = byAccount;
+    report.byAccountDay = byAccountDay;
+  }
+  return report;
 }
 
 /* ---------- text formatting ---------- */
@@ -663,12 +770,83 @@ function formatTextReport(report, opts = {}) {
   lines.push(...renderTable(dayHeaders, [...byDay.map((d) => dayRow(d)), dayRow(totals, 'Total')]));
   lines.push('');
 
+  const byAccount = report.byAccount || [];
+  const byAccountDay = report.byAccountDay || [];
+  if (byAccount.length > 0) {
+    lines.push('By platform & account (summary)');
+    const headers = [
+      'Platform',
+      'Account',
+      'Days',
+      'OK',
+      'Failed',
+      'Avg OK/day',
+      'Avg sent tokens/day',
+      'Sent tokens',
+      'Output tokens',
+      'Transcript tokens',
+      'Cache read tokens',
+      'Fixes',
+      'Quota events'
+    ];
+    const rows = byAccount.map((a) => [
+      a.platform,
+      a.account,
+      formatNumber(a.days),
+      formatNumber(a.ok),
+      formatNumber(a.failed),
+      formatNumber(a.avg_ok_per_day),
+      formatNumber(a.avg_sent_tokens_per_day),
+      formatNumber(a.sent_tokens),
+      formatNumber(a.output_tokens),
+      formatNumber(a.transcript_tokens),
+      formatNumber(a.cache_read_input_tokens),
+      formatNumber(a.fixes),
+      formatNumber(a.quota_events)
+    ]);
+    lines.push(...renderTable(headers, rows));
+    lines.push('');
+  }
+  if (byAccountDay.length > 0) {
+    lines.push('By platform & account (per day)');
+    const headers = [
+      'Date',
+      'Platform',
+      'Account',
+      'OK',
+      'Failed',
+      'Sent tokens',
+      'Output tokens',
+      'Transcript tokens',
+      'Cache read tokens',
+      'Fixes',
+      'Quota events'
+    ];
+    const rows = byAccountDay.map((d) => [
+      d.date,
+      d.platform,
+      d.account,
+      formatNumber(d.ok),
+      formatNumber(d.failed),
+      formatNumber(d.sent_tokens),
+      formatNumber(d.output_tokens),
+      formatNumber(d.transcript_tokens),
+      formatNumber(d.cache_read_input_tokens),
+      formatNumber(d.fixes),
+      formatNumber(d.quota_events)
+    ]);
+    lines.push(...renderTable(headers, rows));
+    lines.push('');
+  }
+
   lines.push('By quota window (per platform)');
   if (windows.length === 0) {
     lines.push('(no quota windows)');
   } else {
+    const hasWindowAccount = windows.some((w) => w && w.account);
     const headers = [
       'Platform',
+      ...(hasWindowAccount ? ['Account'] : []),
       'Start',
       'End',
       'Duration',
@@ -680,6 +858,7 @@ function formatTextReport(report, opts = {}) {
     ];
     const rows = windows.map((w) => [
       w.platform,
+      ...(hasWindowAccount ? [w.account || ''] : []),
       formatLocalDateTime(w.start),
       w.end ? formatLocalDateTime(w.end) : 'open',
       formatDuration(w.duration_ms),
@@ -766,7 +945,16 @@ function formatTextReport(report, opts = {}) {
 /* ---------- CLI ---------- */
 
 function parseArgs(argv) {
-  const args = { file: undefined, days: undefined, platform: undefined, json: false, help: false, bySource: false };
+  const args = {
+    file: undefined,
+    days: undefined,
+    platform: undefined,
+    account: undefined,
+    json: false,
+    help: false,
+    bySource: false,
+    byAccount: false
+  };
   const list = Array.isArray(argv) ? argv : [];
   const valueAfter = (i, flag) => {
     if (i + 1 >= list.length) throw new Error(`${flag} requires a value`);
@@ -780,6 +968,8 @@ function parseArgs(argv) {
       args.json = true;
     } else if (arg === '--by-source' || arg === '--bySource') {
       args.bySource = true;
+    } else if (arg === '--by-account' || arg === '--byAccount') {
+      args.byAccount = true;
     } else if (arg === '--file') {
       args.file = valueAfter(i, '--file');
       i++;
@@ -795,6 +985,11 @@ function parseArgs(argv) {
       i++;
     } else if (arg.startsWith('--platform=')) {
       args.platform = arg.slice('--platform='.length);
+    } else if (arg === '--account') {
+      args.account = valueAfter(i, '--account');
+      i++;
+    } else if (arg.startsWith('--account=')) {
+      args.account = arg.slice('--account='.length);
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -825,14 +1020,16 @@ function resolveInputFile(args) {
 }
 
 function emptyJsonReport(args, now) {
-  return {
+  const report = {
     generatedAt: (now || new Date()).toISOString(),
     skipped: 0,
     corrupt: 0,
     filters: {
       days: args && args.days !== undefined ? args.days : null,
       platform: args && args.platform ? String(args.platform) : null,
-      bySource: Boolean(args && args.bySource)
+      account: args && args.account ? String(args.account) : null,
+      bySource: Boolean(args && args.bySource),
+      byAccount: Boolean(args && args.byAccount)
     },
     byDay: [],
     totals: emptyDayTotals(),
@@ -840,6 +1037,11 @@ function emptyJsonReport(args, now) {
     quotaEstimates: [],
     composition: { skipped: 0, rows: [], totals: [] }
   };
+  if (args && args.byAccount) {
+    report.byAccount = [];
+    report.byAccountDay = [];
+  }
+  return report;
 }
 
 function printNoData(message, args) {
@@ -887,7 +1089,14 @@ function main(argv) {
   }
 
   const parsed = parseLines(text);
-  const report = buildReport(parsed, { days: args.days, platform: args.platform, bySource: args.bySource, now: new Date() });
+  const report = buildReport(parsed, {
+    days: args.days,
+    platform: args.platform,
+    account: args.account,
+    bySource: args.bySource,
+    byAccount: args.byAccount,
+    now: new Date()
+  });
   if (args.json) console.log(JSON.stringify(report, null, 2));
   else console.log(formatTextReport(report, { file: displayPath }));
   return 0;

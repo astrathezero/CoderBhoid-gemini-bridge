@@ -86,6 +86,47 @@ test('recorder keeps totals per platform and model and appends JSONL', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('recorder keeps totals per platform+account and preserves account on lines', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-'));
+  const file = path.join(dir, 'usage.jsonl');
+  const rec = new usage.UsageRecorder({ filePath: file });
+  const u = usage.computeUsage({ fullText: chars(400), sentText: chars(400), replies: [chars(40)] });
+  rec.record({ source: 'openai', platform: 'AI Pass', model: 'm', account: 'ab***@example.com', usage: u });
+  rec.record({ source: 'openai', platform: 'AI Pass', model: 'm', account: 'cd***@example.com', usage: u });
+  // No account reported groups under 'unknown'.
+  rec.record({ source: 'openai', platform: 'AI Pass', model: 'm', usage: u });
+  // An explicit null is omitted from the line and groups under 'unknown' too.
+  rec.record({ source: 'openai', platform: 'Gemini Enterprise', model: 'm', account: null, usage: u });
+
+  const s = rec.summary();
+  assert.equal(s.by_account['AI Pass:ab***@example.com'].requests, 1);
+  assert.equal(s.by_account['AI Pass:cd***@example.com'].requests, 1);
+  assert.equal(s.by_account['AI Pass:unknown'].requests, 1);
+  assert.equal(s.by_account['Gemini Enterprise:unknown'].requests, 1);
+  assert.equal(s.by_account['AI Pass:ab***@example.com'].output_tokens, 10);
+
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines[0].account, 'ab***@example.com');
+  assert.equal(lines[1].account, 'cd***@example.com');
+  assert.equal('account' in lines[2], false);
+  assert.equal('account' in lines[3], false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('recordQuotaEvent stores account only when it is a non-empty string', () => {
+  const rec = new usage.UsageRecorder();
+  rec.record({ platform: 'AI Pass', account: 'ab***@example.com', usage: WINDOW_USAGE({ sent: 10 }) });
+  const withAccount = rec.recordQuotaEvent('AI Pass', '2026-01-15T10:30:00.000Z', 'ab***@example.com');
+  assert.equal(withAccount.account, 'ab***@example.com');
+  assert.equal(withAccount.window.sent_tokens, 10);
+
+  const withoutAccount = rec.recordQuotaEvent('AI Pass', '2026-01-15T11:00:00.000Z');
+  assert.equal('account' in withoutAccount, false);
+
+  const blankAccount = rec.recordQuotaEvent('AI Pass', '2026-01-15T11:30:00.000Z', '   ');
+  assert.equal('account' in blankAccount, false);
+});
+
 const WINDOW_USAGE = ({ sent = 0, out = 0, transcript = 0, cacheRead = 0 } = {}) => ({
   input_tokens: 0,
   cache_read_input_tokens: cacheRead,

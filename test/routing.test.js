@@ -10,6 +10,8 @@ const {
   platformForModelId,
   normalizePlatformName,
   selectPlatform,
+  compareTabs,
+  tabReady,
   missingTabMessage,
   parseEnterpriseVariant,
   enterpriseDesiredModel,
@@ -268,6 +270,98 @@ test('routing prefers a visible idle tab, and a hidden idle tab over a busy visi
   );
 });
 
+test('tabReady is false only for ready === false, and compareTabs prefers ready tabs right after busy', () => {
+  assert.equal(tabReady(null), true);
+  assert.equal(tabReady(undefined), true);
+  assert.equal(tabReady({}), true);
+  assert.equal(tabReady({ ready: true }), true);
+  assert.equal(tabReady({ ready: null }), true);
+  assert.equal(tabReady({ ready: false }), false);
+
+  const unreadyVisibleRecent = {
+    platform: 'Gemini Enterprise',
+    ready: false,
+    visibilityState: 'visible',
+    focused: true,
+    lastFocusedAt: 9999,
+    lastUsedAt: 9999,
+    lastSeenAt: 9999
+  };
+  const readyHiddenOld = {
+    platform: 'Gemini Enterprise',
+    ready: true,
+    visibilityState: 'hidden',
+    focused: false,
+    lastFocusedAt: 1,
+    lastUsedAt: 1,
+    lastSeenAt: 1
+  };
+  // Ready beats visibility/focus/recency...
+  assert.ok(compareTabs(readyHiddenOld, unreadyVisibleRecent) < 0);
+  assert.ok(compareTabs(unreadyVisibleRecent, readyHiddenOld) > 0);
+  assert.equal(selectPlatform({ modelId: 'gemini-enterprise', tabs: [unreadyVisibleRecent, readyHiddenOld] }).tab, readyHiddenOld);
+  // ...but busy still comes first (ready is compared right after busyDiff).
+  const busyReady = { ...readyHiddenOld, busy: true };
+  const idleUnready = { ...unreadyVisibleRecent };
+  assert.ok(compareTabs(busyReady, idleUnready) > 0, 'busy ready tab loses to idle unready tab');
+  assert.equal(selectPlatform({ modelId: 'gemini-enterprise', tabs: [busyReady, idleUnready] }).tab, idleUnready);
+  // Tabs with no ready field at all (ready !== false) tie on readiness and
+  // fall through to the visibility rule as before.
+  const noReadyField = { platform: 'Claude', visibilityState: 'visible', lastSeenAt: 1 };
+  assert.equal(tabReady(noReadyField), true);
+  assert.ok(compareTabs({ ...noReadyField, visibilityState: 'visible' }, { platform: 'Claude', visibilityState: 'hidden', lastSeenAt: 9999 }) < 0);
+});
+
+test('/api/status exposes tabId, busy, title and pageError per tab, logging a pageError once per transition', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge();
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+
+  const tab = await connectTab(port, {
+    platform: 'Gemini Enterprise',
+    model: 'Gemini Enterprise (Auto)',
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/ent-status',
+    tabId: 42,
+    title: 'Error 405',
+    pageError: 'http_error',
+    ready: false
+  });
+  t.after(() => tab.ws.close());
+
+  let status = await waitForStatus(base, (s) => s.tabs.some((x) => x.tabId === 42), 'error tab in status');
+  let entry = status.tabs.find((x) => x.tabId === 42);
+  assert.equal(entry.title, 'Error 405');
+  assert.equal(entry.pageError, 'http_error');
+  assert.equal(entry.busy, false);
+  assert.equal(entry.ready, false);
+
+  // Repeating the same pageError does not log again.
+  tab.ws.send(JSON.stringify({ type: 'STATUS', platform: 'Gemini Enterprise', title: 'Error 405', pageError: 'http_error', ready: false }));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const countLogs = () => bridge.output().split('pageError: http_error').length - 1;
+  assert.equal(countLogs(), 1, `pageError logged once for the transition:\n${bridge.output()}`);
+
+  // While a prompt is in flight the same entry reports busy: true.
+  tab.setReplyDelayMs(900);
+  const pendingChat = postChat(base, 'gemini-enterprise', 'slow question for status');
+  status = await waitForStatus(base, (s) => s.tabs.some((x) => x.tabId === 42 && x.busy && x.inFlight), 'busy tab in status');
+  entry = status.tabs.find((x) => x.tabId === 42);
+  assert.equal(entry.busy, true);
+  const r = await pendingChat;
+  assert.equal(r.status, 200, r.text);
+  status = await getStatus(base);
+  assert.equal(status.tabs.find((x) => x.tabId === 42).busy, false);
+
+  // Clearing and re-reporting the error is a new transition (logged again),
+  // and /api/status tracks the cleared/reported values.
+  tab.ws.send(JSON.stringify({ type: 'STATUS', platform: 'Gemini Enterprise', title: 'Gemini Enterprise', pageError: null, ready: true }));
+  status = await waitForStatus(base, (s) => s.tabs.some((x) => x.tabId === 42 && x.pageError === null), 'pageError cleared');
+  assert.equal(status.tabs.find((x) => x.tabId === 42).title, 'Gemini Enterprise');
+  tab.ws.send(JSON.stringify({ type: 'STATUS', platform: 'Gemini Enterprise', title: 'Error 405', pageError: 'http_error', ready: false }));
+  status = await waitForStatus(base, (s) => s.tabs.some((x) => x.tabId === 42 && x.pageError === 'http_error'), 'pageError reported again');
+  assert.equal(countLogs(), 2, `pageError logged again after clearing:\n${bridge.output()}`);
+});
+
 test('thread store does not continue a conversation across platforms', () => {
   const store = new ThreadStore();
   const sys = { role: 'system', content: 'You are OpenBot.' };
@@ -370,7 +464,7 @@ async function waitForStatus(base, predicate, label) {
   }
 }
 
-function connectTab(port, { platform, model, url, focused = false, visibilityState }) {
+function connectTab(port, { platform, model, url, focused = false, visibilityState, tabId, title, pageError, ready = true }) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`);
     const prompts = [];
@@ -397,7 +491,10 @@ function connectTab(port, { platform, model, url, focused = false, visibilitySta
           platform,
           model,
           url,
-          ready: true,
+          ready,
+          ...(tabId !== undefined ? { tabId } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(pageError !== undefined ? { pageError } : {}),
           focused,
           visibilityState,
           capabilities: ['threads', 'prompt-ids'],
