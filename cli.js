@@ -720,6 +720,7 @@ function bridgeErrorForExtensionError(data, platform) {
     // What the model had written before Enterprise swapped the reply for
     // its banned card (extension 2.2.1+): kept for .bridge/blocked only.
     if (data && typeof data.partialReply === 'string') err.partialReply = data.partialReply;
+    if (data && Number.isFinite(data.elapsedMs) && data.elapsedMs >= 0) err.elapsedMs = data.elapsedMs;
     return err;
   }
   if (taggedType === 'tab_busy') return new BridgeError(message, 503, 'tab_busy');
@@ -1919,8 +1920,9 @@ async function completeChat(payload, options = {}) {
     // would be rejected (PROMPT_TOO_LARGE), so start a new thread with a
     // compacted transcript instead of typing the delta into it.
     const limits = compact.contextLimits();
-    const buildCompacted = (budget) => {
-      const c = compact.compactMessages(messages, { budgetChars: budget, toolResultChars: limits.toolResultChars });
+    let activeMessages = messages;
+    const buildCompacted = (budget, sourceMessages = activeMessages) => {
+      const c = compact.compactMessages(sourceMessages, { budgetChars: budget, toolResultChars: limits.toolResultChars });
       const text = promptBuilder.buildFullPrompt(c.messages, {
         tools: offeredTools,
         toolChoice,
@@ -1948,6 +1950,7 @@ async function completeChat(payload, options = {}) {
         releaseThread = null;
       }
       promptText = rebuilt.text;
+      activeMessages = rebuilt.messages;
       fullChars = rebuilt.text.length;
       fullText = rebuilt.text;
       const msg = `${platform}: conversation would reach ${wouldReach} chars (limit ${limits.maxChars}); starting a new thread with a compacted transcript (${rebuilt.dropped} messages left out, ${rebuilt.trimmed} tool results trimmed, ${rebuilt.text.length} chars)`;
@@ -2011,7 +2014,8 @@ async function completeChat(payload, options = {}) {
         if (!isTabBusyError(err)) mainSuggestions = false;
         if (!isTabBusyError(err) && !typedPrompts.includes(promptText)) typedPrompts.push(promptText);
         if (err && err.type === 'content_policy') {
-          err.elapsedMs = Date.now() - startedAt;
+          err.elapsedMs =
+            Number.isFinite(err.elapsedMs) && err.elapsedMs >= 0 ? err.elapsedMs : Date.now() - startedAt;
           policyBlocks.push({ elapsedMs: err.elapsedMs, partialReply: typeof err.partialReply === 'string' ? err.partialReply : null });
         }
         throw err;
@@ -2026,7 +2030,7 @@ async function completeChat(payload, options = {}) {
     // Switch this request to a new thread carrying the full transcript
     // built from `msgs` (plus `extra` text at the end).
     const switchToNewThread = (msgs, extra = '') => {
-      const rebuilt = promptBuilder.buildFullPrompt(msgs, {
+      let builtText = promptBuilder.buildFullPrompt(msgs, {
         tools: offeredTools,
         toolChoice,
         toolDoc: TOOL_DOC,
@@ -2037,13 +2041,20 @@ async function completeChat(payload, options = {}) {
         onBreakdown: () => {},
         onRedact: () => {}
       });
+      let builtMessages = msgs;
+      if (limits.maxChars > 0 && builtText.length > limits.maxChars) {
+        const compacted = buildCompacted(limits.compactChars, msgs);
+        builtText = compacted.text;
+        builtMessages = compacted.messages;
+      }
+      activeMessages = builtMessages;
       thread = { mode: 'new' };
       plan = asNewThread(plan);
       if (releaseThread) {
         releaseThread();
         releaseThread = null;
       }
-      promptText = rebuilt + extra;
+      promptText = builtText + extra;
       fullChars = promptText.length;
       logPlanMode = 'new';
       logThread = { mode: 'new', id: null, url: null };
@@ -2064,7 +2075,7 @@ async function completeChat(payload, options = {}) {
         // after the reply-block delay): the prompt passed, so withholding
         // from it cannot help.
         if (!policyRetried && !err.likelyReplyBlock && withhold.withholdEnabled()) {
-          const w = withhold.withholdMessages(messages);
+          const w = withhold.withholdMessages(activeMessages);
           if (w.count > 0) {
             policyRetried = true;
             switchToNewThread(w.messages);
@@ -2106,17 +2117,27 @@ async function completeChat(payload, options = {}) {
           // Blocked again in the same thread: the thread's own history can
           // keep tripping the policy while a fresh thread with the same
           // transcript passes. Try that once, credential lines withheld.
-          if (wasNewThread) throw again;
-          const msgs = withhold.withholdEnabled() ? withhold.withholdMessages(messages).messages : messages;
-          switchToNewThread(msgs, hint);
-          console.log(`\x1b[33m[Bridge] ${platform} blocked the reply again in the same thread; retrying once in a new thread\x1b[0m`);
-          logActivity('system', { message: `${platform} blocked the reply again; retrying once in a new thread.` });
+          // A prompt that was already sent as a new thread gets this third
+          // attempt too when credential lines can be withheld: a late
+          // (reply-shaped) first block skips the early withheld retry, so
+          // without this a new-thread prompt with credential-handling code
+          // would fail without the withheld lines ever being tried.
+          const w = withhold.withholdEnabled() ? withhold.withholdMessages(activeMessages) : { messages: activeMessages, count: 0 };
+          if (wasNewThread && w.count === 0) throw again;
+          switchToNewThread(w.count > 0 ? w.messages : activeMessages, hint);
+          const retryMessage =
+            w.count > 0
+              ? `${platform} blocked the reply again; retrying once in a new thread with ${w.count} credential-related span(s) withheld`
+              : `${platform} blocked the reply again in the same thread; retrying once in a new thread`;
+          console.log(`\x1b[33m[Bridge] ${retryMessage}\x1b[0m`);
+          logActivity('system', { message: retryMessage });
           try {
             return await sendOnce();
           } catch (third) {
             if (third && third.type === 'content_policy') {
               third.policyRetried = true;
               third.likelyReplyBlock = true;
+              if (w.count > 0) third.withheldRetry = true;
             }
             throw third;
           }
