@@ -22,6 +22,7 @@ const execFileAsync = promisify(execFile);
 
 const {
   USAGE,
+  DEFAULT_CODER_FREE_FALLBACKS,
   parseArgs,
   extractPlan,
   extractPlanFromFile,
@@ -33,6 +34,11 @@ const {
   makeTitle,
   shortModel,
   isGeminiBridgeProvider,
+  freeModelsFromList,
+  orderFreeFallbacks,
+  buildCoderAttempts,
+  isFreeUsageLimitError,
+  freePool,
   bridgeStatusUrl,
   hasEnterpriseTab,
   formatTimestamp,
@@ -204,6 +210,12 @@ async function runAgent({ provider, mode, cwd, title, timeout, prompt }) {
     if (status && !['completed', 'idle', 'done', 'success'].includes(String(status).toLowerCase())) {
       throw new Error(`agent ${id} finished with status "${status}" instead of completed`);
     }
+    const reportedError = parsed
+      ? [parsed.error, parsed.lastError].find((value) => typeof value === 'string' && value.trim())
+      : null;
+    if (reportedError) {
+      throw new Error(`agent ${id} reported an error: ${reportedError.trim()}`);
+    }
     return { id, status: status || 'completed', raw: parsed };
   } finally {
     if (!activeAgentId) activeAgentId = previousId;
@@ -306,6 +318,19 @@ function runShellCommand(command, cwd) {
 async function collectTestResult(testCommand, cwd) {
   const { code, output } = await runShellCommand(testCommand, cwd);
   return `Command: ${testCommand}\nExit code: ${code}\n--- output (tail) ---\n${capTail(output, 4000)}`;
+}
+
+// Free fallbacks: resolved lazily, only after every configured attempt failed.
+// 'auto' discovers the free models available to this opencode workspace.
+async function resolveFreeFallbacks(opts) {
+  if (Array.isArray(opts.coderFreeFallbacks)) return opts.coderFreeFallbacks;
+  try {
+    const bin = process.env.OPENCODE_BIN || 'opencode';
+    const { stdout } = await execFileAsync(bin, ['models'], { timeout: 30000, maxBuffer: 10 * 1024 * 1024 });
+    return orderFreeFallbacks(freeModelsFromList(stdout));
+  } catch {
+    return [...DEFAULT_CODER_FREE_FALLBACKS];
+  }
 }
 
 // --- main flow -------------------------------------------------------------
@@ -424,24 +449,90 @@ async function main(argv) {
   }
 
   // 4. Code.
-  const stopCodeProgress = startProgress(`[2/4] coding with ${shortModel(opts.coder)}…`);
   activeAgentId = null;
-  let coder;
-  try {
-    coder = await runAgent({
-      provider: opts.coder,
-      mode: 'build',
-      cwd,
-      title: makeTitle('code', opts.task),
-      timeout: opts.timeout,
-      prompt: coderPrompt(opts.task, plan)
-    });
-  } catch (err) {
-    stopCodeProgress();
-    console.error(`relay: coding failed: ${err.message}`);
+  const coderTitle = makeTitle('code', opts.task);
+  const coderPromptText = coderPrompt(opts.task, plan);
+
+  let fallbackChain;
+  if (Array.isArray(opts.coderFallbacks)) {
+    fallbackChain = opts.coderFallbacks;
+  } else if (opts.coderFallback) {
+    fallbackChain = [opts.coderFallback];
+  } else {
+    fallbackChain = [];
+  }
+
+  // Explicit or default coder first, then the configured chain, then the
+  // free opencode fallbacks (resolved lazily once the configured ones fail).
+  const attempts = buildCoderAttempts([opts.coder, ...fallbackChain]);
+  let freeResolved = false;
+
+  let stopCodeProgress = null;
+  const beginCodeProgress = (provider) => {
+    if (stopCodeProgress) stopCodeProgress();
+    stopCodeProgress = startProgress(`[2/4] coding with ${shortModel(provider)}…`);
+  };
+  const endCodeProgress = () => {
+    if (stopCodeProgress) {
+      stopCodeProgress();
+      stopCodeProgress = null;
+    }
+  };
+
+  let coder = null;
+  const failures = [];
+  const exhaustedPools = new Set();
+  let index = 0;
+  for (;;) {
+    if (index >= attempts.length) {
+      if (freeResolved) break;
+      freeResolved = true;
+      const freeList = await resolveFreeFallbacks(opts);
+      const merged = buildCoderAttempts(attempts.concat(freeList));
+      const added = merged.length - attempts.length;
+      attempts.length = 0;
+      attempts.push(...merged);
+      if (added > 0) {
+        console.log(`[2/4] configured coders failed; trying ${added} free opencode model(s)…`);
+      }
+      continue;
+    }
+    const provider = attempts[index++];
+    const pool = freePool(provider);
+    if (pool && exhaustedPools.has(pool)) {
+      console.error(`relay: skipping ${provider}: ${pool} free usage limit reached`);
+      failures.push({ provider, skipped: true, error: new Error(`${pool} free usage limit reached`) });
+      continue;
+    }
+    beginCodeProgress(provider);
+    try {
+      coder = await runAgent({
+        provider,
+        mode: 'build',
+        cwd,
+        title: coderTitle,
+        timeout: opts.timeout,
+        prompt: coderPromptText
+      });
+      break;
+    } catch (err) {
+      endCodeProgress();
+      failures.push({ provider, error: err });
+      console.error(`relay: coding with ${provider} failed: ${err.message}`);
+      if (isFreeUsageLimitError(err.message) && pool) exhaustedPools.add(pool);
+      if (index < attempts.length) {
+        const next = attempts[index];
+        console.log(`[2/4] retrying coding with fallback ${shortModel(next)} (${next})…`);
+      }
+    }
+  }
+  endCodeProgress();
+  if (!coder) {
+    console.error(
+      `relay: coding failed (${failures.map((f) => `${f.provider}: ${f.error.message}`).join('; ')})`
+    );
     return 1;
   }
-  stopCodeProgress();
   console.log(`[2/4] coder agent: ${coder.id}`);
 
   // 5. Review (optional).

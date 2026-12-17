@@ -391,10 +391,10 @@ Paseo (daemon + CLI `paseo run` / Paseo UI)
 3. **Delegate with one single blocking build run** — all file edits **and** all server/deploy commands go to a fast coding model in one `paseo run` command that waits for completion (`--wait-timeout 14m`), with the plan passed as a **direct quoted argument** (not a heredoc, not a `$(...)` subshell, no shell redirection). `--title "code: ..."` labels the run in Paseo, and `--cwd "<abs path>"` pins it to the target repo by absolute path:
 
    ```bash
-   paseo run --mode build --provider opencode/opencode-go/muse-ember-1.1-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly this plan: 1) <step>; 2) <step>; 3) run <test command> and report the modified files."
+   paseo run --mode build --provider opencode/opencode-go/subq-savant-1.4-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly this plan: 1) <step>; 2) <step>; 3) run <test command> and report the modified files."
    ```
 
-   Replace the provider/model with your fast coder if you use a different one (see `agent.coder` / `agent.build` below).
+   Replace the provider/model with your fast coder if you use a different one (see `agent.coder` / `agent.build` below). Fallback chain (in order): retry once with the same plan using `opencode/opencode-go/deepseek-v4.1-flash` (DeepSeek V4.1 Flash), and only if that also fails before completion, retry once more with `opencode/opencode-go/muse-ember-1.1` (Muse Ember 1.1, paid non-free) — each step only when the previous run itself fails or is unavailable (nonzero exit, unavailable provider/model, quota/rate limit, or the agent never starts); test failures and verification findings are not fallback triggers and use the normal fix round instead.
 4. **Verify itself.** After the coder returns, the Lead verifies on its own: it reads the modified files, runs `git status` and reads `git diff`, checks the coder's modified-files list, and checks the test command result (`<test command>` from the plan, e.g. `npm test`).
 5. **Fix round (only if needed).** If verification fails, the Lead sends **one** corrective `paseo run --mode build ...` round (same flags, `--title "code: fix <...>") describing only what is wrong. It never fixes code itself — a second failure is reported to you instead of looping.
 6. **Final summary.** The Lead closes with a short summary: what changed (modified files), the `git diff` in one or two lines, the test result, and pass/fail. Keep the whole task to **3–5 webchat turns**.
@@ -425,14 +425,14 @@ opencode --agent lead -m gemini-bridge/gemini-enterprise-neon "Inspect this repo
 paseo run --mode plan --provider opencode/gemini-bridge/gemini-enterprise-carbon "Summarize the architecture of this repo"
 
 # Build mode with a fast coding model (direct quoted argument — no heredoc subshell)
-paseo run --mode build --provider opencode/opencode-go/muse-ember-1.1-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run the tests and report the modified files."
+paseo run --mode build --provider opencode/opencode-go/subq-savant-1.4-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run the tests and report the modified files."
 ```
 
 **Automated equivalent:** `npm run relay` (see [Relay](#relay-plannercoder-workflow-with-paseo) below) runs the same planner → coder → review loop unattended, with a `--test` command and review rounds.
 
 ### Complete `~/.config/opencode/opencode.json` (Lead + Coder)
 
-**Copy-pasteable `~/.config/opencode/opencode.json`** — registers the `gemini-bridge` provider (all models, each with `"tool_call": true`), the read-only `lead` agent (write/edit/patch/task/subagent tools disabled, `"permission": { "edit": "deny", "task": "deny", ... }`, Lead Engineer prompt below, bash governed by **Option A** in [Command Permissions](#command-permissions)), and the fast `coder` / `build` agents (`opencode-go/muse-ember-1.1-free`). Merge the `provider`/`agent` keys into your existing file instead of overwriting your other providers:
+**Copy-pasteable `~/.config/opencode/opencode.json`** — registers the `gemini-bridge` provider (all models, each with `"tool_call": true`), the read-only `lead` agent (write/edit/patch/task/subagent tools disabled, `"permission": { "edit": "deny", "task": "deny", ... }`, Lead Engineer prompt below, bash governed by **Option A** in [Command Permissions](#command-permissions)), and the fast `coder` / `build` agents (`opencode-go/subq-savant-1.4-free`). Merge the `provider`/`agent` keys into your existing file instead of overwriting your other providers:
 
 ```json
 {
@@ -459,7 +459,7 @@ paseo run --mode build --provider opencode/opencode-go/muse-ember-1.1-free --wai
       "description": "Gemini Enterprise Lead Engineer via gemini-bridge: read-only inspection, short plain-prose plans, delegates all edits to a fast build coder.",
       "mode": "primary",
       "model": "gemini-bridge/gemini-enterprise-neon",
-      "prompt": "You are the Lead Engineer. 1) Inspect the repo read-only (git status, git diff, git log, ls, cat/head/tail, grep/rg, find, file reads). Never edit files yourself and never run servers or deploys. 2) Write a short plain-prose plan (goal, files, steps, test command) with no code patches, no diffs, and no realistic sample data (placeholder names and zero-filled numbers only). 3) Delegate every file edit and every server/deploy command to the fast coder with one blocking command: paseo run --mode build --provider opencode/opencode-go/muse-ember-1.1-free --wait-timeout 14m --title \"code: <short task name>\" --cwd \"<absolute repo path>\" \"<plan as one direct quoted argument>\" — never a heredoc or subshell. 4) Verify yourself: read the modified files, git status, git diff, and the test result. 5) If needed, send one corrective build round; never fix code yourself. 6) Finish with a short summary (modified files, test result, pass/fail). Keep the whole task to 3-5 turns.",
+      "prompt": "You are the Lead Engineer. 1) Inspect the repo read-only (git status, git diff, git log, ls, cat/head/tail, grep/rg, find, file reads). Never edit files yourself and never run servers or deploys. 2) Write a short plain-prose plan (goal, files, steps, test command) with no code patches, no diffs, and no realistic sample data (placeholder names and zero-filled numbers only). 3) Delegate every file edit and every server/deploy command to the fast coder with one blocking command: paseo run --mode build --provider opencode/opencode-go/subq-savant-1.4-free --wait-timeout 14m --title \"code: <short task name>\" --cwd \"<absolute repo path>\" \"<plan as one direct quoted argument>\" — never a heredoc or subshell. If the primary coder run fails before completion, retry once with the same plan using --provider opencode/opencode-go/deepseek-v4.1-flash, and only if that also fails before completion, retry once more using --provider opencode/opencode-go/muse-ember-1.1 (paid non-free fallback). 4) Verify yourself: read the modified files, git status, git diff, and the test result. 5) If needed, send one corrective build round; never fix code yourself. Fallback rule: if the paseo run command itself fails before the coder completes (nonzero exit, unavailable provider or model, quota or rate limit, or the agent never starts), retry once with the identical plan using DeepSeek provider opencode/opencode-go/deepseek-v4.1-flash; if that also fails before completion, retry once more with Ember provider opencode/opencode-go/muse-ember-1.1; test failures and verification findings are not fallback triggers and use the normal fix round. 6) Finish with a short summary (modified files, test result, pass/fail). Keep the whole task to 3-5 turns.",
       "tools": { "write": false, "edit": false, "patch": false, "task": false, "subagent": false, "read": true, "grep": true, "glob": true, "list": true, "bash": true },
       "permission": {
         "edit": "deny",
@@ -505,13 +505,13 @@ paseo run --mode build --provider opencode/opencode-go/muse-ember-1.1-free --wai
     "coder": {
       "description": "Fast coding model that implements the Lead plan exactly (alias of build; use whichever name your workflow calls).",
       "mode": "primary",
-      "model": "opencode-go/muse-ember-1.1-free",
+      "model": "opencode-go/subq-savant-1.4-free",
       "prompt": "You are the fast build coder. Implement the approved Lead plan exactly as written, make no unrequested changes, run the stated test command, and report the modified files and test result. Replace this model with your own fast coder if you prefer a different one."
     },
     "build": {
       "description": "Fast coding model that implements the Lead plan exactly (used by Lead-mode delegation and npm run relay).",
       "mode": "primary",
-      "model": "opencode-go/muse-ember-1.1-free",
+      "model": "opencode-go/subq-savant-1.4-free",
       "prompt": "You are the fast build coder. Implement the approved Lead plan exactly as written, make no unrequested changes, run the stated test command, and report the modified files and test result. Replace this model with your own fast coder if you prefer a different one."
     }
   }
@@ -565,8 +565,8 @@ In `opencode.json` (top level, or under the agent you want prompt-free — e.g. 
 …or, per run, skip prompts entirely with a Paseo bypass mode:
 
 ```bash
-paseo run --mode bypassPermissions --provider opencode/opencode-go/muse-ember-1.1-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run the tests and report the modified files."
-paseo run --mode full-access --provider opencode/opencode-go/muse-ember-1.1-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run the tests and report the modified files."
+paseo run --mode bypassPermissions --provider opencode/opencode-go/subq-savant-1.4-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run the tests and report the modified files."
+paseo run --mode full-access --provider opencode/opencode-go/subq-savant-1.4-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run the tests and report the modified files."
 ```
 
 > **Safety note for Option B:** allow-all removes the prompt, not the consequences — the agent can run any shell command in `--cwd`, including destructive or network commands the granular Option A denies. Use it only in a trusted, disposable, or version-controlled repo you can reset (`git status` / `git diff` afterwards), never against production, credentials, or a directory you cannot restore.
@@ -587,10 +587,10 @@ paseo run --mode plan --provider opencode/gemini-bridge/gemini-enterprise-carbon
 
 # Build mode: when YOU are driving, hand a short plan to the fast coder directly.
 # Direct quoted argument only — no heredoc, no subshell, no redirection.
-paseo run --mode build --provider opencode/opencode-go/muse-ember-1.1-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run <test command> and report the modified files."
+paseo run --mode build --provider opencode/opencode-go/subq-savant-1.4-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run <test command> and report the modified files."
 
 # Zero-prompt run (Option B): trusted repos only — see the safety note under Command Permissions.
-paseo run --mode bypassPermissions --provider opencode/opencode-go/muse-ember-1.1-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run <test command> and report the modified files."
+paseo run --mode bypassPermissions --provider opencode/opencode-go/subq-savant-1.4-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run <test command> and report the modified files."
 ```
 
 **OpenCode CLI:**
@@ -607,7 +607,7 @@ opencode --agent coder "Implement exactly: <short plan>. Run <test command> and 
 
 1. Make sure the Paseo daemon is running and the bridge is up (`curl -s http://localhost:8765/api/status` shows a `ready: true` tab).
 2. Create a new agent and pick provider/model **`opencode/gemini-bridge/gemini-enterprise-neon`**.
-3. Pick the mode: **Lead** for the recommended workflow, **Plan** for read-only planning, **Build** to drive the fast coder yourself (`opencode/opencode-go/muse-ember-1.1-free`), or **Bypass Permissions / Full Access** in a trusted repo when you want zero prompts (Option B). The `lead` agent from `opencode.json` appears here as the Lead mode/agent.
+3. Pick the mode: **Lead** for the recommended workflow, **Plan** for read-only planning, **Build** to drive the fast coder yourself (`opencode/opencode-go/subq-savant-1.4-free`), or **Bypass Permissions / Full Access** in a trusted repo when you want zero prompts (Option B). The `lead` agent from `opencode.json` appears here as the Lead mode/agent.
 4. Set the working directory to the repo's absolute path (`--cwd` equivalent) and give the run a title such as `code: <short task name>`.
 5. Paste a prompt that states the 6-step contract: read-only inspection, short plain-prose plan, one delegated build run, self-verification (`git status` / `git diff` / tests), at most one fix round, final summary. Watch the run until the coder returns, then check `git diff` yourself before accepting.
 
@@ -643,7 +643,7 @@ Copy and paste this prompt into any coding agent (OpenCode, Claude Code, Cursor,
 >        - `gemini-web` ("Google Gemini Web")
 >        - `chatgpt-web` ("ChatGPT Web")
 >        - `claude-web` ("Claude Web")
->    - Also merge the `agent.lead` entry from the complete example above (Gemini Enterprise Lead Engineer: write/edit/patch/task/subagent tools disabled, `"permission": { "edit": "deny", "task": "deny", "bash": ... }` set to Command Permissions **Option A** — `"*": "allow"` first, `node`/`npm`/`paseo run*`/`git commit*`/`git push*` allowed, then inline evals (`node -e*`, `python3 -c*`, `bash -c*`), redirections (`* > *`, `* >> *`) and dangerous commands (`git reset --hard*`, `*ssh *`, `*scp *`, `*rsync *`) denied, remembering last-matching-rule-wins; use Option B allow-all / `paseo run --mode bypassPermissions` only if I explicitly ask for zero prompts, with the safety note), paired with fast `agent.coder` / `agent.build` coder agents (`opencode-go/muse-ember-1.1-free`).
+>    - Also merge the `agent.lead` entry from the complete example above (Gemini Enterprise Lead Engineer: write/edit/patch/task/subagent tools disabled, `"permission": { "edit": "deny", "task": "deny", "bash": ... }` set to Command Permissions **Option A** — `"*": "allow"` first, `node`/`npm`/`paseo run*`/`git commit*`/`git push*` allowed, then inline evals (`node -e*`, `python3 -c*`, `bash -c*`), redirections (`* > *`, `* >> *`) and dangerous commands (`git reset --hard*`, `*ssh *`, `*scp *`, `*rsync *`) denied, remembering last-matching-rule-wins; use Option B allow-all / `paseo run --mode bypassPermissions` only if I explicitly ask for zero prompts, with the safety note), paired with fast `agent.coder` / `agent.build` coder agents (`opencode-go/subq-savant-1.4-free`).
 >    - Validate that `~/.config/opencode/opencode.json` is valid JSON.
 >
 > 4. Start Gemini Bridge:
@@ -778,7 +778,7 @@ paseo run --provider opencode/gemini-bridge/gemini-enterprise-carbon --mode plan
 paseo run --mode lead --provider opencode/gemini-bridge/gemini-enterprise-neon --wait-timeout 14m "Inspect read-only and plan <goal> in short plain prose; delegate edits with one paseo run --mode build"
 
 # Direct build mode with a fast coder (plan as one direct quoted argument)
-paseo run --mode build --provider opencode/opencode-go/muse-ember-1.1-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run the tests and report the modified files."
+paseo run --mode build --provider opencode/opencode-go/subq-savant-1.4-free --wait-timeout 14m --title "code: <short task name>" --cwd "/absolute/path/to/repo" "Implement exactly: <short plan>. Run the tests and report the modified files."
 ```
 
 #### Troubleshooting Paseo Integration
@@ -797,7 +797,7 @@ paseo run --mode build --provider opencode/opencode-go/muse-ember-1.1-free --wai
 
 `npm run relay` automates the hand-off between two [Paseo](https://paseo.dev) agents — the same inspect → short-prose plan → delegated build → verify loop as [Paseo Lead Mode](#-recommended-primary-workflow-paseo-lead-mode), but unattended:
 1. **Planner** (default: Gemini Enterprise through this bridge, in read-only `plan` mode) inspects the repo and writes a plan, saved to `.bridge/plans/<timestamp>.md`.
-2. **Coder** (default: a fast coding model in `build` mode) implements the approved plan.
+2. **Coder** (default: a fast coding model in `build` mode) implements the approved plan. If a coder run fails before completion, relay logs the failure and retries with the ordered fallback chain — first `opencode/opencode-go/deepseek-v4.1-flash` (DeepSeek V4.1 Flash), then only if that also fails before completion `opencode/opencode-go/muse-ember-1.1` (Muse Ember 1.1, paid non-free) — using the same prompt, title, mode, cwd, and timeout for every attempt. After the whole configured chain fails, relay moves on to free opencode models: with the default `--coder-free-fallbacks auto` it discovers them by running `opencode models` (falling back to a built-in preferred list when that yields nothing), otherwise it uses the comma-separated list you pass. When an attempt reports `Free usage limit reached`, the rest of that opencode pool (`opencode` or `opencode-go`) is skipped, so remaining models of the other pool are still tried. If every attempt fails, all providers and errors are reported together. `--coder-fallback off` (or `none`) and `--coder-fallbacks off` (or `none`) empty only the configured chain; `--coder-free-fallbacks off` (or `none`) empties only the free list. An explicit `--coder` is tried first and still gets both fallback stages.
 3. **Review loop (optional `--review`):** The planner reviews the `git diff` (and `--test` output) and sends fixes back to the coder until `APPROVED` or `--rounds` is reached.
 
 ```bash
@@ -815,7 +815,10 @@ npm run relay -- "add dark mode" --review --rounds 2 --test "npm test"
 | --- | --- | --- |
 | `--cwd <dir>` | current directory | Target repository directory |
 | `--planner <provider/model>` | `opencode/gemini-bridge/gemini-enterprise` | Planner agent (read-only plan mode) |
-| `--coder <provider/model>` | `opencode/opencode-go/muse-ember-1.1-free` | Coder agent (build mode) |
+| `--coder <provider/model>` | `opencode/opencode-go/subq-savant-1.4-free` | Coder agent (build mode) |
+| `--coder-fallback <provider/model>` | `opencode/opencode-go/deepseek-v4.1-flash` | Single-entry fallback chain: retry coding once with this provider if the primary coder fails before completion; `off`/`none` empties the chain |
+| `--coder-fallbacks <provider/model,...>` | `opencode/opencode-go/deepseek-v4.1-flash,opencode/opencode-go/muse-ember-1.1` | Ordered fallback chain (comma-separated, tried in order) if the primary coder fails before completion; `off`/`none` disables the whole chain. If both flags appear, the last one wins |
+| `--coder-free-fallbacks <list or auto>` | `auto` | Free opencode models tried after the configured coder chain fails. `auto` discovers them with `opencode models`; a comma-separated list is used as given; `off`/`none` disables the free stage |
 | `--bridge <url>` | `http://localhost:8765` | Bridge URL for `/api/status` preflight |
 | `--yes` | off | Skip interactive plan approval |
 | `--plan-only` | off | Stop after saving and printing the plan |
