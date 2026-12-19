@@ -34,6 +34,10 @@ const {
   makeTitle,
   shortModel,
   isGeminiBridgeProvider,
+  parseMonthlyQuota,
+  daysUntil,
+  isLowMonthlyQuota,
+  coderChainFor,
   freeModelsFromList,
   orderFreeFallbacks,
   buildCoderAttempts,
@@ -333,12 +337,29 @@ async function resolveFreeFallbacks(opts) {
   }
 }
 
+// Best-effort OpenCode Go monthly quota for the quota-aware coder chain.
+// RELAY_OPENCODE_GO_USAGE_JSON supplies raw paseo usage --json output instead
+// of running the CLI (for tests). Never fails the run.
+async function resolveMonthlyQuota(cwd) {
+  try {
+    const override = process.env.RELAY_OPENCODE_GO_USAGE_JSON;
+    const raw = override !== undefined && override !== null && override !== ''
+      ? override
+      : await paseo(['usage', '--json'], { cwd });
+    return parseMonthlyQuota(raw);
+  } catch {
+    return null;
+  }
+}
+
 // --- main flow -------------------------------------------------------------
 
 async function main(argv) {
+  const envNow = process.env.RELAY_NOW_ISO ? new Date(process.env.RELAY_NOW_ISO) : null;
+  const now = envNow && !Number.isNaN(envNow.getTime()) ? envNow : new Date();
   let opts;
   try {
-    opts = parseArgs(argv);
+    opts = parseArgs(argv, now);
   } catch (err) {
     console.error(err.message);
     process.exit(2);
@@ -449,6 +470,26 @@ async function main(argv) {
   }
 
   // 4. Code.
+  if (!opts.coderExplicit && !opts.coderFallbackExplicit) {
+    const quota = await resolveMonthlyQuota(cwd);
+    if (quota) {
+      const days = daysUntil(quota.resetsAt, now);
+      const perDay = days > 0 ? quota.remainingPct / days : null;
+      const low = isLowMonthlyQuota(quota, now);
+      console.log(
+        `[2/4] OpenCode Go monthly quota: ${quota.remainingPct.toFixed(1)}% remaining, ` +
+        `${days.toFixed(2)} day(s) until reset` +
+        (perDay === null ? '' : `, ${perDay.toFixed(2)}%/day`) +
+        ` -> ${low ? 'below 3, free-first chain' : '3 or more, time-based chain'}`
+      );
+    } else {
+      console.log('[2/4] OpenCode Go monthly quota unavailable; using time-based chain');
+    }
+    const chain = coderChainFor({ now, quota });
+    opts.coder = chain.coder;
+    opts.coderFallback = chain.fallbacks.length ? chain.fallbacks[0] : null;
+    opts.coderFallbacks = [...chain.fallbacks];
+  }
   activeAgentId = null;
   const coderTitle = makeTitle('code', opts.task);
   const coderPromptText = coderPrompt(opts.task, plan);
