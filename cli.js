@@ -2068,22 +2068,23 @@ async function completeChat(payload, options = {}) {
         // started answering: the prompt itself passed.
         const sawReply = typeof err.partialReply === 'string' && err.partialReply.trim().length > 0;
         err.likelyReplyBlock = sawReply || redactModule.isLikelyReplyBlock(err.elapsedMs, policyRetry);
-        // Credential-handling code in the prompt (e.g. a pasted file header
-        // mentioning a client secret) blocks even though redaction leaves
-        // it alone: withhold those lines and resend once in a new thread.
-        // Skipped for a likely reply block (reply text seen, or a block
-        // after the reply-block delay): the prompt passed, so withholding
-        // from it cannot help.
+        // Credential-handling code and access-control function identifiers
+        // in the prompt (e.g. a pasted file header mentioning a client
+        // secret, or a tool line naming chapter.checkPaidAccess) block even
+        // though redaction leaves them alone: withhold those lines and
+        // resend once in a new thread. Skipped for a likely reply block
+        // (reply text seen, or a block after the reply-block delay): the
+        // prompt passed, so withholding from it cannot help.
         if (!policyRetried && !err.likelyReplyBlock && withhold.withholdEnabled()) {
           const w = withhold.withholdMessages(activeMessages);
           if (w.count > 0) {
             policyRetried = true;
             switchToNewThread(w.messages);
             console.log(
-              `\x1b[33m[Bridge] ${platform} blocked the prompt; retrying once in a new thread with ${w.count} credential-related span(s) withheld\x1b[0m`
+              `\x1b[33m[Bridge] ${platform} blocked the prompt; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld\x1b[0m`
             );
             logActivity('system', {
-              message: `${platform} blocked the prompt; retrying once in a new thread with ${w.count} credential-related span(s) withheld`
+              message: `${platform} blocked the prompt; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld`
             });
             try {
               return await sendOnce();
@@ -2116,18 +2117,19 @@ async function completeChat(payload, options = {}) {
           again.likelyReplyBlock = true;
           // Blocked again in the same thread: the thread's own history can
           // keep tripping the policy while a fresh thread with the same
-          // transcript passes. Try that once, credential lines withheld.
-          // A prompt that was already sent as a new thread gets this third
-          // attempt too when credential lines can be withheld: a late
-          // (reply-shaped) first block skips the early withheld retry, so
-          // without this a new-thread prompt with credential-handling code
-          // would fail without the withheld lines ever being tried.
+          // transcript passes. Try that once, credential and access-control
+          // lines withheld. A prompt that was already sent as a new thread
+          // gets this third attempt too when such lines can be withheld: a
+          // late (reply-shaped) first block skips the early withheld retry,
+          // so without this a new-thread prompt with credential-handling
+          // code or access-control function identifiers would fail without
+          // the withheld lines ever being tried.
           const w = withhold.withholdEnabled() ? withhold.withholdMessages(activeMessages) : { messages: activeMessages, count: 0 };
           if (wasNewThread && w.count === 0) throw again;
           switchToNewThread(w.count > 0 ? w.messages : activeMessages, hint);
           const retryMessage =
             w.count > 0
-              ? `${platform} blocked the reply again; retrying once in a new thread with ${w.count} credential-related span(s) withheld`
+              ? `${platform} blocked the reply again; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld`
               : `${platform} blocked the reply again in the same thread; retrying once in a new thread`;
           console.log(`\x1b[33m[Bridge] ${retryMessage}\x1b[0m`);
           logActivity('system', { message: retryMessage });

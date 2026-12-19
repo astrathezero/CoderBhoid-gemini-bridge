@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { WITHHELD_MARKER, RISKY_LINE_RE, withholdText, withholdMessages, withholdEnabled } = require('../lib/withhold');
 
 test('WITHHELD_MARKER is the Thai withheld marker', () => {
-  assert.equal(WITHHELD_MARKER, '[ซ่อนโค้ดส่วนที่เกี่ยวกับรหัส/กุญแจ]');
+  assert.equal(WITHHELD_MARKER, '[ซ่อนโค้ดส่วนที่เกี่ยวกับรหัส/สิทธิ์การเข้าถึง]');
 });
 
 test('RISKY_LINE_RE is one case-insensitive regex matching every credential term', () => {
@@ -51,6 +51,23 @@ test('RISKY_LINE_RE does not match environment or .envelope-like words', () => {
   }
 });
 
+test('RISKY_LINE_RE matches access-control function identifiers and not plain prose', () => {
+  for (const line of [
+    'chapter.checkPaidAccess',
+    'checkPaidAccess',
+    'check_paid_access',
+    'getEncryptKey',
+    'decryptChapter',
+    'purchaseChapter',
+    'confirmBulkPurchase'
+  ]) {
+    assert.ok(RISKY_LINE_RE.test(line), `should match: ${line}`);
+  }
+  for (const line of ['payment success', 'access check', 'public chapter list']) {
+    assert.ok(!RISKY_LINE_RE.test(line), `should not match: ${line}`);
+  }
+});
+
 test('withholdText merges spans whose gap is at most 2 unmarked lines, and not gap 3', () => {
   const merged = withholdText('client_secret = 1\nkeep-a\nkeep-b\npassword = x\ntail');
   assert.equal(merged.count, 1);
@@ -69,6 +86,12 @@ test('withholdText keeps the first span line indentation and counts spans', () =
   const mergedIndent = withholdText('  client_secret = 1\n      password = x');
   assert.equal(mergedIndent.count, 1);
   assert.equal(mergedIndent.text, `  ${WITHHELD_MARKER}`);
+});
+
+test('withholdText withholds an access-control function line while clean lines survive', () => {
+  const r = withholdText('before\nconst ok = chapter.checkPaidAccess(user);\nafter');
+  assert.equal(r.count, 1);
+  assert.equal(r.text, `before\n${WITHHELD_MARKER}\nafter`);
 });
 
 test('withholdText returns unchanged text as the same string with count 0', () => {

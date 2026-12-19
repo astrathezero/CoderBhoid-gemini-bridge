@@ -738,7 +738,44 @@ test('an early block whose tool message handles credentials is retried once in a
   assert.equal(tab.prompts[1].thread.mode, 'new', 'retry is sent as a new thread');
   await waitFor(
     base,
-    async () => bridge.output().includes('blocked the prompt; retrying once in a new thread with 1 credential-related span(s) withheld'),
+    async () => bridge.output().includes('blocked the prompt; retrying once in a new thread with 1 policy-sensitive span(s) withheld'),
+    'withheld retry log line'
+  );
+});
+
+test('an early block whose tool message names chapter.checkPaidAccess is retried once in a new thread with the line withheld', { timeout: 60000 }, async (t) => {
+  const { WITHHELD_MARKER } = require('../lib/withhold');
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '10000', BRIDGE_POLICY_WITHHOLD: '1' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s25', [
+    { delayMs: 0, block: true },
+    { text: 'second try passed' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-enterprise',
+    messages: [
+      { role: 'user', content: 'summarize the file you read' },
+      {
+        role: 'tool',
+        tool_call_id: 'call_1',
+        content: 'const allowed = chapter.checkPaidAccess(member);\nconst count = 1;'
+      }
+    ]
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.choices[0].message.content, 'second try passed');
+  assert.equal(r.headers.get('x-bridge-policy-block'), null);
+  assert.equal(tab.prompts.length, 2, 'retried once despite the early block');
+  assert.ok(tab.prompts[0].text.includes('checkPaidAccess'), 'first prompt carries the access-control line');
+  assert.ok(!tab.prompts[1].text.includes('checkPaidAccess'), 'second prompt has the line withheld');
+  assert.ok(tab.prompts[1].text.includes(WITHHELD_MARKER), 'second prompt carries the withheld marker');
+  assert.equal(tab.prompts[1].thread.mode, 'new', 'retry is sent as a new thread');
+  await waitFor(
+    base,
+    async () => bridge.output().includes('blocked the prompt; retrying once in a new thread with 1 policy-sensitive span(s) withheld'),
     'withheld retry log line'
   );
 });
@@ -795,9 +832,9 @@ test('a withheld retry blocked again reports the withheld retry and happens only
   const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: RISKY_MESSAGES });
   assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
   const content = r.json.choices[0].message.content;
-  assert.match(content, /already retried once in a new thread with credential-handling code withheld/);
+  assert.match(content, /already retried once in a new thread with policy-sensitive lines withheld \(credentials and access-control function names\)/);
   assert.match(content, /still blocked/);
-  assert.match(content, /without re-reading files that handle credentials/);
+  assert.match(content, /without re-reading files that handle credentials or access-control functions/);
   assert.ok(!content.includes('\n'), 'notice is one paragraph');
   assert.equal(tab.prompts.length, 2, 'only one retry happened');
   assert.ok(!tab.prompts[1].text.includes('clientSecret'));
@@ -831,7 +868,7 @@ test('extension-reported small elapsedMs overrides a slow wall-clock block and t
   assert.equal(tab.prompts[1].thread.mode, 'new', 'withheld retry is sent as a new thread');
   await waitFor(
     base,
-    async () => bridge.output().includes('blocked the prompt; retrying once in a new thread with 1 credential-related span(s) withheld'),
+    async () => bridge.output().includes('blocked the prompt; retrying once in a new thread with 1 policy-sensitive span(s) withheld'),
     'withheld retry log line'
   );
 });
@@ -863,7 +900,7 @@ test('a new-thread request blocked late twice falls back to a third attempt in a
   assert.ok(tab.prompts[2].text.endsWith(REPLY_BLOCKED_HINT), 'third prompt still carries the hint');
   await waitFor(
     base,
-    async () => bridge.output().includes('blocked the reply again; retrying once in a new thread with 1 credential-related span(s) withheld'),
+    async () => bridge.output().includes('blocked the reply again; retrying once in a new thread with 1 policy-sensitive span(s) withheld'),
     'third-attempt withheld retry log line'
   );
 });
@@ -881,7 +918,7 @@ test('a new-thread request whose withheld third attempt is also blocked reports 
   const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: RISKY_MESSAGES });
   assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
   const content = r.json.choices[0].message.content;
-  assert.match(content, /already retried once in a new thread with credential-handling code withheld/);
+  assert.match(content, /already retried once in a new thread with policy-sensitive lines withheld \(credentials and access-control function names\)/);
   assert.match(content, /still blocked/);
   assert.equal(tab.prompts.length, 3, 'late block, reply retry, then one withheld attempt');
   assert.ok(!tab.prompts[2].text.includes('clientSecret'), 'third prompt has the line withheld');
